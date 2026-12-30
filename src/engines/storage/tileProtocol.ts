@@ -34,8 +34,7 @@ export function registerMapProtocols(): void {
     const base = window.location.origin;
     maplibregl.setWorkerUrl(`${base}/maplibre-gl-worker.js`);
   }
-
-  const pmtilesProtocol = new Protocol();
+pmtilesProtocol = new Protocol();
   maplibregl.addProtocol('pmtiles', pmtilesProtocol.tile);
 
   // Local vector tiles.

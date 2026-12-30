@@ -1,5 +1,5 @@
 import * as maplibregl from 'maplibre-gl';
-import { Protocol } from 'pmtiles';
+import { PMTiles, Protocol } from 'pmtiles';
 import { getRasterTile, getVectorTile } from './offlineDb';
 
 let initialized = false;

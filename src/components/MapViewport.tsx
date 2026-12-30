@@ -1562,7 +1562,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       };
 
       map.on('style.load', reapplyLayers);
-      map.on('load', reapplyLayers);
+      
       map.on('styledata', () => {
         const p = latestPropsRef.current;
         if (
@@ -1651,23 +1651,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         onMapLongPressOrClick({ lat: e.lngLat.lat, lon: e.lngLat.lng });
       });
 
-      // Fallback cleanly to local offline Achour style if network drops completely
-      map.on('error', () => {
-        if (!navigator.onLine && !styleKeyRef.current.startsWith('off-')) {
-          const p = latestPropsRef.current;
-          styleKeyRef.current = `off-${p.effectiveTheme}-${p.mapPrefs.visualStyle}-${p.qualityTier}-${p.mapPrefs.show3DBuildings ? 1 : 0}-${p.mapPrefs.show3DTerrain ? 1 : 0}`;
-          map.setStyle(
-            buildAchourMapStyle({
-              visualStyle: p.mapPrefs.visualStyle,
-              effectiveTheme: p.effectiveTheme,
-              isOnline: false,
-              qualityTier: p.qualityTier,
-              show3DBuildings: p.mapPrefs.show3DBuildings,
-              show3DTerrain: p.mapPrefs.show3DTerrain,
-            })
-          );
-        }
-      });
+      
 
       const ro = new ResizeObserver(() => {
         map.resize();

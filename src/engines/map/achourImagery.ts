@@ -238,8 +238,15 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const useTerrain = opts.show3DTerrain && opts.qualityTier !== 'lite';
   const maxAerialZoom = opts.qualityTier === 'lite' ? 18 : 19;
 
-  // Crisp true-color aerial rendering without over-contrast wash at deep zoom
-  const bg = isNight ? '#111e33' : '#1e293b';
+  // Crisp navigation styling: when offline without aerial orthophotos, provide a clean,
+  // high-contrast palette (warm daylight terrain + bright white streets / amber Autobahns; deep navy cockpit at night)
+  const isOffline = !opts.isOnline;
+  const bg = isNight
+    ? '#0f172a'
+    : isOffline
+      ? '#ebe8e1'
+      : '#cbd7e0';
+
   const aerialSaturation: maplibregl.DataDrivenPropertyValueSpecification<number> = isNight
     ? -0.18
     : isHybrid
@@ -254,11 +261,25 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const aerialBrightnessMin = isNight ? 0.05 : 0.0;
   const aerialOpacity = isHybrid ? 0.65 : isNight ? 0.88 : 1.0;
 
-  const motorwayCore = isNight ? '#394f70' : isHybrid ? '#f4c76b' : '#334155';
-  const motorwayCasing = isNight ? '#64748b' : isHybrid ? '#b45309' : '#e2e8f0';
-  const roadMajorCore = isNight ? '#2e415c' : isHybrid ? '#ffffff' : '#3b4858';
-  const roadMinorCore = isNight ? '#233349' : isHybrid ? '#f1f5f9' : '#475569';
-  const roadOpacity = !opts.isOnline ? 0.94 : isHybrid ? 0.94 : isNight ? 0.84 : 0.68;
+  const motorwayCore = isNight
+    ? (isOffline ? '#f59e0b' : '#394f70')
+    : (isOffline ? '#f59e0b' : isHybrid ? '#f4c76b' : '#334155');
+  const motorwayCasing = isNight
+    ? (isOffline ? '#92400e' : '#64748b')
+    : (isOffline ? '#b45309' : isHybrid ? '#b45309' : '#e2e8f0');
+  const roadMajorCore = isNight
+    ? (isOffline ? '#475569' : '#2e415c')
+    : (isOffline ? '#ffffff' : isHybrid ? '#ffffff' : '#3b4858');
+  const roadMajorCasing = isNight
+    ? (isOffline ? '#64748b' : '#475569')
+    : (isOffline ? '#cbd5e1' : isHybrid ? '#cbd5e1' : '#e2e8f0');
+  const roadMinorCore = isNight
+    ? (isOffline ? '#334155' : '#233349')
+    : (isOffline ? '#ffffff' : isHybrid ? '#f1f5f9' : '#475569');
+  const roadMinorCasing = isNight
+    ? (isOffline ? '#475569' : '#334155')
+    : (isOffline ? '#e2e8f0' : isHybrid ? '#cbd5e1' : '#94a3b8');
+  const roadOpacity = isOffline ? 1.0 : isHybrid ? 0.94 : isNight ? 0.84 : 0.68;
 
   const buildingColorDay = '#e0cfb7';
   const buildingColorMidDay = '#c6d1de';
@@ -277,8 +298,9 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
     : {
         type: 'vector',
         tiles: ['achour-offline://{z}/{x}/{y}.pbf'],
-        minzoom: 6,
+        minzoom: 5,
         maxzoom: 14,
+        sparse: true,
       };
 
   // 2. Real Terrain DEM source (online direct OR cached achour-raster:// offline)
@@ -515,11 +537,11 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       source: 'achour_vec',
       'source-layer': 'transportation',
       filter: ['all', ['!=', ['get', 'brunnel'], 'tunnel'], ['in', ['get', 'class'], ['literal', ['minor', 'service', 'track']]]],
-      minzoom: 13,
+      minzoom: opts.isOnline ? 13 : 11.5,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
         'line-color': isNight ? '#475569' : '#94a3b8',
-        'line-width': ['interpolate', ['linear'], ['zoom'], 13, 1.8, 16, 7, 18, 14, 19.6, 20],
+        'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 1.2, 13, 1.8, 16, 7, 18, 14, 19.6, 20],
         'line-opacity': !opts.isOnline || isHybrid
           ? 0.72
           : ['interpolate', ['linear'], ['zoom'], 17.0, isNight ? 0.52 : 0.42, 19.6, isNight ? 0.34 : 0.28],
@@ -531,11 +553,11 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       source: 'achour_vec',
       'source-layer': 'transportation',
       filter: ['all', ['!=', ['get', 'brunnel'], 'tunnel'], ['in', ['get', 'class'], ['literal', ['minor', 'service', 'track']]]],
-      minzoom: 13,
+      minzoom: opts.isOnline ? 13 : 11.5,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
         'line-color': roadMinorCore,
-        'line-width': ['interpolate', ['linear'], ['zoom'], 13, 1.0, 16, 5.2, 18, 11, 19.6, 16],
+        'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 0.7, 13, 1.0, 16, 5.2, 18, 11, 19.6, 16],
         'line-opacity': !opts.isOnline || isHybrid
           ? roadOpacity * 0.9
           : ['interpolate', ['linear'], ['zoom'], 17.0, roadOpacity * 0.82, 19.6, isNight ? 0.28 : 0.22],

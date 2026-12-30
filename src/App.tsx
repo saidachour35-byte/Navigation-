@@ -294,10 +294,26 @@ export default function App() {
     void refreshRegions();
   }, [refreshRegions]);
 
-  // Network online/offline tracking
+  // Transient offline toast notification state (shows for ~2 seconds then auto-hides)
+  const [offlineToastVisible, setOfflineToastVisible] = useState(false);
+  const prevIsOnlineRef = useRef(isOnline);
+
+  // Network online/offline tracking with 2-second transient toast
   useEffect(() => {
-    const onOnline = () => setIsOnline(true);
-    const onOffline = () => setIsOnline(false);
+    const onOnline = () => {
+      setIsOnline(true);
+      setOfflineToastVisible(false);
+      prevIsOnlineRef.current = true;
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+      if (prevIsOnlineRef.current) {
+        setOfflineToastVisible(true);
+        const timer = window.setTimeout(() => setOfflineToastVisible(false), 2000);
+        return () => window.clearTimeout(timer);
+      }
+      prevIsOnlineRef.current = false;
+    };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     return () => {
@@ -1403,21 +1419,21 @@ export default function App() {
   );
   const isAutobahnExitManeuver = Boolean(
     activeManeuver &&
+      activeManeuver.type !== 'depart' &&
       (activeManeuver.type === 'off-ramp' ||
-        activeManeuver.type === 'on-ramp' ||
-        activeManeuver.type === 'fork-right' ||
-        activeManeuver.type === 'fork-left' ||
+        ((activeManeuver.type === 'fork-right' || activeManeuver.type === 'fork-left') &&
+          /^(A|Autobahn)\s?\d+/i.test(activeManeuver.roadRef ?? currentRoadRef ?? '')) ||
         (activeManeuver.isJunction &&
           activeManeuver.type !== 'roundabout' &&
-          (Boolean(activeManeuver.exits) ||
-            Boolean(activeManeuver.destinations?.length) ||
-            /^(A|B|E|M)\s?\d+/i.test(activeManeuver.roadRef ?? currentRoadRef ?? ''))))
+          Boolean(activeManeuver.exits) &&
+          /^(A|Autobahn)\s?\d+/i.test(activeManeuver.roadRef ?? currentRoadRef ?? '')))
   );
   const exitSplitActive = Boolean(
     isNavigating &&
       selectedRoute &&
       !hasArrived &&
       isAutobahnExitManeuver &&
+      activeSpeedKmh >= 20 &&
       distanceToNextTurn >= 0 &&
       distanceToNextTurn <= 320
   );
@@ -1610,12 +1626,13 @@ export default function App() {
           />
         )}
 
-        {/* Quiet offline or simulation notice */}
-        {!isOnline && (
-          <div className="pointer-events-auto mx-auto px-3.5 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-medium shadow">
+
+        {offlineToastVisible && (
+          <div className="pointer-events-auto mx-auto px-3.5 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-medium shadow transition-opacity duration-300">
             {t.offlineNetworkBanner}
           </div>
         )}
+
         {gps.permissionError && (
           <div className="pointer-events-auto mx-auto px-3.5 py-1.5 rounded-xl bg-red-600 text-white text-xs font-medium shadow flex items-center gap-2">
             <span>{gps.permissionError}</span>

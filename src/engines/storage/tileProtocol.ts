@@ -59,8 +59,11 @@ export function registerMapProtocols(): void {
       }
     }
 
-    // Return empty array buffer so MapLibre handles missing tiles gracefully without throwing blank map errors
-    return { data: new ArrayBuffer(0) };
+    // Throw 404 error so MapLibre's sparse vector source triggers _loadFromNearestAncestor
+    // to overscale higher-coverage parent tiles (z11/z10/z9) seamlessly
+    const notFoundErr = new Error(`Offline vector tile not cached: ${z}/${x}/${y}`);
+    (notFoundErr as unknown as { status: number }).status = 404;
+    throw notFoundErr;
   });
 
   maplibregl.addProtocol(
@@ -69,7 +72,11 @@ export function registerMapProtocols(): void {
       // URL format: achour-raster://(aerial|dem)/{z}/{x}/{y}.(jpg|png)
       const stripped = params.url.replace('achour-raster://', '');
       const match = stripped.match(/^(aerial|dem)\/(\d+)\/(\d+)\/(\d+)/);
-      if (!match) return { data: new ArrayBuffer(0) };
+      if (!match) {
+        const notFoundErr = new Error('Invalid raster tile URL');
+        (notFoundErr as unknown as { status: number }).status = 404;
+        throw notFoundErr;
+      }
       const kind = match[1] as 'aerial' | 'dem';
       const z = parseInt(match[2], 10);
       const x = parseInt(match[3], 10);
@@ -78,7 +85,9 @@ export function registerMapProtocols(): void {
       if (cached && cached.byteLength > 0) {
         return { data: cached };
       }
-      throw new Error(`Offline raster tile not cached: ${kind}/${z}/${x}/${y}`);
+      const notFoundErr = new Error(`Offline raster tile not cached: ${kind}/${z}/${x}/${y}`);
+      (notFoundErr as unknown as { status: number }).status = 404;
+      throw notFoundErr;
     }
   );
 
@@ -242,8 +251,9 @@ export function buildOfflineVectorStyle(theme: 'day' | 'night', show3DBuildings:
       offline_osm: {
         type: 'vector',
         tiles: ['achour-offline://{z}/{x}/{y}.pbf'],
-        minzoom: 6,
+        minzoom: 5,
         maxzoom: 14,
+        sparse: true,
       },
     },
     layers,

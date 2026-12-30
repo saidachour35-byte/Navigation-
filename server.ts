@@ -1,0 +1,471 @@
+import fs from 'node:fs';
+import 'dotenv/config';
+import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GoogleGenAI } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const isProd = process.env.NODE_ENV === 'production';
+
+// Audio TTS requires apiVersion: "v1beta" (SDK 3.x defaults to v1).
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+const LANG_TO_BCP47: Record<string, string> = {
+  ar: 'ar-SA',
+  tr: 'tr-TR',
+  de: 'de-DE',
+  en: 'en-US',
+};
+
+interface StudioVoiceDef {
+  id: string;
+  gender: 'male' | 'female';
+  style: string;
+}
+
+// 10 real, genuinely distinct Gemini 3.8 TTS studio voices (5 male + 5 female).
+// Verified live against gemini-3.8-flash-lite-tts across ar-SA, tr-TR, de-DE, and en-US.
+const STUDIO_VOICES: Record<string, StudioVoiceDef> = {
+  Charon: {
+    id: 'Charon',
+    gender: 'male',
+    style: 'Deep, calm, authoritative highway navigation guide with a steady, measured pace and crisp enunciation',
+  },
+  Fenrir: {
+    id: 'Fenrir',
+    gender: 'male',
+    style: 'Bold, resonant, deep male navigator with a confident, commanding road presence',
+  },
+  Puck: {
+    id: 'Puck',
+    gender: 'male',
+    style: 'Bright, friendly, alert male co-pilot with crisp, articulate turn-by-turn cadence',
+  },
+  Orus: {
+    id: 'Orus',
+    gender: 'male',
+    style: 'Firm, classical, broadcast-quality male announcer with sharp diction and concise phrasing',
+  },
+  Algenib: {
+    id: 'Algenib',
+    gender: 'male',
+    style: 'Warm, mature, slightly gravelly veteran driver voice with a relaxed, reassuring tempo',
+  },
+  Kore: {
+    id: 'Kore',
+    gender: 'female',
+    style: 'Clear, professional, balanced female studio guide with neutral, effortless articulation',
+  },
+  Zephyr: {
+    id: 'Zephyr',
+    gender: 'female',
+    style: 'Light, bright, modern female assistant voice with brisk clarity for urban driving',
+  },
+  Aoede: {
+    id: 'Aoede',
+    gender: 'female',
+    style: 'Smooth, articulate, expressive female voice with crisp, steady guidance delivery',
+  },
+  Leda: {
+    id: 'Leda',
+    gender: 'female',
+    style: 'Youthful, warm, crisp female navigator with natural everyday clarity',
+  },
+  Sulafat: {
+    id: 'Sulafat',
+    gender: 'female',
+    style: 'Warm, rich, soothing British female voice tailored for calm long-distance driving',
+  },
+};
+
+// Direct 1:1 mapping for every catalog voice profile (4 distinct speakers per language: 2M + 2F).
+const CATALOG_VOICE_TO_STUDIO: Record<string, { studioId: string; style: string; bcp47?: string }> = {
+  // Arabic (2M + 2F — 4 distinct studio speakers)
+  ar_kareem: {
+    studioId: 'Charon',
+    style: 'Clear, steady, calm Arabic male car navigation narrator speaking Modern Standard Arabic clearly',
+    bcp47: 'ar-SA',
+  },
+  ar_clartts: {
+    studioId: 'Orus',
+    style: 'Crisp, classical, authoritative Arabic male broadcast navigator with firm articulation',
+    bcp47: 'ar-SA',
+  },
+  ar_noura: {
+    studioId: 'Kore',
+    style: 'Warm, natural, calm Arabic female navigation guide with gentle, clear pronunciation',
+    bcp47: 'ar-SA',
+  },
+  ar_dii: {
+    studioId: 'Aoede',
+    style: 'Bright, articulate, alert Arabic female co-pilot with crisp, confident cadence',
+    bcp47: 'ar-SA',
+  },
+  // German (2M + 2F — 4 distinct studio speakers)
+  de_thorsten: {
+    studioId: 'Charon',
+    style: 'Clear, calm, standard German male highway navigation announcer with steady pacing',
+    bcp47: 'de-DE',
+  },
+  de_karlsson: {
+    studioId: 'Fenrir',
+    style: 'Deep, resonant, bold German male navigator voice with strong presence',
+    bcp47: 'de-DE',
+  },
+  de_kerstin: {
+    studioId: 'Kore',
+    style: 'Friendly, clear, balanced German female navigation voice with crisp diction',
+    bcp47: 'de-DE',
+  },
+  de_eva_k: {
+    studioId: 'Zephyr',
+    style: 'Light, brisk, youthful German female urban driving assistant with bright tone',
+    bcp47: 'de-DE',
+  },
+  // English (2M + 2F — 4 distinct studio speakers)
+  en_joe: {
+    studioId: 'Fenrir',
+    style: 'Warm, deep US English male highway navigator with a steady reassuring voice',
+    bcp47: 'en-US',
+  },
+  en_john: {
+    studioId: 'Puck',
+    style: 'Articulate, alert, crisp US English male co-pilot with upbeat clarity',
+    bcp47: 'en-US',
+  },
+  en_kristin: {
+    studioId: 'Leda',
+    style: 'Natural, warm, crisp US English female navigator for clear everyday driving',
+    bcp47: 'en-US',
+  },
+  en_cori: {
+    studioId: 'Sulafat',
+    style: 'Crisp, smooth British English female navigation guide with calm polished delivery',
+    bcp47: 'en-GB',
+  },
+  // Turkish (2M + 2F — 4 distinct studio speakers)
+  tr_fahrettin: {
+    studioId: 'Charon',
+    style: 'Clear, calm, authoritative Turkish male navigation guide with steady pacing',
+    bcp47: 'tr-TR',
+  },
+  tr_fettah: {
+    studioId: 'Algenib',
+    style: 'Warm, mature, resonant Turkish male navigator voice with reassuring road tone',
+    bcp47: 'tr-TR',
+  },
+  tr_antalia: {
+    studioId: 'Kore',
+    style: 'Calm, balanced, clear Turkish female navigation guide with smooth diction',
+    bcp47: 'tr-TR',
+  },
+  tr_ilkiz: {
+    studioId: 'Leda',
+    style: 'Bright, expressive, alert Turkish female navigator with lively clarity',
+    bcp47: 'tr-TR',
+  },
+};
+
+interface CachedAudio {
+  data: string;
+  mimeType: string;
+}
+
+// Bounded in-memory LRU cache to keep memory low and avoid redundant TTS synthesis calls.
+const MAX_CACHE_ENTRIES = 120;
+const ttsCache = new Map<string, CachedAudio>();
+let liteQuotaCooldownUntil = 0;
+
+function cacheGet(key: string): CachedAudio | undefined {
+  const hit = ttsCache.get(key);
+  if (!hit) return undefined;
+  ttsCache.delete(key);
+  ttsCache.set(key, hit);
+  return hit;
+}
+
+function cacheSet(key: string, value: CachedAudio): void {
+  if (ttsCache.has(key)) ttsCache.delete(key);
+  ttsCache.set(key, value);
+  if (ttsCache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = ttsCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      ttsCache.delete(oldestKey);
+    }
+  }
+}
+
+function parseRetrySeconds(message: string): number | undefined {
+  const match = message.match(/retry\s+in\s+(\d+(?:\.\d+)?)s/i);
+  if (match) return Math.max(1, Math.ceil(Number(match[1])));
+  return undefined;
+}
+
+function normalizeLanguageKey(rawLang: unknown): { shortLang: string; bcp47?: string } {
+  const cleaned = typeof rawLang === 'string' ? rawLang.trim().replace('_', '-') : 'en';
+  const lower = cleaned.toLowerCase();
+  const base = lower.split('-')[0];
+  if (!LANG_TO_BCP47[base]) {
+    return { shortLang: lower };
+  }
+  const exactKnown = lower === 'en-gb' ? 'en-GB' : LANG_TO_BCP47[base];
+  return { shortLang: base, bcp47: exactKnown };
+}
+
+const app = express();
+app.use(express.json({ limit: '64kb' }));
+
+app.get('/api/tts/voices', (_req, res) => {
+  res.json({
+    ok: true,
+    engine: 'gemini-3.8-flash-lite-tts',
+    voices: Object.values(STUDIO_VOICES),
+    catalogMap: CATALOG_VOICE_TO_STUDIO,
+  });
+});
+
+app.post('/api/tts', async (req, res) => {
+  const body = (req.body || {}) as {
+    text?: unknown;
+    lang?: unknown;
+    voice?: unknown;
+  };
+
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  const { shortLang, bcp47: resolvedLang } = normalizeLanguageKey(body.lang);
+  const rawVoice = typeof body.voice === 'string' ? body.voice.trim() : '';
+  const voiceKey = rawVoice.startsWith('studio:') ? rawVoice.slice(7) : rawVoice;
+
+  if (!text) {
+    res.status(400).json({ ok: false, error: 'Missing text to synthesize.' });
+    return;
+  }
+  if (text.length > 400) {
+    res.status(400).json({ ok: false, error: 'Text exceeds maximum length (400 characters).' });
+    return;
+  }
+
+  if (!resolvedLang) {
+    res.status(400).json({ ok: false, error: `Unsupported language: ${shortLang}` });
+    return;
+  }
+
+  const catalogSpec = CATALOG_VOICE_TO_STUDIO[voiceKey];
+  const studioId = catalogSpec?.studioId || voiceKey;
+  const voiceDef = STUDIO_VOICES[studioId];
+  if (!voiceDef) {
+    res.status(400).json({ ok: false, error: `Unknown studio voice: ${voiceKey}` });
+    return;
+  }
+
+  const bcp47 = catalogSpec?.bcp47 || resolvedLang;
+  const effectiveStyle = catalogSpec?.style || voiceDef.style;
+  const cacheKey = `${voiceKey}::${voiceDef.id}::${bcp47}::${text}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) {
+    res.json({
+      ok: true,
+      audioBase64: cached.data,
+      mimeType: cached.mimeType,
+      voice: voiceKey,
+      studioVoice: voiceDef.id,
+      lang: bcp47,
+      cached: true,
+    });
+    return;
+  }
+
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({
+      ok: false,
+      error: 'Studio TTS service is not configured on this server.',
+    });
+    return;
+  }
+
+  const synthesizeWithModel = async (modelId: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts') => {
+    return audioAi.interactions.create({
+      model: modelId,
+      input: [
+        {
+          type: 'text',
+          text,
+          annotations: [
+            {
+              type: 'speech_metadata',
+              style: effectiveStyle,
+            },
+          ],
+        },
+      ],
+      response_format: { type: 'audio' },
+      generation_config: {
+        speech_config: [
+          {
+            language: bcp47,
+            voice: voiceDef.id,
+          },
+        ],
+      },
+      store: false,
+    });
+  };
+
+  const modelsToTry: Array<'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts'> =
+    Date.now() < liteQuotaCooldownUntil
+      ? ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']
+      : ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
+
+  let lastErr: unknown = null;
+  for (const modelId of modelsToTry) {
+    try {
+      const interaction = await synthesizeWithModel(modelId);
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        lastErr = new Error('TTS model returned no audio data.');
+        continue;
+      }
+
+      const mimeType = audio.mime_type || 'audio/wav';
+      cacheSet(cacheKey, { data: audio.data, mimeType });
+
+      res.json({
+        ok: true,
+        audioBase64: audio.data,
+        mimeType,
+        voice: voiceKey,
+        studioVoice: voiceDef.id,
+        model: modelId,
+        lang: bcp47,
+        cached: false,
+      });
+      return;
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err || 'TTS request failed');
+      const isRateLimit = /429|rate limit|resource_exhausted/i.test(msg);
+      if (isRateLimit && modelId === 'gemini-3.8-flash-lite-tts') {
+        liteQuotaCooldownUntil = Date.now() + 15 * 60 * 1000;
+        continue;
+      }
+      if (!isRateLimit) {
+        break;
+      }
+    }
+  }
+
+  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr || 'TTS request failed');
+  const isRateLimit = /429|rate limit|resource_exhausted/i.test(msg);
+  const isAuthError = /403|permission_denied|api_key_invalid/i.test(msg);
+  const retryAfterSec = parseRetrySeconds(msg);
+
+  if (isRateLimit) {
+    res.status(429).json({
+      ok: false,
+      error: retryAfterSec
+        ? `Rate limit reached. Please wait ${retryAfterSec}s and try again.`
+        : 'Rate limit reached. Please wait a few seconds and try again.',
+      retryAfterSec,
+    });
+    return;
+  }
+
+  if (isAuthError) {
+    res.status(403).json({
+      ok: false,
+      error: 'TTS service authorization failed. Please verify the server configuration.',
+    });
+    return;
+  }
+
+  res.status(502).json({
+    ok: false,
+    error: `Studio TTS error: ${msg}`,
+  });
+});
+
+async function startServer() {
+  const publicDir = path.join(__dirname, 'public');
+  app.use(
+    '/tts-runtime',
+    express.static(path.join(publicDir, 'tts-runtime'), {
+      maxAge: '7d',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.wasm')) res.setHeader('Content-Type', 'application/wasm');
+        else if (filePath.endsWith('.js')) res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      },
+    })
+  );
+  app.use(
+    '/voice-previews',
+    express.static(path.join(publicDir, 'voice-previews'), {
+      maxAge: '7d',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.wav')) res.setHeader('Content-Type', 'audio/wav');
+      },
+    })
+  );
+  app.get('/voice-previews/:filename', (req, res) => {
+    const filename = path.basename(req.params.filename || '');
+    const filePath = path.join(publicDir, 'voice-previews', filename);
+    if (fs.existsSync(filePath)) {
+      res.setHeader('Content-Type', 'audio/wav');
+      return res.sendFile(filePath);
+    }
+    res.status(404).json({ ok: false, error: 'Voice preview not found.' });
+  });
+
+  const distDir = path.join(__dirname, 'dist');
+  const hasDist = fs.existsSync(distDir) && fs.existsSync(path.join(distDir, 'index.html'));
+  if (!isProd && !hasDist) {
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+      console.log('[achour-server] using Vite development middleware');
+    } catch (e) {
+      console.warn('[achour-server] Vite dev server failed to start, falling back to static dist if available:', e);
+      if (hasDist) {
+        app.use(express.static(distDir));
+        app.get('*', (_req, res) => res.sendFile(path.join(distDir, 'index.html')));
+      }
+    }
+  } else {
+    if (!hasDist) {
+      console.warn('[achour-server] Production mode or dist missing, attempting to serve static files from dist');
+    }
+    app.use(express.static(hasDist ? distDir : publicDir));
+    app.get('*', (_req, res) => {
+      const target = hasDist ? path.join(distDir, 'index.html') : path.join(publicDir, 'index.html');
+      if (fs.existsSync(target)) {
+        res.sendFile(target);
+      } else {
+        res.status(404).send('Achour Navigation build missing. Please run npm run build.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[achour-server] listening on http://0.0.0.0:${PORT} (${isProd ? 'prod' : 'dev'})`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('[achour-server] failed to start:', err);
+  process.exit(1);
+});

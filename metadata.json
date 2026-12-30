@@ -1,0 +1,6 @@
+{
+  "name": "Achour Navigation",
+  "description": "Offline-ready 3D GPS navigation app for Android phones and car head units, powered by MapLibre GL JS and OpenStreetMap.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

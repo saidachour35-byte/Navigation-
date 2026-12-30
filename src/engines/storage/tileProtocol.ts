@@ -1,9 +1,9 @@
 import * as maplibregl from 'maplibre-gl';
 import { PMTiles, Protocol } from 'pmtiles';
-import { getRasterTile, getVectorTile } from './offlineDb';
-
+import { getPmtilesFile, getRasterTile, getVectorTile } from './offlineDb';
 let initialized = false;
-
+let pmtilesProtocol: Protocol | null = null;
+const localPmtilesArchives = new Map<string, PMTiles>();
 function throwIfAborted(abortController: AbortController): void {
   if (abortController.signal.aborted) {
     const error = new Error('Tile request aborted');

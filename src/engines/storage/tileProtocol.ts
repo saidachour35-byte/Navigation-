@@ -59,9 +59,8 @@ export function registerMapProtocols(): void {
       }
     }
 
-    // Throwing when uncached lets MapLibre overzoom/upscale the highest cached parent tile
-    // instead of treating ArrayBuffer(0) as an empty tile and blanking the map.
-    throw new Error(`Offline vector tile not cached: ${z}/${x}/${y}`);
+    // Return empty array buffer so MapLibre handles missing tiles gracefully without throwing blank map errors
+    return { data: new ArrayBuffer(0) };
   });
 
   maplibregl.addProtocol(

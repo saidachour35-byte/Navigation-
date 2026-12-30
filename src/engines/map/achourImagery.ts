@@ -239,7 +239,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const maxAerialZoom = opts.qualityTier === 'lite' ? 18 : 19;
 
   // Crisp true-color aerial rendering without over-contrast wash at deep zoom
-  const bg = isNight ? '#111e33' : '#cbd7e0';
+  const bg = isNight ? '#111e33' : '#1e293b';
   const aerialSaturation: maplibregl.DataDrivenPropertyValueSpecification<number> = isNight
     ? -0.18
     : isHybrid

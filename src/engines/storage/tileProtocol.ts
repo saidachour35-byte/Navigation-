@@ -201,7 +201,52 @@ pmtilesProtocol = new Protocol();
     }
   );
 }
+export async function registerLocalPmtilesArchive(id: string): Promise<void> {
+  registerMapProtocols();
 
+  if (!pmtilesProtocol) {
+    throw new Error('PMTiles protocol is not initialized.');
+  }
+
+  if (localPmtilesArchives.has(id)) return;
+
+  const stored = await getPmtilesFile(id);
+
+  if (!stored) {
+    throw new Error(`PMTiles file not found: ${id}`);
+  }
+
+  const source = {
+    getKey: () => `achour-local://${id}`,
+
+    async getBytes(
+      offset: number,
+      length: number,
+      signal?: AbortSignal
+    ) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      const data = await stored.blob
+        .slice(offset, offset + length)
+        .arrayBuffer();
+
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      return { data };
+    },
+  };
+
+  const archive = new PMTiles(source);
+
+  await archive.getHeader();
+
+  pmtilesProtocol.add(archive);
+  localPmtilesArchives.set(id, archive);
+}
 /**
  * Builds a clean offline-safe MapLibre vector style using local IndexedDB tiles
  * (3D extruded buildings, water, parks, roads) with zero external satellite layers.

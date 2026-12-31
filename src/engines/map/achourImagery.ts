@@ -212,7 +212,8 @@ export function buildAerialTileFetchUrl(
 export interface AchourStyleOptions {
   visualStyle: MapVisualStyleId;
   effectiveTheme: 'day' | 'night';
-  isOnline: boolean;
+  /** @deprecated Connectivity no longer alters the map style. Retained for caller compatibility. */
+  isOnline?: boolean;
   qualityTier: ResolvedQualityTier;
   show3DBuildings: boolean;
   show3DTerrain: boolean;
@@ -221,40 +222,33 @@ export interface AchourStyleOptions {
   offlineVectorSchema?: 'openmaptiles' | 'protomaps' | 'unknown';
   hasOfflineAerial?: boolean;
   hasOfflineDem?: boolean;
+  tileCacheBust?: number | string;
 }
 
 /**
- * Builds the standalone **Achour Navigation Photorealistic 3D Map Style**.
+ * Builds the SINGLE permanent **Achour Navigation 3D Map Style**.
  *
- * Unlike stock OpenFreeMap styles (`liberty`/`dark`), this style is fully owned
- * by Achour Navigation and unifies:
- *   1. Real open-licensed aerial orthophotos (Europe Sentinel-2 base + NL PDOK 8cm
- *      + DE NRW/Bayern/Niedersachsen/Hessen/Berlin-Brandenburg 10–20cm DOP).
- *   2. Real 3D elevation terrain (AWS Open Data Terrarium DEM) + soft hillshade.
- *   3. Crisp asphalt highway/bridge/tunnel geometry, lane decks, water sheen,
- *      park canopy tints, and realistic height-graded 3D architectural buildings.
- *   4. Identical visual grammar online and offline (via `achour-offline://` & `achour-raster://`).
+ * ZERO dependence on `navigator.onLine`, Airplane Mode, or style swapping:
+ *   1. Vector tiles ALWAYS flow through `achour-offline://` (local PMTiles -> IDB -> LRU -> reachable network -> sparse parent 404).
+ *   2. Aerial orthophotos & Terrarium DEM ALWAYS flow through `achour-raster://` (local PMTiles -> IDB -> LRU -> reachable network -> transparent 404).
+ *   3. Glyphs ALWAYS flow through `achour-glyphs://` (LRU -> reachable network -> immediate 404 so MapLibre uses local TinySDF).
+ *   4. Landuse / park / wood vector layers sit BELOW `achour-aerial-primary`, so missing aerial tiles
+ *      transparently reveal the full-color Achour vector base underneath — per tile, zero flash, zero `setStyle`.
+ *   5. Roads and height-graded 3D buildings stay crisp and legible at all zooms without fading out.
  */
 export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleSpecification {
   const isNight = opts.effectiveTheme === 'night' || opts.visualStyle === 'night-vision';
   const showAerial =
     opts.visualStyle === 'photorealistic' || opts.visualStyle === 'hybrid-3d' || opts.visualStyle === 'night-vision';
   const isHybrid = opts.visualStyle === 'hybrid-3d';
-  const isOffline = !opts.isOnline;
-  const hasOfflineAerial = opts.isOnline || opts.hasOfflineAerial === true;
-  const hasOfflineDem = opts.isOnline || opts.hasOfflineDem === true;
-  const useOfflineAerial = showAerial && isOffline && hasOfflineAerial;
-  const useTerrain = opts.show3DTerrain && opts.qualityTier !== 'lite' && hasOfflineDem;
-  const useProtomaps = isOffline && opts.offlineVectorSchema === 'protomaps';
+  const useTerrain = opts.show3DTerrain && opts.qualityTier !== 'lite';
+  const useProtomaps = opts.offlineVectorSchema === 'protomaps';
   const maxAerialZoom = opts.qualityTier === 'lite' ? 18 : 19;
+  const maxVectorZoom = Math.max(14, opts.offlineVectorMaxZoom ?? 14);
+  const bustQuery = opts.tileCacheBust !== undefined ? `?v=${encodeURIComponent(String(opts.tileCacheBust))}` : '';
 
-  // Crisp navigation styling: when offline without aerial orthophotos, provide a clean,
-  // high-contrast palette (warm daylight terrain + bright white streets / amber Autobahns; deep navy cockpit at night)
-  const bg = isNight
-    ? '#0f172a'
-    : isOffline
-      ? '#ebe8e1'
-      : '#cbd7e0';
+  // Clean high-contrast base canvas revealed seamlessly wherever aerial tiles are absent
+  const bg = isNight ? '#0f172a' : '#ebe8e1';
 
   const aerialSaturation: maplibregl.DataDrivenPropertyValueSpecification<number> = isNight
     ? -0.18
@@ -270,25 +264,14 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const aerialBrightnessMin = isNight ? 0.05 : 0.0;
   const aerialOpacity = isHybrid ? 0.65 : isNight ? 0.88 : 1.0;
 
-  const motorwayCore = isNight
-    ? (isOffline ? '#f59e0b' : '#394f70')
-    : (isOffline ? '#f59e0b' : isHybrid ? '#f4c76b' : '#334155');
-  const motorwayCasing = isNight
-    ? (isOffline ? '#92400e' : '#64748b')
-    : (isOffline ? '#b45309' : isHybrid ? '#b45309' : '#e2e8f0');
-  const roadMajorCore = isNight
-    ? (isOffline ? '#475569' : '#2e415c')
-    : (isOffline ? '#ffffff' : isHybrid ? '#ffffff' : '#3b4858');
-  const roadMajorCasing = isNight
-    ? (isOffline ? '#64748b' : '#475569')
-    : (isOffline ? '#cbd5e1' : isHybrid ? '#cbd5e1' : '#e2e8f0');
-  const roadMinorCore = isNight
-    ? (isOffline ? '#334155' : '#233349')
-    : (isOffline ? '#ffffff' : isHybrid ? '#f1f5f9' : '#475569');
-  const roadMinorCasing = isNight
-    ? (isOffline ? '#475569' : '#334155')
-    : (isOffline ? '#e2e8f0' : isHybrid ? '#cbd5e1' : '#94a3b8');
-  const roadOpacity = isOffline ? 1.0 : isHybrid ? 0.94 : isNight ? 0.84 : 0.68;
+  // Unified crisp Achour navigation palette — unmistakable over BOTH photorealistic aerials and vector base
+  const motorwayCore = isNight ? '#f59e0b' : isHybrid ? '#f4c76b' : '#f59e0b';
+  const motorwayCasing = isNight ? '#92400e' : '#b45309';
+  const roadMajorCore = isNight ? '#475569' : '#ffffff';
+  const roadMajorCasing = isNight ? '#64748b' : '#cbd5e1';
+  const roadMinorCore = isNight ? '#334155' : '#ffffff';
+  const roadMinorCasing = isNight ? '#475569' : '#e2e8f0';
+  const roadOpacity = isHybrid ? 0.94 : isNight ? 0.94 : 0.96;
 
   const buildingColorDay = '#e0cfb7';
   const buildingColorMidDay = '#c6d1de';
@@ -298,27 +281,20 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
 
   const sources: Record<string, maplibregl.SourceSpecification> = {};
 
-  // 1. Vector geometry source (data only — NOT external stock styles!)
-  sources.achour_vec = opts.isOnline
-    ? {
-        type: 'vector',
-        url: OPENMAPTILES_VECTOR_SOURCE_URL,
-      }
-    : {
-        type: 'vector',
-        tiles: ['achour-offline://{z}/{x}/{y}.pbf'],
-        minzoom: opts.offlineVectorMinZoom ?? 5,
-        maxzoom: opts.offlineVectorMaxZoom ?? 14,
-        sparse: true,
-      };
+  // 1. Unified local-first vector source (never swaps URL on connectivity changes)
+  sources.achour_vec = {
+    type: 'vector',
+    tiles: [`achour-offline://{z}/{x}/{y}.pbf${bustQuery}`],
+    minzoom: 0,
+    maxzoom: maxVectorZoom,
+    sparse: true,
+  };
 
-  // 2. Real Terrain DEM source (online direct OR cached achour-raster:// offline)
+  // 2. Unified local-first Terrain DEM source
   if (useTerrain) {
     sources.achour_dem = {
       type: 'raster-dem',
-      tiles: opts.isOnline
-        ? [TERRAIN_DEM_TILE_URL]
-        : ['achour-raster://dem/{z}/{x}/{y}.png'],
+      tiles: [`achour-raster://dem/{z}/{x}/{y}.png${bustQuery}`],
       tileSize: 256,
       encoding: 'terrarium',
       maxzoom: 15,
@@ -326,28 +302,16 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
     };
   }
 
-  // 3. Open-licensed aerial imagery (Esri World Imagery online; cached achour-raster:// offline)
-  const primaryOnlineAerial = AERIAL_SOURCES.find((spec) => spec.id === 'world-imagery') ?? AERIAL_SOURCES[0];
+  // 3. Unified local-first aerial imagery source
   if (showAerial) {
-    if (opts.isOnline) {
-      sources.aerial_primary = {
-        type: 'raster',
-        tiles: [primaryOnlineAerial.tileUrl],
-        tileSize: 256,
-        minzoom: primaryOnlineAerial.minzoom,
-        maxzoom: Math.min(primaryOnlineAerial.maxzoom, maxAerialZoom),
-        attribution: primaryOnlineAerial.attribution,
-      };
-    } else if (useOfflineAerial) {
-      sources.aerial_offline = {
-        type: 'raster',
-        tiles: ['achour-raster://aerial/{z}/{x}/{y}.jpg'],
-        tileSize: 256,
-        minzoom: 8,
-        maxzoom: 16,
-        attribution: 'Offline Orthophotos (CC0 / dl-de)',
-      };
-    }
+    sources.aerial_primary = {
+      type: 'raster',
+      tiles: [`achour-raster://aerial/{z}/{x}/{y}.jpg${bustQuery}`],
+      tileSize: 256,
+      minzoom: 0,
+      maxzoom: maxAerialZoom,
+      attribution: 'Tiles © Esri / Offline Orthophotos (CC0 / dl-de)',
+    };
   }
 
   const layers: maplibregl.LayerSpecification[] = [
@@ -356,41 +320,97 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       type: 'background',
       paint: { 'background-color': bg },
     },
+    // Vector landuse/park/wood ALWAYS sit UNDER `achour-aerial-primary`.
+    // Online (aerial present): photorealistic imagery covers them naturally.
+    // Offline / tunnel / 404 (aerial absent): missing aerial tiles are transparent and reveal
+    // this complete full-color Achour vector base underneath with zero `setStyle` or blank canvas.
+    {
+      id: 'achour-landuse-urban',
+      type: 'fill',
+      source: 'achour_vec',
+      'source-layer': 'landuse',
+      filter: useProtomaps
+        ? ['in', ['get', 'kind'], ['literal', ['residential', 'commercial', 'industrial', 'retail']]]
+        : ['in', ['get', 'class'], ['literal', ['residential', 'commercial', 'industrial', 'retail', 'suburb']]],
+      minzoom: 11.5,
+      paint: {
+        'fill-color': isNight
+          ? [
+              'match',
+              ['get', useProtomaps ? 'kind' : 'class'],
+              'industrial',
+              '#182438',
+              'commercial',
+              '#1c2b42',
+              'retail',
+              '#212d45',
+              '#152236',
+            ]
+          : [
+              'match',
+              ['get', useProtomaps ? 'kind' : 'class'],
+              'industrial',
+              '#d4d8dd',
+              'commercial',
+              '#e0dcd6',
+              'retail',
+              '#e5ddd5',
+              '#dde0dd',
+            ],
+        'fill-opacity': 0.72,
+      },
+    },
+    {
+      id: 'achour-landcover-park',
+      type: 'fill',
+      source: 'achour_vec',
+      'source-layer': useProtomaps ? 'landuse' : 'park',
+      ...(useProtomaps
+        ? {
+            filter: [
+              'in',
+              ['get', 'kind'],
+              ['literal', ['park', 'nature_reserve', 'national_park', 'garden', 'golf_course']],
+            ] as maplibregl.FilterSpecification,
+          }
+        : {}),
+      paint: {
+        'fill-color': isNight ? '#1b4b3b' : '#3f7d4b',
+        'fill-opacity': 0.56,
+      },
+    },
+    {
+      id: 'achour-landcover-wood',
+      type: 'fill',
+      source: 'achour_vec',
+      'source-layer': useProtomaps ? 'landuse' : 'landcover',
+      filter: useProtomaps
+        ? ['in', ['get', 'kind'], ['literal', ['forest', 'wood', 'grass', 'meadow', 'farmland']]]
+        : ['in', ['get', 'class'], ['literal', ['wood', 'forest', 'grass']]],
+      paint: {
+        'fill-color': isNight ? '#174032' : '#366f42',
+        'fill-opacity': 0.5,
+      },
+    },
   ];
 
-  // Add aerial raster layers with zero fade duration to eliminate flashing while driving
+  // Aerial raster sits cleanly above base landuse/parks and below water/roads/3D buildings.
+  // Zero fade duration eliminates flashing while driving through tunnels or dead zones.
   if (showAerial) {
-    if (opts.isOnline) {
-      layers.push({
-        id: 'achour-aerial-primary',
-        type: 'raster',
-        source: 'aerial_primary',
-        paint: {
-          'raster-opacity': aerialOpacity,
-          'raster-saturation': aerialSaturation,
-          'raster-contrast': aerialContrast,
-          'raster-brightness-min': aerialBrightnessMin,
-          'raster-brightness-max': aerialBrightnessMax,
-          'raster-fade-duration': 0,
-          'raster-resampling': 'linear',
-        },
-      });
-    } else if (useOfflineAerial) {
-      layers.push({
-        id: 'achour-aerial-offline',
-        type: 'raster',
-        source: 'aerial_offline',
-        paint: {
-          'raster-opacity': aerialOpacity,
-          'raster-saturation': aerialSaturation,
-          'raster-contrast': aerialContrast,
-          'raster-brightness-min': aerialBrightnessMin,
-          'raster-brightness-max': aerialBrightnessMax,
-          'raster-fade-duration': 0,
-          'raster-resampling': 'linear',
-        },
-      });
-    }
+    layers.push({
+      id: 'achour-aerial-primary',
+      type: 'raster',
+      source: 'aerial_primary',
+      paint: {
+        'raster-opacity': aerialOpacity,
+        'raster-saturation': aerialSaturation,
+        'raster-contrast': aerialContrast,
+        'raster-brightness-min': aerialBrightnessMin,
+        'raster-brightness-max': aerialBrightnessMax,
+        'raster-fade-duration': 0,
+        'raster-resampling': 'linear',
+      },
+    });
   }
 
   // Balanced moonlit hillshade for hills & valleys, fading smoothly at close street zoom so aerial photos stay sharp
@@ -416,83 +436,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
     });
   }
 
-  // Vector landuse/park/wood fills are rendered ONLY for hybrid-3d or offline fallback
-  // so live photorealistic aerial photography shows pure natural terrain without a green veil.
-  if (!opts.isOnline || isHybrid || !showAerial) {
-    layers.push(
-      {
-        id: 'achour-landuse-urban',
-        type: 'fill',
-        source: 'achour_vec',
-        'source-layer': 'landuse',
-        filter: useProtomaps
-          ? ['in', ['get', 'kind'], ['literal', ['residential', 'commercial', 'industrial', 'retail']]]
-          : ['in', ['get', 'class'], ['literal', ['residential', 'commercial', 'industrial', 'retail', 'suburb']]],
-        minzoom: 12,
-        paint: {
-          'fill-color': isNight
-            ? [
-                'match',
-                ['get', useProtomaps ? 'kind' : 'class'],
-                'industrial',
-                '#182438',
-                'commercial',
-                '#1c2b42',
-                'retail',
-                '#212d45',
-                '#152236',
-              ]
-            : [
-                'match',
-                ['get', useProtomaps ? 'kind' : 'class'],
-                'industrial',
-                '#d4d8dd',
-                'commercial',
-                '#e0dcd6',
-                'retail',
-                '#e5ddd5',
-                '#dde0dd',
-              ],
-          'fill-opacity': opts.isOnline ? 0.56 : 0.72,
-        },
-      },
-      {
-        id: 'achour-landcover-park',
-        type: 'fill',
-        source: 'achour_vec',
-        'source-layer': useProtomaps ? 'landuse' : 'park',
-        ...(useProtomaps
-          ? {
-              filter: [
-                'in',
-                ['get', 'kind'],
-                ['literal', ['park', 'nature_reserve', 'national_park', 'garden', 'golf_course']],
-              ] as maplibregl.FilterSpecification,
-            }
-          : {}),
-        paint: {
-          'fill-color': isNight ? '#1b4b3b' : '#3f7d4b',
-          'fill-opacity': opts.isOnline ? 0.42 : 0.56,
-        },
-      },
-      {
-        id: 'achour-landcover-wood',
-        type: 'fill',
-        source: 'achour_vec',
-        'source-layer': useProtomaps ? 'landuse' : 'landcover',
-        filter: useProtomaps
-          ? ['in', ['get', 'kind'], ['literal', ['forest', 'wood', 'grass', 'meadow', 'farmland']]]
-          : ['in', ['get', 'class'], ['literal', ['wood', 'forest', 'grass']]],
-        paint: {
-          'fill-color': isNight ? '#174032' : '#366f42',
-          'fill-opacity': opts.isOnline ? 0.36 : 0.5,
-        },
-      }
-    );
-  }
-
-  // Subtle photorealistic water tint so rivers (e.g. Rhine) and lakes read unmistakably
-  // as real satellite water while preserving natural depth, ripples, sandbanks & boat wakes.
+  // Crisp water geometry drawn above aerial so rivers (e.g. Rhine) and lakes stay unmistakable online & offline
   layers.push(
     {
       id: 'achour-water-fill',
@@ -506,13 +450,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         : {}),
       paint: {
         'fill-color': isNight ? '#0e2842' : '#1b4f6e',
-        'fill-opacity': !opts.isOnline
-          ? 0.82
-          : isHybrid
-            ? 0.68
-            : isNight
-              ? 0.42
-              : 0.3,
+        'fill-opacity': isHybrid ? 0.68 : isNight ? 0.58 : 0.52,
       },
     },
     {
@@ -540,12 +478,10 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
           19,
           ['match', ['get', useProtomaps ? 'kind' : 'class'], 'river', 11.5, 'canal', 7.0, 3.2],
         ],
-        'line-opacity': !opts.isOnline ? 0.78 : isHybrid ? 0.6 : isNight ? 0.4 : 0.28,
+        'line-opacity': isHybrid ? 0.64 : isNight ? 0.56 : 0.48,
       },
-    }
-  );
-  if (!opts.isOnline || isHybrid) {
-    layers.push({
+    },
+    {
       id: 'achour-water-outline',
       type: 'line',
       source: 'achour_vec',
@@ -559,10 +495,10 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       paint: {
         'line-color': isNight ? '#1f4f78' : '#2e6c91',
         'line-width': ['interpolate', ['linear'], ['zoom'], 10, 0.5, 15, 1.1, 19, 1.6],
-        'line-opacity': 0.32,
+        'line-opacity': 0.34,
       },
-    });
-  }
+    }
+  );
 
   // Gentle moonlit twilight wash over aerial photos at night (preserves terrain, lakes, parks & rooftops)
   if (isNight) {
@@ -571,7 +507,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       type: 'background',
       paint: {
         'background-color': '#0d1b33',
-        'background-opacity': opts.isOnline ? 0.13 : 0.07,
+        'background-opacity': 0.1,
       },
     });
   }
@@ -600,14 +536,12 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       source: 'achour_vec',
       'source-layer': roadSourceLayer,
       filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', minorClasses]]],
-      minzoom: opts.isOnline ? 13 : 11.5,
+      minzoom: 11.5,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
         'line-color': roadMinorCasing,
         'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 1.2, 13, 1.8, 16, 7, 18, 14, 19.6, 20],
-        'line-opacity': !opts.isOnline || isHybrid
-          ? 0.72
-          : ['interpolate', ['linear'], ['zoom'], 17.0, isNight ? 0.52 : 0.42, 19.6, isNight ? 0.34 : 0.28],
+        'line-opacity': 0.72,
       },
     },
     {
@@ -616,14 +550,12 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       source: 'achour_vec',
       'source-layer': roadSourceLayer,
       filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', minorClasses]]],
-      minzoom: opts.isOnline ? 13 : 11.5,
+      minzoom: 11.5,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
         'line-color': roadMinorCore,
         'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 0.7, 13, 1.0, 16, 5.2, 18, 11, 19.6, 16],
-        'line-opacity': !opts.isOnline || isHybrid
-          ? roadOpacity * 0.9
-          : ['interpolate', ['linear'], ['zoom'], 17.0, roadOpacity * 0.82, 19.6, isNight ? 0.28 : 0.22],
+        'line-opacity': roadOpacity * 0.92,
       },
     },
     {
@@ -637,9 +569,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       paint: {
         'line-color': roadMajorCasing,
         'line-width': ['interpolate', ['linear'], ['zoom'], 9, 2.2, 14, 7.5, 16, 13, 18, 24, 19.6, 33],
-        'line-opacity': !opts.isOnline || isHybrid
-          ? 0.88
-          : ['interpolate', ['linear'], ['zoom'], 17.2, isNight ? 0.68 : 0.56, 19.6, isNight ? 0.42 : 0.34],
+        'line-opacity': 0.88,
       },
     },
     {
@@ -653,9 +583,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       paint: {
         'line-color': roadMajorCore,
         'line-width': ['interpolate', ['linear'], ['zoom'], 9, 1.4, 14, 5.5, 16, 10.5, 18, 20, 19.6, 28],
-        'line-opacity': !opts.isOnline || isHybrid
-          ? roadOpacity
-          : ['interpolate', ['linear'], ['zoom'], 17.2, roadOpacity, 19.6, isNight ? 0.38 : 0.3],
+        'line-opacity': roadOpacity,
       },
     },
     {
@@ -669,7 +597,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       paint: {
         'line-color': motorwayCasing,
         'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1.8, 12, 6, 16, 16, 18, 30],
-        'line-opacity': isHybrid ? 0.92 : isNight ? 0.8 : 0.72,
+        'line-opacity': isHybrid ? 0.94 : 0.88,
       },
     },
     {
@@ -683,7 +611,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       paint: {
         'line-color': motorwayCore,
         'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1.0, 12, 4.2, 16, 13, 18, 25],
-        'line-opacity': isHybrid ? 0.96 : isNight ? 0.86 : 0.78,
+        'line-opacity': isHybrid ? 0.98 : 0.94,
       },
     },
     // Recessed dashed tunnel corridor drawn clearly above ground surface layers
@@ -699,7 +627,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         'line-color': isNight ? '#fbbf24' : '#334155',
         'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 4.5, 16, 14, 18, 25],
         'line-dasharray': [2.2, 1.4],
-        'line-opacity': isNight ? 0.75 : 0.72,
+        'line-opacity': isNight ? 0.78 : 0.74,
       },
     },
     {
@@ -713,7 +641,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       paint: {
         'line-color': isNight ? '#0c1626' : '#1e293b',
         'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 2.8, 16, 10, 18, 19],
-        'line-opacity': 0.82,
+        'line-opacity': 0.84,
       },
     },
     // Crisp dashed white lane divider on motorways when zoomed close
@@ -731,7 +659,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         'line-color': isNight ? '#e2e8f0' : '#f8fafc',
         'line-width': ['interpolate', ['linear'], ['zoom'], 14.5, 0.8, 17, 1.6, 19, 2.5],
         'line-dasharray': [3, 4],
-        'line-opacity': isNight ? 0.76 : 0.78,
+        'line-opacity': 0.82,
       },
     },
     // Elevated bridge deck highlight (outer rails + crisp concrete deck)
@@ -746,7 +674,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       paint: {
         'line-color': isNight ? '#cbd5e1' : '#0f172a',
         'line-width': ['interpolate', ['linear'], ['zoom'], 12, 5.5, 16, 16, 18, 29],
-        'line-opacity': isNight ? 0.68 : 0.56,
+        'line-opacity': isNight ? 0.72 : 0.58,
       },
     },
     {
@@ -760,12 +688,12 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       paint: {
         'line-color': isNight ? '#4b5f7d' : '#cbd5e1',
         'line-width': ['interpolate', ['linear'], ['zoom'], 12, 3.2, 16, 11.5, 18, 23],
-        'line-opacity': isNight ? 0.65 : 0.52,
+        'line-opacity': isNight ? 0.68 : 0.55,
       },
     }
   );
 
-  // Crisp architectural building footprints + height-graded 3D extrusions
+  // Crisp architectural building footprints + height-graded 3D extrusions (ALWAYS visible, never fades to 0!)
   const buildingSourceLayer = useProtomaps ? 'buildings' : 'building';
   const buildingHeightExpr: maplibregl.ExpressionSpecification = useProtomaps
     ? ['coalesce', ['get', 'render_height'], ['get', 'height'], 8]
@@ -779,16 +707,15 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
     type: 'line',
     source: 'achour_vec',
     'source-layer': buildingSourceLayer,
-    minzoom: 14.5,
+    minzoom: 14.2,
     paint: {
       'line-color': isNight ? '#64748b' : '#475569',
-      'line-width': ['interpolate', ['linear'], ['zoom'], 14.5, 0.55, 17, 1.0, 19.6, 1.4],
-      'line-opacity': !opts.isOnline ? (isNight ? 0.68 : 0.56) : isNight ? 0.52 : 0.38,
+      'line-width': ['interpolate', ['linear'], ['zoom'], 14.2, 0.55, 17, 1.0, 19.6, 1.4],
+      'line-opacity': isNight ? 0.64 : 0.52,
     },
   });
 
   if (opts.show3DBuildings && opts.qualityTier !== 'lite') {
-    const photorealisticAerial = showAerial && !isHybrid && opts.isOnline;
     layers.push({
       id: 'achour-3d-buildings',
       type: 'fill-extrusion',
@@ -824,19 +751,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
           buildingHeightExpr,
         ],
         'fill-extrusion-base': buildingBaseExpr,
-        'fill-extrusion-opacity': photorealisticAerial
-          ? [
-              'interpolate',
-              ['linear'],
-              ['zoom'],
-              13.5,
-              isNight ? 0.84 : 0.78,
-              15.5,
-              isNight ? 0.68 : 0.6,
-              16.2,
-              0.0,
-            ]
-          : 0.92,
+        'fill-extrusion-opacity': isNight ? 0.88 : 0.9,
         'fill-extrusion-vertical-gradient': true,
       },
     });
@@ -849,12 +764,12 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       minzoom: 14,
       paint: {
         'fill-color': isNight ? '#1e2f45' : '#cbd5e1',
-        'fill-opacity': isHybrid ? 0.75 : 0.42,
+        'fill-opacity': isHybrid ? 0.75 : 0.52,
       },
     });
   }
 
-  // Crisp street, motorway ref & city labels (real OSM names) with verified glyphs & strong halos
+  // Crisp street, motorway ref & city labels (real OSM names) with unified glyphs & strong halos
   const poiSourceLayer = useProtomaps ? 'pois' : 'poi';
   const poiClassExpr: maplibregl.ExpressionSpecification = ['get', useProtomaps ? 'kind' : 'class'];
   const placeSourceLayer = useProtomaps ? 'places' : 'place';
@@ -896,9 +811,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         'text-padding': 4,
       },
       paint: {
-        'text-color': (!opts.isOnline || isHybrid) && !isNight ? '#1e293b' : '#ffffff',
-        'text-halo-color':
-          (!opts.isOnline || isHybrid) && !isNight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(15, 23, 42, 0.9)',
+        'text-color': isNight ? '#ffffff' : '#1e293b',
+        'text-halo-color': isNight ? 'rgba(15, 23, 42, 0.9)' : 'rgba(255, 255, 255, 0.94)',
         'text-halo-width': 1.8,
       },
     });
@@ -924,7 +838,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       },
       paint: {
         'text-color': '#ffffff',
-        'text-halo-color': isNight ? '#0b4da2' : '#0b4da2',
+        'text-halo-color': '#0b4da2',
         'text-halo-width': 3.6,
       },
     },
@@ -1070,9 +984,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const style: maplibregl.StyleSpecification = {
     version: 8,
     name: `Achour Navigation ${opts.visualStyle} (${isNight ? 'Night' : 'Day'})`,
-    ...(opts.isOnline
-      ? { glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf' }
-      : {}),
+    glyphs: 'achour-glyphs://{fontstack}/{range}.pbf',
     sources,
     layers,
     light: {

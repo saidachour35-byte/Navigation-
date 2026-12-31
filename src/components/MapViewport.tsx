@@ -60,11 +60,10 @@ const VEC_POI_CLASS_BY_CATEGORY: Array<{ category: PoiCategory; classes: string[
 
 function syncVectorPoiCategoryFilter(
   map: maplibregl.Map,
-  visible?: Partial<Record<PoiCategory, boolean>>,
-  isOnline = true
+  visible?: Partial<Record<PoiCategory, boolean>>
 ): void {
   if (!map.getLayer('achour-vec-pois-layer')) return;
-  const useProtomaps = !isOnline && getLocalPmtilesSummary().vectorSchema === 'protomaps';
+  const useProtomaps = getLocalPmtilesSummary().vectorSchema === 'protomaps';
   const poiClassExpr: maplibregl.ExpressionSpecification = ['get', useProtomaps ? 'kind' : 'class'];
   const allowedClasses: string[] = [];
   for (const entry of VEC_POI_CLASS_BY_CATEGORY) {
@@ -137,6 +136,7 @@ interface MapViewportProps {
   mapPrefs: MapPreferences;
   qualityTier: ResolvedQualityTier;
   carPosition: GeoPoint | null;
+  initialCenter?: GeoPoint;
   carHeading: number;
   carSpeedKmh: number;
   isNavigating: boolean;
@@ -232,8 +232,7 @@ function ensure3DBuildingsLayer(
   show3D: boolean,
   isDark: boolean,
   performanceMode: boolean,
-  detailedBuildingsActive = false,
-  isPhotorealisticAerial = true
+  detailedBuildingsActive = false
 ): void {
   if (!isStyleReady(map)) return;
   const customId = 'achour-3d-buildings';
@@ -288,41 +287,19 @@ function ensure3DBuildingsLayer(
       map.setPaintProperty(
         customId,
         'fill-extrusion-opacity',
-        isPhotorealisticAerial
-          ? detailedBuildingsActive
-            ? [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                13.5,
-                isDark ? 0.84 : 0.78,
-                14.1,
-                0.0,
-              ]
-            : [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                13.5,
-                isDark ? 0.84 : 0.78,
-                15.5,
-                isDark ? 0.68 : 0.6,
-                16.2,
-                0.0,
-              ]
-          : detailedBuildingsActive
-            ? [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                13.5,
-                0.88,
-                14.1,
-                0.0,
-              ]
-            : isDark
-              ? 0.9
-              : 0.92
+        detailedBuildingsActive
+          ? [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              13.5,
+              isDark ? 0.88 : 0.9,
+              14.1,
+              0.0,
+            ]
+          : isDark
+            ? 0.88
+            : 0.9
       );
     } catch {
       // Ignore if layer immutable during transition
@@ -1159,6 +1136,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       mapPrefs,
       qualityTier,
       carPosition,
+      initialCenter,
       carHeading,
       carSpeedKmh,
       isNavigating,
@@ -1195,6 +1173,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
     const worldLayerRef = useRef<World3DLayer | null>(null);
     const detailedBuildingsActiveRef = useRef<boolean>(false);
     const styleKeyRef = useRef<string>('');
+    const lastPmtilesVersionRef = useRef<number>(-1);
     const [pmtilesTick, setPmtilesTick] = useState(0);
     const manualZoomRef = useRef<number | null>(null);
     const isUserZoomingRef = useRef<boolean>(false);
@@ -1300,7 +1279,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
             [bbox[0], bbox[1]],
             [bbox[2], bbox[3]],
           ],
-          { padding, duration: 700, pitch: 0 }
+          { padding, duration: 700, pitch: m.getPitch() }
         );
         window.setTimeout(() => {
           isProgrammaticMoveRef.current = false;
@@ -1417,20 +1396,16 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
 
       const pmtilesSummary = getLocalPmtilesSummary();
       const makeStyleKey = (
-        online: boolean,
         theme: 'day' | 'night',
         mp: MapPreferences,
         qt: ResolvedQualityTier,
         pm: typeof pmtilesSummary
       ) =>
-        online
-          ? `on-${theme}-${mp.visualStyle}-${qt}-${mp.show3DBuildings ? 1 : 0}-${mp.show3DTerrain ? 1 : 0}`
-          : `off-${theme}-${mp.visualStyle}-${qt}-${mp.show3DBuildings ? 1 : 0}-${mp.show3DTerrain ? 1 : 0}-${pm.hasVectorArchive ? 1 : 0}-${pm.minZoom}-${pm.maxZoom}-${pm.vectorSchema}-${pm.hasRasterAerial ? 1 : 0}-${pm.hasRasterDem ? 1 : 0}`;
+        `${theme}-${mp.visualStyle}-${qt}-${mp.show3DBuildings ? 1 : 0}-${mp.show3DTerrain ? 1 : 0}-${pm.vectorSchema}`;
 
       const initialStyle = buildAchourMapStyle({
         visualStyle: mapPrefs.visualStyle,
         effectiveTheme,
-        isOnline,
         qualityTier,
         show3DBuildings: mapPrefs.show3DBuildings,
         show3DTerrain: mapPrefs.show3DTerrain,
@@ -1439,12 +1414,15 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         offlineVectorSchema: pmtilesSummary.vectorSchema,
         hasOfflineAerial: pmtilesSummary.hasRasterAerial,
         hasOfflineDem: pmtilesSummary.hasRasterDem,
+        tileCacheBust: pmtilesSummary.version,
       });
-      styleKeyRef.current = makeStyleKey(isOnline, effectiveTheme, mapPrefs, qualityTier, pmtilesSummary);
+      styleKeyRef.current = makeStyleKey(effectiveTheme, mapPrefs, qualityTier, pmtilesSummary);
+      lastPmtilesVersionRef.current = pmtilesSummary.version;
       const registeredProtocols = getRegisteredProtocolNames();
       console.info('[LOG 1] Protocols registered BEFORE MapLibre Map:', {
         achourOffline: registeredProtocols.includes('achour-offline'),
         achourRaster: registeredProtocols.includes('achour-raster'),
+        achourGlyphs: registeredProtocols.includes('achour-glyphs'),
         pmtiles: registeredProtocols.includes('pmtiles'),
         all: registeredProtocols,
       });
@@ -1454,10 +1432,14 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
           ? 1
           : Math.min(window.devicePixelRatio || 1, 2);
 
+      const mountCenter: [number, number] = initialCenter
+        ? [initialCenter.lon, initialCenter.lat]
+        : [6.957, 50.938];
+
       const map = new maplibregl.Map({
         container: containerRef.current,
         style: initialStyle,
-        center: [6.957, 50.938], // Cologne, NRW — heart of European motorway network
+        center: mountCenter,
         zoom: 14.5,
         maxZoom: 19.6,
         pitch: mapPrefs.defaultPitch,
@@ -1492,15 +1474,12 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
           isOnline: isOnNow,
         } = latestPropsRef.current;
         const isDark = t === 'night' || mp.visualStyle === 'night-vision';
-        const isPhotorealisticAerial =
-          mp.visualStyle === 'photorealistic' || mp.visualStyle === 'night-vision';
         ensure3DBuildingsLayer(
           map,
           mp.show3DBuildings,
           isDark,
           qt === 'lite',
-          detailedBuildingsActiveRef.current,
-          isPhotorealisticAerial
+          detailedBuildingsActiveRef.current
         );
         try {
           syncRouteLayers(map, r, sId, isDark, rc, true, (rid) =>
@@ -1525,7 +1504,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         }
         try {
           syncPoiLayers(map, mpPois, isDark);
-          syncVectorPoiCategoryFilter(map, mp.visiblePoiCategories, isOnNow);
+          syncVectorPoiCategoryFilter(map, mp.visiblePoiCategories);
         } catch {
           // Ignore POI layer errors so route & 3D layers stay intact
         }
@@ -1552,16 +1531,12 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
               detailedBuildingsActiveRef.current = active;
               const lp = latestPropsRef.current;
               const darkNow = lp.effectiveTheme === 'night' || lp.mapPrefs.visualStyle === 'night-vision';
-              const photoNow =
-                lp.mapPrefs.visualStyle === 'photorealistic' ||
-                lp.mapPrefs.visualStyle === 'night-vision';
               ensure3DBuildingsLayer(
                 map,
                 lp.mapPrefs.show3DBuildings,
                 darkNow,
                 lp.qualityTier === 'lite',
-                active,
-                photoNow
+                active
               );
             },
           });
@@ -1682,16 +1657,16 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         onMapLongPressOrClick({ lat: e.lngLat.lat, lon: e.lngLat.lng });
       });
 
-      // Log first error from map.on('error') (ignoring AbortError)
+      // Read-only error logging (NEVER calls setStyle; ignores AbortError and expected sparse 404 misses)
       let loggedFirstMapError = false;
       map.on('error', (e) => {
         const raw = (e as { error?: unknown; sourceId?: string } | null);
         const err = raw?.error as { status?: number; name?: string; message?: string } | string | undefined;
         if (!err) return;
-        if (typeof err === 'object' && err.name === 'AbortError') return;
+        if (typeof err === 'object' && (err.name === 'AbortError' || err.status === 404)) return;
         if (!loggedFirstMapError) {
           loggedFirstMapError = true;
-          console.error('[LOG 3] First map.on(error):', {
+          console.error('[LOG 3] First unexpected map.on(error):', {
             message: typeof err === 'string' ? err : err.message,
             name: typeof err === 'object' ? err.name : undefined,
             status: typeof err === 'object' ? err.status : undefined,
@@ -1734,21 +1709,49 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       void refreshOfflineRasterAvailability();
     }, [isOnline]);
 
-    // Switch Achour visual style, Day/Night, Online/Offline, Quality Tier, Terrain, 3D Buildings, or PMTiles source
+    // Rebuild style ONLY for explicit visual changes (theme/style/quality/buildings/terrain/schema) —
+    // NEVER on connectivity changes! Same-schema PMTiles imports/deletes reload tiles in place via `setTiles`.
     useEffect(() => {
       const map = mapRef.current;
       if (!map) return;
       const pm = getLocalPmtilesSummary();
-      const nextKey = isOnline
-        ? `on-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${mapPrefs.show3DBuildings ? 1 : 0}-${mapPrefs.show3DTerrain ? 1 : 0}`
-        : `off-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${mapPrefs.show3DBuildings ? 1 : 0}-${mapPrefs.show3DTerrain ? 1 : 0}-${pm.hasVectorArchive ? 1 : 0}-${pm.minZoom}-${pm.maxZoom}-${pm.vectorSchema}-${pm.hasRasterAerial ? 1 : 0}-${pm.hasRasterDem ? 1 : 0}`;
-      if (styleKeyRef.current === nextKey) return;
+      const nextKey = `${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${mapPrefs.show3DBuildings ? 1 : 0}-${mapPrefs.show3DTerrain ? 1 : 0}-${pm.vectorSchema}`;
+      const pmtilesChanged = lastPmtilesVersionRef.current !== pm.version;
+
+      if (styleKeyRef.current === nextKey) {
+        if (pmtilesChanged && isStyleReady(map)) {
+          lastPmtilesVersionRef.current = pm.version;
+          const bust = `?v=${pm.version}`;
+          let reloadedInPlace = false;
+          try {
+            const vecSrc = map.getSource('achour_vec') as maplibregl.VectorTileSource | undefined;
+            if (vecSrc && typeof vecSrc.setTiles === 'function') {
+              vecSrc.setTiles([`achour-offline://{z}/{x}/{y}.pbf${bust}`]);
+              reloadedInPlace = true;
+            }
+            const aerialSrc = map.getSource('aerial_primary') as maplibregl.RasterTileSource | undefined;
+            if (aerialSrc && typeof aerialSrc.setTiles === 'function') {
+              aerialSrc.setTiles([`achour-raster://aerial/{z}/{x}/{y}.jpg${bust}`]);
+            }
+            const demSrc = map.getSource('achour_dem') as maplibregl.RasterDEMTileSource | undefined;
+            if (demSrc && typeof demSrc.setTiles === 'function') {
+              demSrc.setTiles([`achour-raster://dem/{z}/{x}/{y}.png${bust}`]);
+            }
+          } catch {
+            reloadedInPlace = false;
+          }
+          if (reloadedInPlace) return;
+        } else {
+          return;
+        }
+      }
+
       styleKeyRef.current = nextKey;
+      lastPmtilesVersionRef.current = pm.version;
 
       const nextStyle = buildAchourMapStyle({
         visualStyle: mapPrefs.visualStyle,
         effectiveTheme,
-        isOnline,
         qualityTier,
         show3DBuildings: mapPrefs.show3DBuildings,
         show3DTerrain: mapPrefs.show3DTerrain,
@@ -1757,14 +1760,12 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         offlineVectorSchema: pm.vectorSchema,
         hasOfflineAerial: pm.hasRasterAerial,
         hasOfflineDem: pm.hasRasterDem,
+        tileCacheBust: pm.version,
       });
 
-      // Use diff: false so MapLibre completely drops remote network sources/glyphs when going offline
-      // while preserving camera position, zoom, pitch, and bearing.
       map.setStyle(nextStyle, { diff: false });
     }, [
       effectiveTheme,
-      isOnline,
       mapPrefs.visualStyle,
       mapPrefs.show3DBuildings,
       mapPrefs.show3DTerrain,
@@ -1781,8 +1782,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         mapPrefs.show3DBuildings,
         effectiveTheme === 'night' || mapPrefs.visualStyle === 'night-vision',
         qualityTier === 'lite',
-        detailedBuildingsActiveRef.current,
-        mapPrefs.visualStyle === 'photorealistic' || mapPrefs.visualStyle === 'night-vision'
+        detailedBuildingsActiveRef.current
       );
     }, [mapPrefs.show3DBuildings, mapPrefs.visualStyle, qualityTier, effectiveTheme]);
 
@@ -1902,8 +1902,8 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       if (!map) return;
       const isDark = effectiveTheme === 'night' || mapPrefs.visualStyle === 'night-vision';
       syncPoiLayers(map, mapPois, isDark);
-      syncVectorPoiCategoryFilter(map, mapPrefs.visiblePoiCategories, isOnline);
-    }, [mapPois, effectiveTheme, mapPrefs.visualStyle, mapPrefs.visiblePoiCategories, isOnline, pmtilesTick]);
+      syncVectorPoiCategoryFilter(map, mapPrefs.visiblePoiCategories);
+    }, [mapPois, effectiveTheme, mapPrefs.visualStyle, mapPrefs.visiblePoiCategories, pmtilesTick]);
 
     // Sync real 3D traffic signs inside the MapLibre WebGL scene
     useEffect(() => {

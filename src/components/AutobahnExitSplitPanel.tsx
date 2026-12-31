@@ -420,7 +420,6 @@ export function AutobahnExitSplitPanel({
     const style = buildAchourMapStyle({
       visualStyle: mapPrefs.visualStyle,
       effectiveTheme,
-      isOnline,
       qualityTier: qualityTier === 'ultra' ? 'balanced' : qualityTier,
       show3DBuildings: mapPrefs.show3DBuildings,
       show3DTerrain: mapPrefs.show3DTerrain,
@@ -429,8 +428,9 @@ export function AutobahnExitSplitPanel({
       offlineVectorSchema: pm.vectorSchema,
       hasOfflineAerial: pm.hasRasterAerial,
       hasOfflineDem: pm.hasRasterDem,
+      tileCacheBust: pm.version,
     });
-    styleKeyRef.current = `${isOnline ? 'on' : 'off'}-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${pm.hasVectorArchive ? 1 : 0}-${pm.minZoom}-${pm.maxZoom}-${pm.vectorSchema}-${pm.hasRasterAerial ? 1 : 0}-${pm.hasRasterDem ? 1 : 0}`;
+    styleKeyRef.current = `${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${mapPrefs.show3DBuildings ? 1 : 0}-${mapPrefs.show3DTerrain ? 1 : 0}-${pm.vectorSchema}`;
 
     const miniMap = new maplibregl.Map({
       container: containerRef.current,
@@ -469,21 +469,40 @@ export function AutobahnExitSplitPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Refresh style only if theme/online/PMTiles mode changes while open
+  // Rebuild style only on explicit visual changes (theme/style/quality/buildings/terrain/schema) —
+  // NEVER on connectivity changes!
   useEffect(() => {
     const miniMap = mapRef.current;
     if (!miniMap) return;
     const pm = getLocalPmtilesSummary();
-    const nextKey = isOnline
-      ? `on-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}`
-      : `off-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${pm.hasVectorArchive ? 1 : 0}-${pm.minZoom}-${pm.maxZoom}-${pm.vectorSchema}-${pm.hasRasterAerial ? 1 : 0}-${pm.hasRasterDem ? 1 : 0}`;
-    if (styleKeyRef.current === nextKey) return;
+    const nextKey = `${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${mapPrefs.show3DBuildings ? 1 : 0}-${mapPrefs.show3DTerrain ? 1 : 0}-${pm.vectorSchema}`;
+    if (styleKeyRef.current === nextKey) {
+      if (pmtilesTick > 0) {
+        const bust = `?v=${pm.version}`;
+        try {
+          const vecSrc = miniMap.getSource('achour_vec') as maplibregl.VectorTileSource | undefined;
+          if (vecSrc && typeof vecSrc.setTiles === 'function') {
+            vecSrc.setTiles([`achour-offline://{z}/{x}/{y}.pbf${bust}`]);
+          }
+          const aerialSrc = miniMap.getSource('aerial_primary') as maplibregl.RasterTileSource | undefined;
+          if (aerialSrc && typeof aerialSrc.setTiles === 'function') {
+            aerialSrc.setTiles([`achour-raster://aerial/{z}/{x}/{y}.jpg${bust}`]);
+          }
+          const demSrc = miniMap.getSource('achour_dem') as maplibregl.RasterDEMTileSource | undefined;
+          if (demSrc && typeof demSrc.setTiles === 'function') {
+            demSrc.setTiles([`achour-raster://dem/{z}/{x}/{y}.png${bust}`]);
+          }
+        } catch {
+          // Ignore transient style state
+        }
+      }
+      return;
+    }
     styleKeyRef.current = nextKey;
     miniMap.setStyle(
       buildAchourMapStyle({
         visualStyle: mapPrefs.visualStyle,
         effectiveTheme,
-        isOnline,
         qualityTier: qualityTier === 'ultra' ? 'balanced' : qualityTier,
         show3DBuildings: mapPrefs.show3DBuildings,
         show3DTerrain: mapPrefs.show3DTerrain,
@@ -492,10 +511,11 @@ export function AutobahnExitSplitPanel({
         offlineVectorSchema: pm.vectorSchema,
         hasOfflineAerial: pm.hasRasterAerial,
         hasOfflineDem: pm.hasRasterDem,
+        tileCacheBust: pm.version,
       }),
       { diff: false }
     );
-  }, [effectiveTheme, isOnline, mapPrefs.visualStyle, mapPrefs.show3DBuildings, mapPrefs.show3DTerrain, qualityTier, pmtilesTick]);
+  }, [effectiveTheme, mapPrefs.visualStyle, mapPrefs.show3DBuildings, mapPrefs.show3DTerrain, qualityTier, pmtilesTick]);
 
   // Reframe cleanly onto the actual exit maneuver when approaching a new exit
   useEffect(() => {

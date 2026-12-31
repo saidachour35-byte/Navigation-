@@ -189,6 +189,7 @@ export default function App() {
   const gpsHandleRef = useRef<GpsWatchHandle | null>(null);
   const gpsExplicitRequestRef = useRef<boolean>(false);
   const initialGpsCenteredRef = useRef<boolean>(false);
+  const initialStandbyRef = useRef<GeoPoint | null>(standbyPosition);
   const defaultPitchRef = useRef<number>(settings.map.defaultPitch);
   defaultPitchRef.current = settings.map.defaultPitch;
   const latestVoiceRef = useRef(settings.voice);
@@ -385,11 +386,16 @@ export default function App() {
           });
           if (!initialGpsCenteredRef.current) {
             initialGpsCenteredRef.current = true;
-            mapRef.current?.flyTo(
-              [fix.position.lon, fix.position.lat],
-              15.8,
-              defaultPitchRef.current
-            );
+            const prevAnchor = initialStandbyRef.current;
+            const alreadyNear =
+              prevAnchor !== null && haversineMeters(prevAnchor, fix.position) <= 300;
+            if (!alreadyNear) {
+              mapRef.current?.flyTo(
+                [fix.position.lon, fix.position.lat],
+                15.8,
+                Math.max(48, defaultPitchRef.current)
+              );
+            }
           }
         },
         (msg, code) => {
@@ -1503,6 +1509,7 @@ export default function App() {
           mapPrefs={settings.map}
           qualityTier={resolvedQualityTier}
           carPosition={activeCarPosition}
+          initialCenter={standbyPosition ?? FALLBACK_CAR_POSITION}
           carHeading={activeCarHeading}
           carSpeedKmh={activeSpeedKmh}
           isNavigating={isNavigating}

@@ -94,10 +94,220 @@ function notifyRegistryChange(): void {
 }
 
 let loggedFirstProtocolError = false;
+let loggedFirstVectorMiss = false;
 
 function resetTileDiagnosticFlags(): void {
   loggedFirstProtocolError = false;
+  loggedFirstVectorMiss = false;
 }
+
+// ============================================================================
+// Bounded In-Memory LRU Caches (keeps tunnels/dead zones smooth without
+// polluting IndexedDB STORE_TILES offline region integrity records)
+// ============================================================================
+class LruCache<T> {
+  private readonly maxEntries: number;
+  private readonly map = new Map<string, T>();
+
+  constructor(maxEntries: number) {
+    this.maxEntries = maxEntries;
+  }
+
+  get(key: string): T | undefined {
+    const val = this.map.get(key);
+    if (val === undefined) return undefined;
+    // Refresh recency
+    this.map.delete(key);
+    this.map.set(key, val);
+    return val;
+  }
+
+  set(key: string, value: T): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    } else if (this.map.size >= this.maxEntries) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) {
+        this.map.delete(oldest);
+      }
+    }
+    this.map.set(key, value);
+  }
+}
+
+const memVectorCache = new LruCache<ArrayBuffer>(140);
+const memAerialCache = new LruCache<ArrayBuffer>(100);
+const memDemCache = new LruCache<ArrayBuffer>(60);
+const memGlyphCache = new LruCache<ArrayBuffer>(80);
+
+// ============================================================================
+// Adaptive Reachability Circuit Breaker (ZERO navigator.onLine / Airplane Mode)
+// ============================================================================
+const NETWORK_FAILURE_THRESHOLD = 2;
+const NETWORK_BACKOFF_MS = 12_000;
+const TILE_FETCH_TIMEOUT_MS = 3_500;
+const META_FETCH_TIMEOUT_MS = 2_500;
+
+let consecutiveNetworkFailures = 0;
+let networkBlockedUntilMs = 0;
+
+function canAttemptNetwork(): boolean {
+  return Date.now() >= networkBlockedUntilMs;
+}
+
+function recordNetworkSuccess(): void {
+  consecutiveNetworkFailures = 0;
+  networkBlockedUntilMs = 0;
+}
+
+function recordNetworkFailure(): void {
+  consecutiveNetworkFailures += 1;
+  if (consecutiveNetworkFailures >= NETWORK_FAILURE_THRESHOLD) {
+    networkBlockedUntilMs = Date.now() + NETWORK_BACKOFF_MS;
+  }
+}
+
+async function fetchWithTimeout(
+  url: string,
+  timeoutMs: number,
+  outerSignal?: AbortSignal
+): Promise<Response> {
+  if (outerSignal?.aborted) {
+    throw makeAbortError();
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onOuterAbort = () => controller.abort();
+  outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (outerSignal?.aborted) {
+      throw makeAbortError();
+    }
+    // Any HTTP response proves the network path is reachable (even 404/5xx shouldn't lock out unrelated hosts)
+    if (res.ok || res.status === 404) {
+      recordNetworkSuccess();
+    }
+    return res;
+  } catch (err) {
+    if (outerSignal?.aborted) {
+      // Caller cancelled (e.g., user panned away) — do NOT trip the circuit breaker
+      throw makeAbortError();
+    }
+    // Timeout or genuine transport failure — record against adaptive circuit breaker
+    recordNetworkFailure();
+    if (timedOut) {
+      throw new Error(`Request timed out after ${timeoutMs}ms: ${url}`);
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(timer);
+    outerSignal?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+// ============================================================================
+// Live OpenFreeMap Vector Tile Template Resolver (memory -> localStorage -> TileJSON)
+// ============================================================================
+const OPENFREEMAP_TILEJSON_URL = 'https://tiles.openfreemap.org/planet';
+const OPENFREEMAP_FALLBACK_TEMPLATE = 'https://tiles.openfreemap.org/planet/latest/{z}/{x}/{y}.pbf';
+const VEC_TEMPLATE_STORAGE_KEY = 'achour_vec_template_v1';
+const VEC_TEMPLATE_TTL_MS = 30 * 60 * 1000;
+
+let cachedVectorTemplate: { template: string; expiresAt: number } | null = null;
+let inFlightTemplatePromise: Promise<string> | null = null;
+
+function readStoredVectorTemplate(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(VEC_TEMPLATE_STORAGE_KEY);
+    if (raw && raw.includes('{z}') && raw.includes('{x}') && raw.includes('{y}')) {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return null;
+}
+
+function writeStoredVectorTemplate(template: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(VEC_TEMPLATE_STORAGE_KEY, template);
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+async function resolveOnlineVectorTemplate(outerSignal?: AbortSignal): Promise<string> {
+  const now = Date.now();
+  if (cachedVectorTemplate && now < cachedVectorTemplate.expiresAt) {
+    return cachedVectorTemplate.template;
+  }
+
+  if (!canAttemptNetwork()) {
+    return readStoredVectorTemplate() ?? OPENFREEMAP_FALLBACK_TEMPLATE;
+  }
+
+  if (!inFlightTemplatePromise) {
+    inFlightTemplatePromise = (async () => {
+      const stored = readStoredVectorTemplate();
+      try {
+        const res = await fetchWithTimeout(OPENFREEMAP_TILEJSON_URL, META_FETCH_TIMEOUT_MS);
+        if (res.ok) {
+          const json = (await res.json()) as { tiles?: string[] };
+          const tpl = Array.isArray(json?.tiles)
+            ? json.tiles.find(
+                (t) =>
+                  typeof t === 'string' &&
+                  t.includes('{z}') &&
+                  t.includes('{x}') &&
+                  t.includes('{y}')
+              )
+            : undefined;
+          if (tpl) {
+            cachedVectorTemplate = { template: tpl, expiresAt: Date.now() + VEC_TEMPLATE_TTL_MS };
+            writeStoredVectorTemplate(tpl);
+            return tpl;
+          }
+        }
+      } catch {
+        // Fall back quietly to cached or default template
+      }
+      const fallback = stored ?? OPENFREEMAP_FALLBACK_TEMPLATE;
+      cachedVectorTemplate = { template: fallback, expiresAt: Date.now() + 60_000 };
+      return fallback;
+    })().finally(() => {
+      inFlightTemplatePromise = null;
+    });
+  }
+
+  if (outerSignal?.aborted) {
+    throw makeAbortError();
+  }
+  return inFlightTemplatePromise;
+}
+
+function formatTileTemplate(tpl: string, z: number, x: number, y: number): string {
+  return tpl
+    .replace('{z}', String(z))
+    .replace('{x}', String(x))
+    .replace('{y}', String(y));
+}
+
+const ESRI_WORLD_IMAGERY_TEMPLATE =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const TERRARIUM_DEM_TEMPLATE =
+  'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
+const OPENFREEMAP_FONTS_TEMPLATE =
+  'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf';
 
 export function getRegisteredProtocolNames(): string[] {
   const protos = (maplibregl.config as { REGISTERED_PROTOCOLS?: Record<string, unknown> })
@@ -565,6 +775,12 @@ export function registerMapProtocols(): void {
   // Immediately hydrate any PMTiles files persisted from previous sessions
   void ensureLocalPmtilesHydrated();
 
+  // Unified Local-First Vector Tile Router:
+  //   1. Imported local vector `.pmtiles` archives (IndexedDB BlobSource, newest first)
+  //   2. Downloaded offline region tiles in IndexedDB (`STORE_TILES`)
+  //   3. Bounded in-memory LRU cache (`memVectorCache`)
+  //   4. Opportunistic network fetch (adaptive circuit breaker, 3.5s timeout — ZERO navigator.onLine)
+  //   5. Immediate HTTP 404 (`AJAXError(404)`) so MapLibre v6 `sparse: true` overscales nearest parent tile
   maplibregl.addProtocol(
     'achour-offline',
     async (params: maplibregl.RequestParameters, abortController: AbortController) => {
@@ -580,6 +796,7 @@ export function registerMapProtocols(): void {
       const z = parseInt(match[1], 10);
       const x = parseInt(match[2], 10);
       const y = parseInt(match[3], 10);
+      const memKey = `${z}/${x}/${y}`;
 
       // Ensure persisted PMTiles archives are loaded after cold start / restart
       await ensureLocalPmtilesHydrated();
@@ -607,7 +824,7 @@ export function registerMapProtocols(): void {
           if (resp && resp.data && resp.data.byteLength > 0) {
             const data = await ensureUncompressedVectorTile(resp.data);
             if (signal?.aborted) throw makeAbortError();
-            return { data };
+            return { data: data.slice(0) };
           }
           missReasons.push(`${entry.name}: getZxy returned empty/undefined`);
         } catch (err) {
@@ -624,52 +841,81 @@ export function registerMapProtocols(): void {
             message: err instanceof Error ? err.message : String(err),
           });
           missReasons.push(`${entry.name}: error (${err instanceof Error ? err.message : String(err)})`);
-          // Try next local archive or IndexedDB tile store
         }
       }
 
       // 2. Serve from downloaded region vector tiles in IndexedDB (`STORE_TILES`)
-      const cached = await getVectorTile(z, x, y);
-      if (signal?.aborted) throw makeAbortError();
-      if (cached && cached.byteLength > 0) {
-        const data = await ensureUncompressedVectorTile(cached);
+      try {
+        const cached = await getVectorTile(z, x, y);
         if (signal?.aborted) throw makeAbortError();
-        return { data };
+        if (cached && cached.byteLength > 0) {
+          const data = await ensureUncompressedVectorTile(cached);
+          if (signal?.aborted) throw makeAbortError();
+          return { data: data.slice(0) };
+        }
+      } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw makeAbortError();
+        }
       }
 
-      // 3. Optional explicit fallback URL ONLY when browser is online
-      const search = new URLSearchParams(queryPart || '');
-      const fallbackUrl = search.get('fallback');
-      if (fallbackUrl && typeof navigator !== 'undefined' && navigator.onLine) {
+      // 3. Bounded in-memory LRU cache (keeps tunnel/dead-zone driving smooth)
+      const memHit = memVectorCache.get(memKey);
+      if (memHit && memHit.byteLength > 0) {
+        return { data: memHit.slice(0) };
+      }
+
+      // 4. Opportunistic online vector fetch via adaptive circuit breaker (NO navigator.onLine check!)
+      if (canAttemptNetwork()) {
+        const search = new URLSearchParams(queryPart || '');
+        const explicitFallback = search.get('fallback');
         try {
-          const res = await fetch(fallbackUrl, { signal });
+          const upstreamUrl = explicitFallback
+            ? explicitFallback
+            : formatTileTemplate(await resolveOnlineVectorTemplate(signal), z, x, y);
+          if (signal?.aborted) throw makeAbortError();
+          const res = await fetchWithTimeout(upstreamUrl, TILE_FETCH_TIMEOUT_MS, signal);
           if (res.ok) {
-            const buf = await res.arrayBuffer();
+            const raw = await res.arrayBuffer();
             if (signal?.aborted) throw makeAbortError();
-            if (buf.byteLength > 0) return { data: buf };
+            if (raw.byteLength > 0) {
+              const data = await ensureUncompressedVectorTile(raw);
+              if (signal?.aborted) throw makeAbortError();
+              memVectorCache.set(memKey, data);
+              return { data: data.slice(0) };
+            }
           }
         } catch (err) {
           if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
             throw makeAbortError();
           }
+          // Circuit breaker already updated inside fetchWithTimeout; fall through cleanly to 404
         }
       }
 
-      logFirstProtocolError('missing offline vector tile (404)', {
-        url: params.url,
-        z,
-        x,
-        y,
-        archiveCount: archives.length,
-        reasons: missReasons,
-      });
+      if (!loggedFirstVectorMiss) {
+        loggedFirstVectorMiss = true;
+        console.info('[LOG 3] Vector tile miss (using sparse parent / waiting for reachability):', {
+          z,
+          x,
+          y,
+          archiveCount: archives.length,
+          networkReachable: canAttemptNetwork(),
+          reasons: missReasons,
+        });
+      }
 
-      // 4. Signal HTTP 404 so MapLibre v6 `sparse: true` calls `_loadFromNearestAncestor`
-      //    to seamlessly overscale the nearest existing parent tile (instead of masking it blank).
-      throw makeNotFoundError(`Offline vector tile not found: ${z}/${x}/${y}`, params.url);
+      // 5. Signal HTTP 404 so MapLibre v6 `sparse: true` seamlessly overscales nearest parent tile
+      throw makeNotFoundError(`Vector tile unavailable: ${z}/${x}/${y}`, params.url);
     }
   );
 
+  // Unified Local-First Raster Tile Router (Aerial Orthophotos + Terrarium DEM):
+  //   1. Imported local raster/DEM `.pmtiles` archives
+  //   2. Downloaded offline raster tiles in IndexedDB (`STORE_RASTER_TILES`)
+  //   3. Bounded in-memory LRU cache (`memAerialCache` / `memDemCache`)
+  //   4. Opportunistic network fetch (Esri World Imagery / AWS Terrarium DEM) via circuit breaker
+  //   5. Immediate HTTP 404 so missing aerial tiles stay transparent and reveal Achour vector base underneath
   maplibregl.addProtocol(
     'achour-raster',
     async (params: maplibregl.RequestParameters, abortController: AbortController) => {
@@ -678,14 +924,17 @@ export function registerMapProtocols(): void {
 
       // URL format: achour-raster://(aerial|dem)/{z}/{x}/{y}.(jpg|png)
       const stripped = params.url.replace('achour-raster://', '');
-      const match = stripped.match(/^(aerial|dem)\/(\d+)\/(\d+)\/(\d+)/);
+      const [pathPart] = stripped.split('?');
+      const match = pathPart.match(/^(aerial|dem)\/(\d+)\/(\d+)\/(\d+)/);
       if (!match) {
-        throw makeNotFoundError('Invalid offline raster tile URL', params.url);
+        throw makeNotFoundError('Invalid raster tile URL', params.url);
       }
       const kind = match[1] as 'aerial' | 'dem';
       const z = parseInt(match[2], 10);
       const x = parseInt(match[3], 10);
       const y = parseInt(match[4], 10);
+      const memKey = `${z}/${x}/${y}`;
+      const memCache = kind === 'aerial' ? memAerialCache : memDemCache;
 
       await ensureLocalPmtilesHydrated();
       if (signal?.aborted) throw makeAbortError();
@@ -700,7 +949,7 @@ export function registerMapProtocols(): void {
           const resp = await entry.archive.getZxy(z, x, y, signal);
           if (signal?.aborted) throw makeAbortError();
           if (resp && resp.data && resp.data.byteLength > 0) {
-            return { data: normalizeToArrayBuffer(resp.data) };
+            return { data: normalizeToArrayBuffer(resp.data).slice(0) };
           }
         } catch (err) {
           if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
@@ -719,22 +968,100 @@ export function registerMapProtocols(): void {
       }
 
       // 2. Check IndexedDB downloaded raster tiles (`STORE_RASTER_TILES`)
-      const cached = await getRasterTile(kind, z, x, y);
-      if (signal?.aborted) throw makeAbortError();
-      if (cached && cached.byteLength > 0) {
-        return { data: normalizeToArrayBuffer(cached) };
+      try {
+        const cached = await getRasterTile(kind, z, x, y);
+        if (signal?.aborted) throw makeAbortError();
+        if (cached && cached.byteLength > 0) {
+          return { data: normalizeToArrayBuffer(cached).slice(0) };
+        }
+      } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw makeAbortError();
+        }
       }
 
-      logFirstProtocolError('missing offline raster tile (404)', {
-        url: params.url,
-        kind,
-        z,
-        x,
-        y,
-      });
+      // 3. Check bounded in-memory LRU cache
+      const memHit = memCache.get(memKey);
+      if (memHit && memHit.byteLength > 0) {
+        return { data: memHit.slice(0) };
+      }
 
-      // 3. Signal HTTP 404 when not cached locally (prevents invalid empty-buffer decode errors)
-      throw makeNotFoundError(`Offline raster tile not found: ${kind}/${z}/${x}/${y}`, params.url);
+      // 4. Opportunistic online fetch via adaptive circuit breaker (NO navigator.onLine check!)
+      if (canAttemptNetwork()) {
+        const upstreamUrl =
+          kind === 'aerial'
+            ? formatTileTemplate(ESRI_WORLD_IMAGERY_TEMPLATE, z, x, y)
+            : formatTileTemplate(TERRARIUM_DEM_TEMPLATE, z, x, y);
+        try {
+          const res = await fetchWithTimeout(upstreamUrl, TILE_FETCH_TIMEOUT_MS, signal);
+          if (res.ok) {
+            const buf = await res.arrayBuffer();
+            if (signal?.aborted) throw makeAbortError();
+            if (buf.byteLength > 0) {
+              memCache.set(memKey, buf);
+              return { data: buf.slice(0) };
+            }
+          }
+        } catch (err) {
+          if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            throw makeAbortError();
+          }
+        }
+      }
+
+      // 5. Return HTTP 404 immediately so missing aerial tiles stay transparent and reveal
+      //    the full-color Achour vector base underneath without wiping or flashing the map.
+      throw makeNotFoundError(`Raster tile unavailable: ${kind}/${z}/${x}/${y}`, params.url);
+    }
+  );
+
+  // Unified Glyphs Protocol (`achour-glyphs://{fontstack}/{range}.pbf`):
+  //   - Memory LRU cache first
+  //   - Opportunistic fetch with 2.5s timeout + adaptive circuit breaker
+  //   - Immediate 404 when unreachable so MapLibre falls back to local TinySDF instantly
+  maplibregl.addProtocol(
+    'achour-glyphs',
+    async (params: maplibregl.RequestParameters, abortController: AbortController) => {
+      const signal = abortController?.signal;
+      if (signal?.aborted) throw makeAbortError();
+
+      const stripped = params.url.replace('achour-glyphs://', '');
+      const [pathPart] = stripped.split('?');
+      const match = pathPart.match(/^([^/]+)\/(\d+-\d+)\.pbf$/);
+      if (!match) {
+        throw makeNotFoundError('Invalid glyph URL', params.url);
+      }
+      const [, fontstack, range] = match;
+      const memKey = `${fontstack}/${range}`;
+
+      const memHit = memGlyphCache.get(memKey);
+      if (memHit && memHit.byteLength > 0) {
+        return { data: memHit.slice(0) };
+      }
+
+      if (canAttemptNetwork()) {
+        const upstreamUrl = OPENFREEMAP_FONTS_TEMPLATE
+          .replace('{fontstack}', fontstack)
+          .replace('{range}', range);
+        try {
+          const res = await fetchWithTimeout(upstreamUrl, META_FETCH_TIMEOUT_MS, signal);
+          if (res.ok) {
+            const buf = await res.arrayBuffer();
+            if (signal?.aborted) throw makeAbortError();
+            if (buf.byteLength > 0) {
+              memGlyphCache.set(memKey, buf);
+              return { data: buf.slice(0) };
+            }
+          }
+        } catch (err) {
+          if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            throw makeAbortError();
+          }
+        }
+      }
+
+      // Immediate 404 triggers MapLibre's built-in local TinySDF fallback without blocking labels
+      throw makeNotFoundError(`Glyphs unavailable: ${memKey}`, params.url);
     }
   );
 
@@ -753,13 +1080,13 @@ export function registerMapProtocols(): void {
     async (params: maplibregl.RequestParameters, abortController: AbortController) => {
       const stripped = params.url.replace('achour-pdok://', '');
       const match = stripped.match(/^(\d+)\/(\d+)\/(\d+)/);
-      if (!match) {
+      if (!match || !canAttemptNetwork()) {
         return { data: TRANSPARENT_PNG_1X1.slice(0) };
       }
       const [, z, x, y] = match;
       const upstream = `https://service.pdok.nl/hwh/luchtfotorgb/wmts/v1_0/Actueel_orthoHR/EPSG:3857/${z}/${x}/${y}.jpeg`;
       try {
-        const res = await fetch(upstream, { signal: abortController.signal });
+        const res = await fetchWithTimeout(upstream, TILE_FETCH_TIMEOUT_MS, abortController.signal);
         if (!res.ok) {
           return { data: TRANSPARENT_PNG_1X1.slice(0) };
         }

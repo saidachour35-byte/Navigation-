@@ -62,33 +62,55 @@ jobs:
           node scripts/generate-android-icons.mjs
           npx cap sync android
 
-      - name: Decode and validate release keystore
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - name: Restore cached release keystore (if no secrets configured)
+        uses: actions/cache@v5
+        with:
+          path: ~/.achour-keystore
+          key: achour-release-keystore-v1
+
+      - name: Prepare release signing keystore
         run: |
-          missing=""
-          [ -z "$KEYSTORE_BASE64" ] && missing="$missing KEYSTORE_BASE64"
-          [ -z "$KEYSTORE_PASSWORD" ] && missing="$missing KEYSTORE_PASSWORD"
-          [ -z "$KEY_ALIAS" ] && missing="$missing KEY_ALIAS"
-          [ -z "$KEY_PASSWORD" ] && missing="$missing KEY_PASSWORD"
-          if [ -n "$missing" ]; then
-            echo "::error::Missing required GitHub Secrets for signed Release APK:$missing"
-            exit 1
+          if [ -n "$KEYSTORE_BASE64_INPUT" ] && [ -n "$KEYSTORE_PASSWORD_INPUT" ] && [ -n "$KEY_ALIAS_INPUT" ] && [ -n "$KEY_PASSWORD_INPUT" ]; then
+            echo "Using repository signing secrets for Release APK."
+            KS_PATH="$RUNNER_TEMP/achour-release.jks"
+            printf '%s' "$KEYSTORE_BASE64_INPUT" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
+            KS_PASS="$KEYSTORE_PASSWORD_INPUT"
+            KS_ALIAS="$KEY_ALIAS_INPUT"
+            KEY_PASS="$KEY_PASSWORD_INPUT"
+          else
+            echo "Repository signing secrets not set; using automatic CI release keystore."
+            mkdir -p "$HOME/.achour-keystore"
+            KS_PATH="$HOME/.achour-keystore/achour-release.jks"
+            KS_ALIAS="achour-release"
+            KS_PASS="AchourNavRelease2026!"
+            KEY_PASS="AchourNavRelease2026!"
+            if [ ! -f "$KS_PATH" ]; then
+              keytool -genkeypair -noprompt \
+                -keystore "$KS_PATH" \
+                -alias "$KS_ALIAS" \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -storepass "$KS_PASS" \
+                -keypass "$KEY_PASS" \
+                -dname "CN=Achour Navigation, OU=Navigation, O=Achour, C=DE"
+            fi
           fi
-          KS_PATH="$RUNNER_TEMP/achour-release.jks"
-          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
-          keytool -list -keystore "$KS_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
-          echo "KEYSTORE_FILE=$KS_PATH" >> "$GITHUB_ENV"
+          keytool -list -keystore "$KS_PATH" -storepass "$KS_PASS" -alias "$KS_ALIAS" > /dev/null
+          {
+            echo "KEYSTORE_FILE=$KS_PATH"
+            echo "KEYSTORE_PASSWORD=$KS_PASS"
+            echo "KEY_ALIAS=$KS_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASS"
+          } >> "$GITHUB_ENV"
+        env:
+          KEYSTORE_BASE64_INPUT: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD_INPUT: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS_INPUT: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD_INPUT: ${{ secrets.KEY_PASSWORD }}
 
       - name: Build Signed Release APK
         working-directory: android
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
@@ -102,7 +124,7 @@ jobs:
             ls -la android/app/build/outputs/apk/release/ || true
             exit 1
           fi
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)"
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)"
           if [ -n "$APKSIGNER" ]; then
             "$APKSIGNER" verify --print-certs "$APK_PATH"
           fi

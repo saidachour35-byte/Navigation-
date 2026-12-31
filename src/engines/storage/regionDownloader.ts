@@ -26,8 +26,9 @@ import {
   tileKey,
 } from './mvtExtractor';
 import {
+  bindValidatedLocalPmtilesArchive,
   inspectPmtilesBlob,
-  registerLocalPmtilesArchive,
+  readBlobBytesSafely,
 } from './tileProtocol';
 import {
   clearDownloadChunksForRegion,
@@ -969,12 +970,94 @@ export async function downloadOfflineRegionBundle(params: {
   }
 }
 
+function describeFirstBytes(bytes: Uint8Array): { hex: string; ascii: string } {
+  const hex = Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join(' ');
+  const ascii = Array.from(bytes)
+    .map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.'))
+    .join('');
+  return { hex, ascii };
+}
+
+function classifyInvalidPmtilesHeader(fileName: string, fileSize: number, bytes: Uint8Array): string {
+  const { hex, ascii } = describeFirstBytes(bytes);
+  if (fileSize === 0 || bytes.length === 0) {
+    return `الملف فارغ أو تعذرت قراءته من التخزين/USB (${fileName}, size=${fileSize}).`;
+  }
+  if (bytes.length < 7) {
+    return `بداية الملف غير مكتملة (${bytes.length} بايت فقط من ${fileName}, hex: ${hex}).`;
+  }
+  // SQLite / MBTiles ("SQLite format 3")
+  if (ascii.startsWith('SQLite')) {
+    return `هذا الملف بتنسيق MBTiles/SQLite وليس PMTiles (${fileName}).`;
+  }
+  // GZIP stream (0x1f 0x8b)
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    return `الملف مضغوط بـ GZIP (${fileName}) — يجب فك ضغطه إلى .pmtiles أولاً.`;
+  }
+  // ZIP archive (PK\x03\x04)
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+    return `الملف أرشيف ZIP (${fileName}) — يجب استخراج ملف .pmtiles من داخله أولاً.`;
+  }
+  // HTML/XML/JSON error page downloaded instead of map archive
+  if (bytes[0] === 0x3c || bytes[0] === 0x7b) {
+    return `الملف يحتوي نص HTML/JSON وليس أرشيف خرائط PMTiles (${fileName}, ascii: "${ascii}").`;
+  }
+  return `Wrong magic number for PMTiles archive (${fileName}, size=${fileSize}, hex: ${hex}, ascii: "${ascii}")`;
+}
+
 export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegionRecord> {
   const id = `pmtiles-${Date.now()}`;
   const installedAt = Date.now();
   const displayName = file.name.replace(/\.pmtiles$/i, '');
 
-  // Validate real PMTiles header & metadata before persisting
+  // Safely read first 16 bytes (with Android/USB FileReader fallback) & log BEFORE validating/rejecting
+  let head16Bytes = new Uint8Array(0);
+  try {
+    const head16Buf = await readBlobBytesSafely(file, 0, Math.min(file.size, 16));
+    head16Bytes = new Uint8Array(head16Buf);
+  } catch (err) {
+    console.warn('[PMTiles Import] Failed to read first 16 bytes:', {
+      name: file.name,
+      size: file.size,
+      type: file.type || '(empty)',
+      error: err instanceof Error ? err.message : String(err),
+    });
+    throw new Error(
+      `تعذرت قراءة بداية الملف من التخزين/USB (${file.name}, size=${file.size}). يرجى نسخ الملف إلى الذاكرة الداخلية للهاتف ثم إعادة المحاولة.`
+    );
+  }
+
+  const { hex: first16Hex, ascii: first16Ascii } = describeFirstBytes(head16Bytes);
+  console.info('[PMTiles Import] Inspecting file before validation:', {
+    name: file.name,
+    size: file.size,
+    type: file.type || '(empty)',
+    bytesRead: head16Bytes.length,
+    first16Hex,
+    first16Ascii,
+  });
+
+  // Check PMTiles magic bytes ("PM" = 0x50 0x4d, full v3 signature "PMTiles") before calling pmtiles parser
+  const hasPmMagic =
+    head16Bytes.length >= 7 &&
+    head16Bytes[0] === 0x50 &&
+    head16Bytes[1] === 0x4d;
+  if (!hasPmMagic) {
+    const reason = classifyInvalidPmtilesHeader(file.name, file.size, head16Bytes);
+    console.warn('[PMTiles Import] Rejected invalid header:', {
+      name: file.name,
+      size: file.size,
+      type: file.type || '(empty)',
+      first16Hex,
+      first16Ascii,
+      reason,
+    });
+    throw new Error(reason);
+  }
+
+  // Validate real PMTiles header & metadata using the safe BlobSource (no double-read of huge USB files)
   const inspected = await inspectPmtilesBlob(id, file.name, file, installedAt);
   let addressedTileCount = 1;
   try {
@@ -988,8 +1071,14 @@ export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegi
     // Keep safe default if header count is unavailable
   }
 
-  const headBuf = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
-  const sha256 = await computeSha256(headBuf);
+  let sha256 = '';
+  try {
+    const headBuf = await readBlobBytesSafely(file, 0, Math.min(file.size, 2 * 1024 * 1024));
+    sha256 = await computeSha256(headBuf);
+  } catch {
+    // Non-fatal for very large USB files if hash read fails after valid header inspection
+    sha256 = `${file.size}:${installedAt}`;
+  }
 
   const storedEntry = {
     id,
@@ -998,10 +1087,17 @@ export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegi
     blob: file,
     installedAt,
   };
-  await savePmtilesFile(storedEntry);
+  try {
+    await savePmtilesFile(storedEntry);
+  } catch (err) {
+    console.warn(
+      '[PMTiles Import] IndexedDB save skipped/failed (e.g. multi-GB quota); binding archive live in memory:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
 
-  // Register live so Achour's map renders immediately from this PMTiles archive without reload
-  const registered = await registerLocalPmtilesArchive(storedEntry);
+  // Bind the already-validated archive directly into the active map source (triggers in-place setTiles, zero white screen)
+  const registered = bindValidatedLocalPmtilesArchive(inspected);
 
   let poiCount = 0;
   let roadNodeCount = 0;

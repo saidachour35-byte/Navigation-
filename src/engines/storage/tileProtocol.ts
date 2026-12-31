@@ -45,6 +45,72 @@ export interface LocalPmtilesSummary {
   archives: RegisteredLocalPmtiles[];
 }
 
+function readSliceViaFileReader(slice: Blob, signal?: AbortSignal): Promise<ArrayBuffer> {
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(makeAbortError());
+      return;
+    }
+    const reader = new FileReader();
+    const onAbort = () => {
+      try {
+        reader.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      reject(makeAbortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    reader.onload = () => {
+      signal?.removeEventListener('abort', onAbort);
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('FileReader returned non-ArrayBuffer result'));
+      }
+    };
+    reader.onerror = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(reader.error ?? new Error('FileReader failed to read file slice'));
+    };
+    reader.readAsArrayBuffer(slice);
+  });
+}
+
+/**
+ * Safely reads a byte range from a `File`/`Blob` (including multi-GB Android SAF / USB files).
+ * Clamps end offset to `blob.size` and falls back to `FileReader` if `slice.arrayBuffer()`
+ * throws or returns an unexpectedly truncated buffer on Android WebView.
+ */
+export async function readBlobBytesSafely(
+  blob: Blob,
+  offset: number,
+  length: number,
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  if (signal?.aborted) throw makeAbortError();
+  const safeOffset = Math.max(0, offset);
+  const end = blob.size > 0 ? Math.min(blob.size, Math.max(safeOffset, safeOffset + length)) : safeOffset + Math.max(0, length);
+  const expected = Math.max(0, end - safeOffset);
+  if (blob.size > 0 && expected === 0) {
+    return new ArrayBuffer(0);
+  }
+  const slice = blob.slice(safeOffset, end);
+  try {
+    const data = await slice.arrayBuffer();
+    if (signal?.aborted) throw makeAbortError();
+    if (expected === 0 || data.byteLength >= expected) {
+      return data;
+    }
+    // Short read from Android WebView / USB provider — retry via FileReader
+    const fallbackData = await readSliceViaFileReader(slice, signal);
+    return fallbackData.byteLength >= data.byteLength ? fallbackData : data;
+  } catch (err) {
+    if (signal?.aborted) throw makeAbortError();
+    return readSliceViaFileReader(slice, signal);
+  }
+}
+
 /**
  * Browser Blob-backed PMTiles Source.
  * Works identically for freshly selected `File` objects and persisted `Blob`s
@@ -64,10 +130,7 @@ export class BlobSource implements Source {
   }
 
   async getBytes(offset: number, length: number, signal?: AbortSignal): Promise<RangeResponse> {
-    if (signal?.aborted) throw makeAbortError();
-    const slice = this.blob.slice(offset, offset + length);
-    const data = await slice.arrayBuffer();
-    if (signal?.aborted) throw makeAbortError();
+    const data = await readBlobBytesSafely(this.blob, offset, length, signal);
     return { data };
   }
 }
@@ -583,6 +646,24 @@ function getSortedArchives(): RegisteredLocalPmtiles[] {
 }
 
 /**
+ * Binds an already-inspected PMTiles archive directly into the live local registry
+ * and notifies subscribers so MapLibre reloads tiles in place via `setTiles` without
+ * re-reading the file header or resetting the map style.
+ */
+export function bindValidatedLocalPmtilesArchive(
+  registered: RegisteredLocalPmtiles
+): RegisteredLocalPmtiles {
+  localPmtilesRegistry.set(registered.id, registered);
+  if (pmtilesProtocolRef) {
+    pmtilesProtocolRef.add(registered.archive);
+  }
+  resetTileDiagnosticFlags();
+  void probeAndLogPmtilesHeaderAndFirstTile(registered);
+  notifyRegistryChange();
+  return registered;
+}
+
+/**
  * Registers (or replaces) a persisted PMTiles file in memory so `achour-offline://`,
  * `achour-raster://`, and `pmtiles://` immediately serve tiles from it without restart.
  */
@@ -595,14 +676,7 @@ export async function registerLocalPmtilesArchive(
     entry.blob,
     entry.installedAt
   );
-  localPmtilesRegistry.set(entry.id, registered);
-  if (pmtilesProtocolRef) {
-    pmtilesProtocolRef.add(registered.archive);
-  }
-  resetTileDiagnosticFlags();
-  void probeAndLogPmtilesHeaderAndFirstTile(registered);
-  notifyRegistryChange();
-  return registered;
+  return bindValidatedLocalPmtilesArchive(registered);
 }
 
 export function unregisterLocalPmtilesArchive(regionId: string): void {

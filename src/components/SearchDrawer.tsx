@@ -23,6 +23,7 @@ import {
   GraduationCap,
   Hotel,
   Pill,
+  Mic,
 } from 'lucide-react';
 import { PlaceResult, GeoPoint, PoiCategory, SupportedLanguage } from '../types/navigation';
 import { Translations } from '../i18n/translations';
@@ -49,6 +50,8 @@ interface SearchDrawerProps {
   isOnline?: boolean;
   externalQuery?: string;
   onSelectPlace: (place: PlaceResult) => void;
+  onStartVoiceSearch?: () => void;
+  voiceListening?: boolean;
 }
 
 interface SavedPlacesCopy {
@@ -236,9 +239,11 @@ export function SearchDrawer({
   t,
   lang,
   near,
-  isOnline,
+  isOnline: _isOnline,
   externalQuery,
   onSelectPlace,
+  onStartVoiceSearch,
+  voiceListening,
 }: SearchDrawerProps) {
   const resolvedLang: SupportedLanguage = lang ?? (t.dir === 'rtl' ? 'ar' : 'de');
   const copy = SAVED_COPY[resolvedLang];
@@ -266,6 +271,18 @@ export function SearchDrawer({
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef(0);
+
+  const cancelPendingSearch = () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
+  };
 
   const refreshStoredLists = () => {
     setSavedPlaces(getSavedPlaces());
@@ -281,66 +298,106 @@ export function SearchDrawer({
       setSaveError(null);
       setEditError(null);
       setTimeout(() => inputRef.current?.focus(), 100);
+    } else {
+      cancelPendingSearch();
     }
+    return () => cancelPendingSearch();
   }, [open]);
 
-  const handleSearchText = async (text: string) => {
+  const executeSearch = async (text: string) => {
+    cancelPendingSearch();
+    const seq = ++reqSeqRef.current;
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    setLoading(true);
+    try {
+      const res = await searchPlaces(
+        {
+          query: text,
+          near,
+          lang: resolvedLang,
+        },
+        controller.signal
+      );
+      if (seq !== reqSeqRef.current || controller.signal.aborted) return;
+      setResults(res.results);
+      setSearchMeta(res);
+    } catch (err) {
+      if (controller.signal.aborted || seq !== reqSeqRef.current) return;
+      console.error('[SearchDrawer] Search error:', err);
+      setResults([]);
+      setSearchMeta(null);
+    } finally {
+      if (seq === reqSeqRef.current) {
+        searchAbortRef.current = null;
+        setLoading(false);
+      }
+    }
+  };
+
+  const handleSearchText = (text: string, immediate = false) => {
     setQuery(text);
     setActiveCategory(null);
     setSavingPlaceId(null);
     setSaveError(null);
+    cancelPendingSearch();
     if (!text || text.trim().length < 2) {
+      reqSeqRef.current++;
       setResults([]);
       setSearchMeta(null);
       setLoading(false);
       return;
     }
-    setLoading(true);
-    try {
-      const res = await searchPlaces({
-        query: text,
-        near,
-        lang: resolvedLang,
-        allowOnline: isOnline,
-      });
-      setResults(res.results);
-      setSearchMeta(res);
-    } catch (err) {
-      console.error('Search error:', err);
-      setResults([]);
-      setSearchMeta(null);
-    } finally {
-      setLoading(false);
+    if (immediate) {
+      void executeSearch(text);
+      return;
     }
+    setLoading(true);
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      void executeSearch(text);
+    }, 250);
   };
 
   useEffect(() => {
     if (externalQuery) {
-      void handleSearchText(externalQuery);
+      handleSearchText(externalQuery, true);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalQuery]);
 
   const handleCategorySearch = async (category: PoiCategory) => {
+    cancelPendingSearch();
+    const seq = ++reqSeqRef.current;
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
     setActiveCategory(category);
     setSavingPlaceId(null);
     setSaveError(null);
     setLoading(true);
     try {
-      const res = await searchPlaces({
-        query: '',
-        category,
-        near,
-        lang: resolvedLang,
-        allowOnline: isOnline,
-      });
+      const res = await searchPlaces(
+        {
+          query: '',
+          category,
+          near,
+          lang: resolvedLang,
+        },
+        controller.signal
+      );
+      if (seq !== reqSeqRef.current || controller.signal.aborted) return;
       setResults(res.results);
       setSearchMeta(res);
     } catch (err) {
-      console.error('Category search error:', err);
+      if (controller.signal.aborted || seq !== reqSeqRef.current) return;
+      console.error('[SearchDrawer] Category search error:', err);
       setResults([]);
       setSearchMeta(null);
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        searchAbortRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -468,27 +525,56 @@ export function SearchDrawer({
               ref={inputRef}
               type="text"
               value={query}
-              onChange={(e) => void handleSearchText(e.target.value)}
+              onChange={(e) => handleSearchText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleSearchText(query, true);
+                }
+              }}
               placeholder={t.searchPlaceholder || 'Search places, coordinates, or autobahn...'}
               style={{ outlineColor: 'var(--ui-interactive)' }}
-              className="w-full bg-white dark:bg-slate-800/90 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 rounded-xl ps-12 pe-10 py-3 text-base focus:outline-2 transition-all shadow-inner"
+              className={`w-full bg-white dark:bg-slate-800/90 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 rounded-xl ps-12 py-3 text-base focus:outline-2 transition-all shadow-inner ${
+                onStartVoiceSearch ? (query ? 'pe-20' : 'pe-12') : 'pe-10'
+              }`}
             />
-            {query && (
-              <button
-                type="button"
-                onClick={() => {
-                  setQuery('');
-                  setResults([]);
-                  setSearchMeta(null);
-                  setActiveCategory(null);
-                  setSavingPlaceId(null);
-                  setSaveError(null);
-                }}
-                className="absolute end-3 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-lg"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
+            <div className="absolute end-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelPendingSearch();
+                    reqSeqRef.current++;
+                    setQuery('');
+                    setResults([]);
+                    setSearchMeta(null);
+                    setActiveCategory(null);
+                    setSavingPlaceId(null);
+                    setSaveError(null);
+                    setLoading(false);
+                  }}
+                  aria-label={t.close}
+                  className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-lg"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+              {onStartVoiceSearch && (
+                <button
+                  type="button"
+                  onClick={onStartVoiceSearch}
+                  aria-label={t.voiceSearchLabel}
+                  title={t.voiceSearchLabel}
+                  className={`p-1.5 rounded-lg transition-colors ${
+                    voiceListening
+                      ? 'bg-blue-600 text-white animate-pulse'
+                      : 'text-slate-500 hover:text-blue-600 dark:text-slate-300 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-700/70'
+                  }`}
+                >
+                  <Mic className="w-5 h-5" />
+                </button>
+              )}
+            </div>
           </div>
           <button
             type="button"
@@ -543,7 +629,7 @@ export function SearchDrawer({
             </div>
           )}
 
-          {/* Clear offline local-index & house-number notices */}
+          {/* Clear offline local-index & house-number notices (only shown on genuine online failure) */}
           {!loading && searchMeta?.offlineMode && (query.trim().length >= 2 || activeCategory !== null) && (
             <div className="space-y-2">
               <div className="px-3 py-2 rounded-xl border border-slate-300/90 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800/80 text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
@@ -558,6 +644,23 @@ export function SearchDrawer({
               )}
             </div>
           )}
+
+          {/* Subtle notice when exact house number wasn't found and street+city fallback returned results */}
+          {!loading &&
+            !searchMeta?.offlineMode &&
+            searchMeta?.usedStreetFallback &&
+            searchMeta?.fallbackQuery &&
+            results.length > 0 && (
+              <div className="px-3 py-2 rounded-xl border border-sky-200 dark:border-sky-800/70 bg-sky-50/90 dark:bg-sky-950/40 text-xs text-sky-900 dark:text-sky-200 leading-relaxed">
+                {resolvedLang === 'ar'
+                  ? `لم يتم العثور على رقم المنزل المحدد، تم عرض نتائج الشارع: ${searchMeta.fallbackQuery}`
+                  : resolvedLang === 'de'
+                    ? `Hausnummer nicht gefunden – Ergebnisse für Straße: ${searchMeta.fallbackQuery}`
+                    : resolvedLang === 'tr'
+                      ? `Bina numarası bulunamadı – sokak sonuçları: ${searchMeta.fallbackQuery}`
+                      : `House number not found — showing street results: ${searchMeta.fallbackQuery}`}
+              </div>
+            )}
 
           {/* Search Results with inline Save to Home / Work / School / Favorite */}
           {!loading && results.length > 0 && (

@@ -377,7 +377,10 @@ export function RegionsDrawer({
               </button>
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => {
+                  if (fileInputRef.current) fileInputRef.current.value = '';
+                  fileInputRef.current?.click();
+                }}
                 className="min-h-[48px] px-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-medium flex items-center justify-center gap-2 transition-colors"
               >
                 <FileUp className="w-4 h-4 shrink-0" />
@@ -386,12 +389,11 @@ export function RegionsDrawer({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".pmtiles"
+                accept=".pmtiles,application/octet-stream"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   if (file) onImportPmtiles(file);
-                  e.target.value = '';
                 }}
               />
             </div>

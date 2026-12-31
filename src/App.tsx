@@ -1640,54 +1640,61 @@ export default function App() {
               )}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setDrawer('search')}
+            <div
               style={{
                 backgroundColor: 'var(--ui-control-bg)',
                 borderColor: 'var(--ui-control-border)',
                 color: 'var(--ui-control-text)',
               }}
-              className="flex-1 h-14 px-4 rounded-2xl backdrop-blur-md shadow-lg border flex items-center gap-3 hover:opacity-95 transition-all min-w-0"
+              className="flex-1 h-14 ps-4 pe-1.5 rounded-2xl backdrop-blur-md shadow-lg border flex items-center gap-1.5 min-w-0 transition-all"
             >
-              <span
-                style={{
-                  color: selectedPlace ? 'var(--ui-control-text)' : 'var(--ui-control-muted)',
-                }}
-                className="text-base truncate flex-1 text-start"
+              <button
+                type="button"
+                onClick={() => setDrawer('search')}
+                className="flex-1 h-full flex items-center gap-2.5 min-w-0 text-start hover:opacity-95 transition-opacity"
               >
-                {selectedPlace ? selectedPlace.name : t.searchPlaceholder}
-              </span>
-              <Search className="w-5 h-5 shrink-0" style={{ color: 'var(--ui-control-text)' }} />
-            </button>
+                <span
+                  style={{
+                    color: selectedPlace ? 'var(--ui-control-text)' : 'var(--ui-control-muted)',
+                  }}
+                  className="text-base truncate flex-1 text-start"
+                >
+                  {selectedPlace ? selectedPlace.name : t.searchPlaceholder}
+                </span>
+                <Search className="w-5 h-5 shrink-0" style={{ color: 'var(--ui-control-text)' }} />
+              </button>
 
-            <button
-              type="button"
-              onClick={handleStartVoiceSearch}
-              aria-label={t.voiceSearchLabel}
-              title={t.voiceSearchLabel}
-              style={
-                voicePhase === 'listening-query' || voicePhase === 'listening-confirm'
-                  ? {
-                      backgroundColor: 'var(--ui-control-active-bg)',
-                      borderColor: 'var(--ui-control-active-border)',
-                      color: 'var(--ui-control-active-text)',
-                      boxShadow: '0 0 0 4px var(--ui-control-ring)',
-                    }
-                  : {
-                      backgroundColor: 'var(--ui-control-bg)',
-                      borderColor: 'var(--ui-control-border)',
-                      color: 'var(--ui-control-text)',
-                    }
-              }
-              className={`w-14 h-14 shrink-0 rounded-2xl backdrop-blur-md shadow-lg border flex items-center justify-center hover:opacity-95 transition-all ${
-                voicePhase === 'listening-query' || voicePhase === 'listening-confirm'
-                  ? 'animate-pulse'
-                  : ''
-              }`}
-            >
-              <Mic className="w-5 h-5" />
-            </button>
+              <span
+                aria-hidden="true"
+                className="w-px h-6 shrink-0 rounded-full opacity-35"
+                style={{ backgroundColor: 'var(--ui-control-text)' }}
+              />
+
+              <button
+                type="button"
+                onClick={handleStartVoiceSearch}
+                aria-label={t.voiceSearchLabel}
+                title={t.voiceSearchLabel}
+                style={
+                  voicePhase === 'listening-query' || voicePhase === 'listening-confirm'
+                    ? {
+                        backgroundColor: 'var(--ui-control-active-bg)',
+                        color: 'var(--ui-control-active-text)',
+                        boxShadow: '0 0 0 3px var(--ui-control-ring)',
+                      }
+                    : {
+                        color: 'var(--ui-control-text)',
+                      }
+                }
+                className={`w-11 h-11 shrink-0 rounded-xl flex items-center justify-center hover:bg-white/15 active:scale-95 transition-all ${
+                  voicePhase === 'listening-query' || voicePhase === 'listening-confirm'
+                    ? 'animate-pulse'
+                    : ''
+                }`}
+              >
+                <Mic className="w-5 h-5" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -2271,6 +2278,11 @@ export default function App() {
         isOnline={isOnline}
         externalQuery={voiceInjectedQuery?.text}
         onSelectPlace={handleSelectPlace}
+        onStartVoiceSearch={() => {
+          setDrawer('none');
+          handleStartVoiceSearch();
+        }}
+        voiceListening={voicePhase === 'listening-query' || voicePhase === 'listening-confirm'}
       />
 
       <RegionsDrawer

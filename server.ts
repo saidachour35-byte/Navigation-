@@ -236,6 +236,93 @@ app.get('/api/tts/voices', (_req, res) => {
   });
 });
 
+// Same-origin geocoding proxy (avoids browser CORS / ISP / ad-blocker blocks against Photon & Nominatim)
+app.get('/api/search', async (req, res) => {
+  const providerRaw = String(req.query.provider || 'photon').toLowerCase();
+  const provider = providerRaw === 'nominatim' ? 'nominatim' : 'photon';
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const lang = typeof req.query.lang === 'string' ? req.query.lang.trim().toLowerCase() : 'en';
+  const limitNum = Math.max(1, Math.min(20, Number.parseInt(String(req.query.limit || '12'), 10) || 12));
+  const latNum = req.query.lat !== undefined ? Number.parseFloat(String(req.query.lat)) : NaN;
+  const lonNum = req.query.lon !== undefined ? Number.parseFloat(String(req.query.lon)) : NaN;
+  const hasNear =
+    Number.isFinite(latNum) &&
+    Number.isFinite(lonNum) &&
+    Math.abs(latNum) <= 90 &&
+    Math.abs(lonNum) <= 180;
+
+  if (!q) {
+    res.status(400).json({ ok: false, error: 'Missing query parameter q.' });
+    return;
+  }
+  if (q.length > 200) {
+    res.status(400).json({ ok: false, error: 'Query too long.' });
+    return;
+  }
+
+  let upstreamUrl: string;
+  if (provider === 'photon') {
+    const supportedPhotonLang = ['de', 'en', 'fr'].includes(lang) ? lang : 'en';
+    const params = new URLSearchParams({
+      q,
+      limit: String(limitNum),
+      lang: supportedPhotonLang,
+    });
+    if (hasNear) {
+      params.set('lat', latNum.toFixed(5));
+      params.set('lon', lonNum.toFixed(5));
+    }
+    upstreamUrl = `https://photon.komoot.io/api/?${params.toString()}`;
+  } else {
+    const safeLang = /^[a-z]{2}(?:-[a-z]{2})?$/i.test(lang) ? lang : 'en';
+    const params = new URLSearchParams({
+      format: 'jsonv2',
+      addressdetails: '1',
+      q,
+      limit: String(Math.min(12, limitNum)),
+      'accept-language': safeLang,
+    });
+    if (hasNear) {
+      params.set(
+        'viewbox',
+        `${(lonNum - 0.5).toFixed(3)},${(latNum + 0.5).toFixed(3)},${(lonNum + 0.5).toFixed(3)},${(latNum - 0.5).toFixed(3)}`
+      );
+    }
+    upstreamUrl = `https://nominatim.openstreetmap.org/search?${params.toString()}`;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7_000);
+  try {
+    const upstreamRes = await fetch(upstreamUrl, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'AchourNavigation/1.0 (https://achour-navigation.local)',
+      },
+    });
+    const text = await upstreamRes.text();
+    if (!upstreamRes.ok) {
+      res.status(upstreamRes.status).json({
+        ok: false,
+        provider,
+        status: upstreamRes.status,
+        error: text.slice(0, 240) || upstreamRes.statusText,
+      });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=120');
+    res.status(200).send(text);
+  } catch (err) {
+    const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    console.warn(`[achour-server] /api/search (${provider}) failed:`, msg);
+    res.status(502).json({ ok: false, provider, error: msg });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 app.post('/api/tts', async (req, res) => {
   const body = (req.body || {}) as {
     text?: unknown;

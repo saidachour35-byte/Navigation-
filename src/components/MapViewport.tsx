@@ -1345,12 +1345,15 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         if (!m) return;
         const p = latestPropsRef.current;
         if (!p.carPosition) return;
-        const targetZoom = computeAutoNavZoom(
-          p.carSpeedKmh,
-          p.junctionZoomActive,
-          p.distanceToNextTurn,
-          p.vehicleIconId
-        );
+        const targetZoom =
+          p.isNavigating || p.carSpeedKmh >= 6
+            ? computeAutoNavZoom(
+                p.carSpeedKmh,
+                p.junctionZoomActive,
+                p.distanceToNextTurn,
+                p.vehicleIconId
+              )
+            : 16.4;
         const targetPitch = p.isNavigating
           ? p.junctionZoomActive
             ? 65
@@ -1440,7 +1443,8 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         container: containerRef.current,
         style: initialStyle,
         center: mountCenter,
-        zoom: 14.5,
+        zoom: 15.8,
+        minZoom: 4,
         maxZoom: 19.6,
         pitch: mapPrefs.defaultPitch,
         bearing: 0,

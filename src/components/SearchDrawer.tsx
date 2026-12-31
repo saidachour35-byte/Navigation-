@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { PlaceResult, GeoPoint, PoiCategory, SupportedLanguage } from '../types/navigation';
 import { Translations } from '../i18n/translations';
-import { searchPlaces } from '../engines/search/searchEngine';
+import { searchPlaces, SearchResponse } from '../engines/search/searchEngine';
 import {
   getSavedPlaces,
   getRecentDestinations,
@@ -46,6 +46,7 @@ interface SearchDrawerProps {
   t: Translations;
   lang?: SupportedLanguage;
   near: GeoPoint | null;
+  isOnline?: boolean;
   externalQuery?: string;
   onSelectPlace: (place: PlaceResult) => void;
 }
@@ -66,6 +67,10 @@ interface SavedPlacesCopy {
   categoryLabel: string;
   invalidNameError: string;
   invalidCoordsError: string;
+  offlineIndexBadge: string;
+  offlineIndexHint: (count: number) => string;
+  offlineEmptyIndex: string;
+  missingHouseNumbers: string;
   categories: Record<SavedPlaceType, string>;
 }
 
@@ -86,6 +91,13 @@ const SAVED_COPY: Record<SupportedLanguage, SavedPlacesCopy> = {
     categoryLabel: 'التصنيف',
     invalidNameError: 'يرجى إدخال اسم صالح للمكان.',
     invalidCoordsError: 'لا يمكن حفظ هذا المكان لعدم توفر إحداثيات جغرافية صحيحة.',
+    offlineIndexBadge: 'محلي',
+    offlineIndexHint: (count) =>
+      `وضع بدون إنترنت: النتائج مقيّدة على الفهرس المحلي المتوفر (${count} مكان).`,
+    offlineEmptyIndex:
+      'وضع بدون إنترنت: لا يوجد فهرس أماكن محلي مفهرس لهذه المنطقة بعد. استخدم الأماكن المحفوظة أو الإحداثيات.',
+    missingHouseNumbers:
+      'تنبيه: أرقام المنازل التفصيلية غير متوفرة في ملف PMTiles / الفهرس المحلي الحالي. يمكنك البحث باسم الشارع أو المدينة.',
     categories: {
       home: 'المنزل',
       work: 'العمل',
@@ -109,6 +121,13 @@ const SAVED_COPY: Record<SupportedLanguage, SavedPlacesCopy> = {
     categoryLabel: 'Kategorie',
     invalidNameError: 'Bitte gib einen gültigen Namen ein.',
     invalidCoordsError: 'Dieser Ort hat keine gültigen Koordinaten und kann nicht gespeichert werden.',
+    offlineIndexBadge: 'Offline',
+    offlineIndexHint: (count) =>
+      `Offline-Modus: Ergebnisse sind auf den lokalen Index beschränkt (${count} Orte).`,
+    offlineEmptyIndex:
+      'Offline-Modus: Für diese Region ist noch kein lokaler Suchindex vorhanden. Nutze Favoriten oder Koordinaten.',
+    missingHouseNumbers:
+      'Hinweis: Genaue Hausnummern sind in der aktuellen PMTiles-Datei bzw. im lokalen Index nicht enthalten. Suche nach Straßenname oder Ort.',
     categories: {
       home: 'Zuhause',
       work: 'Arbeit',
@@ -132,6 +151,13 @@ const SAVED_COPY: Record<SupportedLanguage, SavedPlacesCopy> = {
     categoryLabel: 'Category',
     invalidNameError: 'Please enter a valid place name.',
     invalidCoordsError: 'This place cannot be saved because its coordinates are invalid.',
+    offlineIndexBadge: 'Offline',
+    offlineIndexHint: (count) =>
+      `Offline mode: results are restricted to the local index (${count} places).`,
+    offlineEmptyIndex:
+      'Offline mode: no local place index is stored yet. Use saved places or coordinates.',
+    missingHouseNumbers:
+      'Note: exact house numbers are not available in the current PMTiles archive / local index. Try searching by street name or city.',
     categories: {
       home: 'Home',
       work: 'Work',
@@ -155,6 +181,13 @@ const SAVED_COPY: Record<SupportedLanguage, SavedPlacesCopy> = {
     categoryLabel: 'Kategori',
     invalidNameError: 'Lütfen geçerli bir yer adı girin.',
     invalidCoordsError: 'Geçerli koordinatlar olmadığı için bu yer kaydedilemez.',
+    offlineIndexBadge: 'Çevrimdışı',
+    offlineIndexHint: (count) =>
+      `Çevrimdışı mod: sonuçlar yerel dizinle sınırlıdır (${count} yer).`,
+    offlineEmptyIndex:
+      'Çevrimdışı mod: henüz yerel yer dizini yok. Kayıtlı yerleri veya koordinatları kullanın.',
+    missingHouseNumbers:
+      'Uyarı: Mevcut PMTiles dosyasında / yerel dizinde bina numaraları bulunmuyor. Sokak adı veya şehirle arayın.',
     categories: {
       home: 'Ev',
       work: 'İş',
@@ -203,6 +236,7 @@ export function SearchDrawer({
   t,
   lang,
   near,
+  isOnline,
   externalQuery,
   onSelectPlace,
 }: SearchDrawerProps) {
@@ -211,6 +245,7 @@ export function SearchDrawer({
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<PlaceResult[]>([]);
+  const [searchMeta, setSearchMeta] = useState<SearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [savedPlaces, setSavedPlaces] = useState<SavedPlace[]>([]);
   const [recentDestinations, setRecentDestinations] = useState<PlaceResult[]>([]);
@@ -256,16 +291,24 @@ export function SearchDrawer({
     setSaveError(null);
     if (!text || text.trim().length < 2) {
       setResults([]);
+      setSearchMeta(null);
       setLoading(false);
       return;
     }
     setLoading(true);
     try {
-      const res = await searchPlaces({ query: text, near });
+      const res = await searchPlaces({
+        query: text,
+        near,
+        lang: resolvedLang,
+        allowOnline: isOnline,
+      });
       setResults(res.results);
+      setSearchMeta(res);
     } catch (err) {
       console.error('Search error:', err);
       setResults([]);
+      setSearchMeta(null);
     } finally {
       setLoading(false);
     }
@@ -283,11 +326,19 @@ export function SearchDrawer({
     setSaveError(null);
     setLoading(true);
     try {
-      const res = await searchPlaces({ query: '', category, near });
+      const res = await searchPlaces({
+        query: '',
+        category,
+        near,
+        lang: resolvedLang,
+        allowOnline: isOnline,
+      });
       setResults(res.results);
+      setSearchMeta(res);
     } catch (err) {
       console.error('Category search error:', err);
       setResults([]);
+      setSearchMeta(null);
     } finally {
       setLoading(false);
     }
@@ -428,6 +479,7 @@ export function SearchDrawer({
                 onClick={() => {
                   setQuery('');
                   setResults([]);
+                  setSearchMeta(null);
                   setActiveCategory(null);
                   setSavingPlaceId(null);
                   setSaveError(null);
@@ -491,12 +543,35 @@ export function SearchDrawer({
             </div>
           )}
 
+          {/* Clear offline local-index & house-number notices */}
+          {!loading && searchMeta?.offlineMode && (query.trim().length >= 2 || activeCategory !== null) && (
+            <div className="space-y-2">
+              <div className="px-3 py-2 rounded-xl border border-slate-300/90 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800/80 text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+                {searchMeta.localIndexTotal > 0
+                  ? copy.offlineIndexHint(searchMeta.localIndexTotal)
+                  : copy.offlineEmptyIndex}
+              </div>
+              {searchMeta.missingHouseNumbersNotice && (
+                <div className="px-3 py-2 rounded-xl border border-red-300/80 dark:border-red-800/80 bg-red-50/90 dark:bg-red-950/40 text-xs text-red-800 dark:text-red-200 leading-relaxed">
+                  {copy.missingHouseNumbers}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Search Results with inline Save to Home / Work / School / Favorite */}
           {!loading && results.length > 0 && (
             <div className="space-y-2">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1">
-                {t.searchTitle || 'Results'} ({results.length})
-              </h3>
+              <div className="flex items-center justify-between px-1">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  {t.searchTitle || 'Results'} ({results.length})
+                </h3>
+                {searchMeta?.offlineMode && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                    {copy.offlineIndexBadge}
+                  </span>
+                )}
+              </div>
               <div className="space-y-2">
                 {results.map((place) => {
                   const alreadySaved = findSavedPlaceForResult(place);

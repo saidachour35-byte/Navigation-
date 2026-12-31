@@ -82,7 +82,7 @@ import {
 } from './engines/storage/regionDownloader';
 import { unregisterLocalPmtilesArchive } from './engines/storage/tileProtocol';
 import { computeRoutes } from './engines/routing/routingEngine';
-import { GpsWatchHandle, startGpsWatch } from './engines/navigation/gpsTracker';
+import { GpsWatchHandle, getSingleGpsFix, startGpsWatch } from './engines/navigation/gpsTracker';
 import {
   announceManeuver,
   announceReroute,
@@ -194,6 +194,8 @@ export default function App() {
   defaultPitchRef.current = settings.map.defaultPitch;
   const latestVoiceRef = useRef(settings.voice);
   latestVoiceRef.current = settings.voice;
+  const gpsCopyRef = useRef({ denied: t.gpsDenied, unavailable: t.gpsUnavailable });
+  gpsCopyRef.current = { denied: t.gpsDenied, unavailable: t.gpsUnavailable };
   const [isNavigating, setIsNavigating] = useState(false);
   const [isRerouting, setIsRerouting] = useState(false);
   const [hasArrived, setHasArrived] = useState(false);
@@ -360,9 +362,21 @@ export default function App() {
     };
   }, [isOnline, installedRegions.length, runUpdateCheck]);
 
-  // Auto-start passive real GPS watcher on mount so the selected 3D car locks and tracks real movement immediately
+  // Auto-start passive real GPS watcher ONCE on mount (never restarts on language, network, setStyle, or renders)
   useEffect(() => {
     let cancelled = false;
+    if (initialStandbyRef.current) {
+      console.info('[GPS] Fix:', {
+        source: 'cached-boot',
+        timestamp: new Date().toISOString(),
+        ageMs: null,
+        accuracy: null,
+        lat: Number(initialStandbyRef.current.lat.toFixed(6)),
+        lon: Number(initialStandbyRef.current.lon.toFixed(6)),
+        speedKmh: 0,
+        heading: 0,
+      });
+    }
     void (async () => {
       if (gpsHandleRef.current) return;
       const handle = await startGpsWatch(
@@ -398,14 +412,15 @@ export default function App() {
             }
           }
         },
-        (msg, code) => {
-          if (cancelled) return;
+        (_msg, code) => {
+          if (cancelled || code !== 'denied') return;
           setGps((prev) => ({
             ...prev,
             active: false,
-            permissionError: code === 'denied' ? t.gpsDenied : `${t.gpsUnavailable} (${msg})`,
+            permissionError: gpsCopyRef.current.denied,
           }));
-        }
+        },
+        'mount'
       );
       if (cancelled) {
         handle.stop();
@@ -424,7 +439,7 @@ export default function App() {
       bldgFetchAbortRef.current?.abort();
       stopSpeaking();
     };
-  }, [t.gpsDenied, t.gpsUnavailable]);
+  }, []);
 
   const calculateRouteTo = useCallback(
     async (
@@ -439,21 +454,14 @@ export default function App() {
 
       const hasRealOrigin = Boolean(explicitOrigin || gps.position);
       let origin = explicitOrigin ?? gps.position;
-      if (!origin && typeof navigator !== 'undefined' && navigator.geolocation) {
-        try {
-          await new Promise((resolve) => {
-            navigator.geolocation.getCurrentPosition(
-              (pos) => {
-                if (pos?.coords) {
-                  origin = { lat: pos.coords.latitude, lon: pos.coords.longitude };
-                }
-                resolve(null);
-              },
-              () => resolve(null),
-              { timeout: 3000, enableHighAccuracy: true }
-            );
-          });
-        } catch {}
+      if (!origin) {
+        const singleFix = await getSingleGpsFix(5000);
+        if (singleFix) {
+          origin = singleFix.position;
+          setStandbyPosition(singleFix.position);
+        } else if (standbyPosition) {
+          origin = standbyPosition;
+        }
       }
       if (!origin) {
         setRouteLoading(false);
@@ -692,18 +700,59 @@ export default function App() {
 
   const handleLocateMe = useCallback(async () => {
     unlockAudioPlayback();
-    if (isNavigating && (gps.position ?? standbyPosition)) {
+    const anchor = gps.position ?? standbyPosition;
+
+    if (isNavigating && anchor) {
       handleResumeAutoFollow();
       return;
     }
 
     gpsExplicitRequestRef.current = true;
-    if (gpsHandleRef.current) {
+    setFollowCar(true);
+    setManualZoomActive(false);
+
+    // Always recenter immediately on the real GPS lock or last known cached position — even offline
+    if (anchor) {
       if (gps.position) {
-        setFollowCar(true);
-        setManualZoomActive(false);
         mapRef.current?.resumeAutoFollow();
+      } else {
+        mapRef.current?.flyTo(
+          [anchor.lon, anchor.lat],
+          16.4,
+          Math.max(48, settings.map.defaultPitch)
+        );
       }
+    }
+
+    // Request a fresh explicit @capacitor/geolocation fix when no live fix is currently active
+    if (!gps.position) {
+      void getSingleGpsFix(6000).then((fix) => {
+        if (!fix) return;
+        setStandbyPosition(fix.position);
+        try {
+          localStorage.setItem('achour_last_gps_v1', JSON.stringify(fix.position));
+        } catch {
+          // Ignore quota errors
+        }
+        setGps({
+          active: true,
+          isSimulated: false,
+          position: fix.position,
+          heading: fix.heading,
+          speedKmh: fix.speedKmh,
+          accuracyMeters: fix.accuracyMeters,
+          timestamp: fix.timestamp,
+          permissionError: null,
+        });
+        mapRef.current?.flyTo(
+          [fix.position.lon, fix.position.lat],
+          16.4,
+          Math.max(48, settings.map.defaultPitch)
+        );
+      });
+    }
+
+    if (gpsHandleRef.current) {
       return;
     }
 
@@ -726,24 +775,23 @@ export default function App() {
           permissionError: null,
         });
       },
-      (msg, code) => {
+      (_msg, code) => {
+        if (code !== 'denied') return;
         setGps((prev) => ({
           ...prev,
           active: false,
-          permissionError: code === 'denied' ? t.gpsDenied : `${t.gpsUnavailable} (${msg})`,
+          permissionError: gpsCopyRef.current.denied,
         }));
-      }
+      },
+      'locate-me-no-handle'
     );
     gpsHandleRef.current = handle;
-    setFollowCar(true);
-    setManualZoomActive(false);
   }, [
     gps.position,
     handleResumeAutoFollow,
     isNavigating,
+    settings.map.defaultPitch,
     standbyPosition,
-    t.gpsDenied,
-    t.gpsUnavailable,
   ]);
 
   const handleSelectPlace = useCallback(
@@ -753,7 +801,7 @@ export default function App() {
       setFollowCar(false);
       setIsNavigating(false);
       setHasArrived(false);
-      mapRef.current?.flyTo([place.lon, place.lat], 15.5, settings.map.defaultPitch);
+      mapRef.current?.flyTo([place.lon, place.lat], 16.0, settings.map.defaultPitch);
       if (gps.position) {
         void calculateRouteTo(place);
       } else {
@@ -2220,6 +2268,7 @@ export default function App() {
         t={t}
         lang={settings.language}
         near={searchNear}
+        isOnline={isOnline}
         externalQuery={voiceInjectedQuery?.text}
         onSelectPlace={handleSelectPlace}
       />

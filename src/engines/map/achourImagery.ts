@@ -264,14 +264,11 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const aerialBrightnessMin = isNight ? 0.05 : 0.0;
   const aerialOpacity = isHybrid ? 0.65 : isNight ? 0.88 : 1.0;
 
-  // Unified crisp Achour navigation palette — unmistakable over BOTH photorealistic aerials and vector base
-  const motorwayCore = isNight ? '#f59e0b' : isHybrid ? '#f4c76b' : '#f59e0b';
-  const motorwayCasing = isNight ? '#92400e' : '#b45309';
-  const roadMajorCore = isNight ? '#475569' : '#ffffff';
-  const roadMajorCasing = isNight ? '#64748b' : '#cbd5e1';
-  const roadMinorCore = isNight ? '#334155' : '#ffffff';
-  const roadMinorCasing = isNight ? '#475569' : '#e2e8f0';
-  const roadOpacity = isHybrid ? 0.94 : isNight ? 0.94 : 0.96;
+  // Unified crisp Achour navigation palette — clean asphalt/slate identity with ZERO white casings or orange/amber overlays
+  const motorwayCore = isNight ? '#24344d' : isHybrid ? '#334155' : '#1e293b';
+  const roadMajorCore = isNight ? '#334155' : isHybrid ? '#475569' : '#334155';
+  const roadMinorCore = isNight ? '#1e293b' : '#475569';
+  const roadOpacity = isHybrid ? 0.90 : isNight ? 0.92 : 0.88;
 
   const buildingColorDay = '#e0cfb7';
   const buildingColorMidDay = '#c6d1de';
@@ -529,21 +526,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const majorClasses = useProtomaps ? ['major_road'] : ['primary', 'secondary', 'tertiary', 'trunk'];
   const motorwayClasses = useProtomaps ? ['highway'] : ['motorway', 'motorway_link'];
 
+  // Clean casing-free Achour vector roads aligned strictly to GPS/aerial (Online & Offline)
   layers.push(
-    {
-      id: 'achour-road-minor-casing',
-      type: 'line',
-      source: 'achour_vec',
-      'source-layer': roadSourceLayer,
-      filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', minorClasses]]],
-      minzoom: 11.5,
-      layout: { 'line-join': 'round', 'line-cap': 'round' },
-      paint: {
-        'line-color': roadMinorCasing,
-        'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 1.2, 13, 1.8, 16, 7, 18, 14, 19.6, 20],
-        'line-opacity': 0.72,
-      },
-    },
     {
       id: 'achour-road-minor',
       type: 'line',
@@ -554,22 +538,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
         'line-color': roadMinorCore,
-        'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 0.7, 13, 1.0, 16, 5.2, 18, 11, 19.6, 16],
-        'line-opacity': roadOpacity * 0.92,
-      },
-    },
-    {
-      id: 'achour-road-major-casing',
-      type: 'line',
-      source: 'achour_vec',
-      'source-layer': roadSourceLayer,
-      filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', majorClasses]]],
-      minzoom: 9,
-      layout: { 'line-join': 'round', 'line-cap': 'round' },
-      paint: {
-        'line-color': roadMajorCasing,
-        'line-width': ['interpolate', ['linear'], ['zoom'], 9, 2.2, 14, 7.5, 16, 13, 18, 24, 19.6, 33],
-        'line-opacity': 0.88,
+        'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 0.8, 13, 1.2, 16, 5.2, 18, 11, 19.6, 16],
+        'line-opacity': roadOpacity * 0.86,
       },
     },
     {
@@ -582,22 +552,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
         'line-color': roadMajorCore,
-        'line-width': ['interpolate', ['linear'], ['zoom'], 9, 1.4, 14, 5.5, 16, 10.5, 18, 20, 19.6, 28],
+        'line-width': ['interpolate', ['linear'], ['zoom'], 9, 1.5, 14, 5.5, 16, 10.5, 18, 20, 19.6, 28],
         'line-opacity': roadOpacity,
-      },
-    },
-    {
-      id: 'achour-motorway-casing',
-      type: 'line',
-      source: 'achour_vec',
-      'source-layer': roadSourceLayer,
-      filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', motorwayClasses]]],
-      minzoom: 5,
-      layout: { 'line-join': 'round', 'line-cap': 'round' },
-      paint: {
-        'line-color': motorwayCasing,
-        'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1.8, 12, 6, 16, 16, 18, 30],
-        'line-opacity': isHybrid ? 0.94 : 0.88,
       },
     },
     {
@@ -610,8 +566,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
         'line-color': motorwayCore,
-        'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1.0, 12, 4.2, 16, 13, 18, 25],
-        'line-opacity': isHybrid ? 0.98 : 0.94,
+        'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1.2, 12, 4.4, 16, 13, 18, 25],
+        'line-opacity': isHybrid ? 0.96 : 0.94,
       },
     },
     // Recessed dashed tunnel corridor drawn clearly above ground surface layers
@@ -624,10 +580,10 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       minzoom: 11.5,
       layout: { 'line-join': 'round', 'line-cap': 'butt' },
       paint: {
-        'line-color': isNight ? '#fbbf24' : '#334155',
+        'line-color': isNight ? '#475569' : '#1e293b',
         'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 4.5, 16, 14, 18, 25],
         'line-dasharray': [2.2, 1.4],
-        'line-opacity': isNight ? 0.78 : 0.74,
+        'line-opacity': isNight ? 0.66 : 0.64,
       },
     },
     {
@@ -639,12 +595,12 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       minzoom: 11.5,
       layout: { 'line-join': 'round', 'line-cap': 'butt' },
       paint: {
-        'line-color': isNight ? '#0c1626' : '#1e293b',
+        'line-color': isNight ? '#0c1626' : '#0f172a',
         'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 2.8, 16, 10, 18, 19],
         'line-opacity': 0.84,
       },
     },
-    // Crisp dashed white lane divider on motorways when zoomed close
+    // Subtle dashed lane divider on motorways when zoomed close
     {
       id: 'achour-motorway-lanes',
       type: 'line',
@@ -656,13 +612,13 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       minzoom: 14.5,
       layout: { 'line-join': 'round', 'line-cap': 'butt' },
       paint: {
-        'line-color': isNight ? '#e2e8f0' : '#f8fafc',
-        'line-width': ['interpolate', ['linear'], ['zoom'], 14.5, 0.8, 17, 1.6, 19, 2.5],
+        'line-color': isNight ? '#64748b' : '#94a3b8',
+        'line-width': ['interpolate', ['linear'], ['zoom'], 14.5, 0.7, 17, 1.3, 19, 2.0],
         'line-dasharray': [3, 4],
-        'line-opacity': 0.82,
+        'line-opacity': 0.42,
       },
     },
-    // Elevated bridge deck highlight (outer rails + crisp concrete deck)
+    // Elevated bridge deck (subtle dark rail + clean slate deck, zero white edge)
     {
       id: 'achour-bridge-casing',
       type: 'line',
@@ -672,9 +628,9 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       minzoom: 12,
       layout: { 'line-join': 'round', 'line-cap': 'butt' },
       paint: {
-        'line-color': isNight ? '#cbd5e1' : '#0f172a',
-        'line-width': ['interpolate', ['linear'], ['zoom'], 12, 5.5, 16, 16, 18, 29],
-        'line-opacity': isNight ? 0.72 : 0.58,
+        'line-color': '#0f172a',
+        'line-width': ['interpolate', ['linear'], ['zoom'], 12, 5.2, 16, 15.5, 18, 28],
+        'line-opacity': 0.48,
       },
     },
     {
@@ -686,9 +642,9 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       minzoom: 12,
       layout: { 'line-join': 'round', 'line-cap': 'butt' },
       paint: {
-        'line-color': isNight ? '#4b5f7d' : '#cbd5e1',
+        'line-color': isNight ? '#334155' : '#475569',
         'line-width': ['interpolate', ['linear'], ['zoom'], 12, 3.2, 16, 11.5, 18, 23],
-        'line-opacity': isNight ? 0.68 : 0.55,
+        'line-opacity': isNight ? 0.76 : 0.78,
       },
     }
   );

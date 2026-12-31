@@ -1,6 +1,7 @@
 import { GeoPoint, PlaceResult, PoiCategory, StoredPlace } from '../../types/navigation';
 import { formatDistance, haversineMeters } from '../../utils/geo';
 import { getAllStoredPlaces } from '../storage/offlineDb';
+import { getLocalPmtilesSummary } from '../storage/tileProtocol';
 
 export interface SearchOptions {
   query: string;
@@ -9,6 +10,50 @@ export interface SearchOptions {
   limit?: number;
   allowOnline?: boolean;
   lang?: string;
+}
+
+export interface SearchResponse {
+  results: PlaceResult[];
+  offlineCount: number;
+  onlineCount: number;
+  onlineError: boolean;
+  offlineMode: boolean;
+  localIndexTotal: number;
+  localHouseNumbersCount: number;
+  pmtilesHasHouseNumberLayer: boolean;
+  queryHasHouseNumber: boolean;
+  missingHouseNumbersNotice: boolean;
+}
+
+// Short timeout + reachability circuit breaker (zero navigator.onLine / Airplane Mode reliance)
+const SEARCH_TIMEOUT_MS = 3_500;
+const SEARCH_BACKOFF_MS = 12_000;
+let searchBlockedUntilMs = 0;
+
+function canAttemptSearchNetwork(): boolean {
+  return Date.now() >= searchBlockedUntilMs;
+}
+
+async function fetchSearchJson(url: string, init: RequestInit, outerSignal?: AbortSignal): Promise<Response> {
+  const controller = new AbortController();
+  const onOuterAbort = () => controller.abort();
+  outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+  const timer = globalThis.setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    if (res.ok || res.status === 404) {
+      searchBlockedUntilMs = 0;
+    }
+    return res;
+  } catch (err) {
+    if (!outerSignal?.aborted) {
+      searchBlockedUntilMs = Date.now() + SEARCH_BACKOFF_MS;
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(timer);
+    outerSignal?.removeEventListener('abort', onOuterAbort);
+  }
 }
 
 function normalizeQuery(text: string): string {
@@ -21,6 +66,17 @@ function normalizeQuery(text: string): string {
     .replace(/\s+/g, ' ');
 }
 
+function looksLikeCoordinatePair(text: string): boolean {
+  return /^\s*-?\d+(?:\.\d+)?\s*[,;\s]\s*-?\d+(?:\.\d+)?\s*$/.test(text);
+}
+
+function queryRequestsHouseNumber(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || looksLikeCoordinatePair(trimmed)) return false;
+  // Matches patterns like "Hauptstraße 12", "Berliner Str 45a", "شارع 12"
+  return /\p{L}.*\b\d+[a-zA-Z]?\b/u.test(trimmed);
+}
+
 function scoreOfflinePlace(
   place: StoredPlace,
   queryNorm: string,
@@ -30,6 +86,7 @@ function scoreOfflinePlace(
   if (queryNorm) {
     const nameNorm = normalizeQuery(place.nameLower);
     const tokensNorm = normalizeQuery(place.searchTokens);
+    const houseNorm = place.houseNumber ? normalizeQuery(place.houseNumber) : '';
     if (nameNorm === queryNorm) score += 120;
     else if (nameNorm.startsWith(queryNorm)) score += 90;
     else if (nameNorm.includes(queryNorm)) score += 65;
@@ -39,6 +96,9 @@ function scoreOfflinePlace(
       const matched = parts.filter((p) => tokensNorm.includes(p)).length;
       if (matched === 0) return -1;
       score += (matched / parts.length) * 35;
+      if (houseNorm && parts.includes(houseNorm)) {
+        score += 30;
+      }
     }
   } else {
     // Category browse mode
@@ -53,10 +113,13 @@ function scoreOfflinePlace(
   return score;
 }
 
-export async function searchOfflinePlaces(options: SearchOptions): Promise<PlaceResult[]> {
+export async function searchOfflinePlaces(
+  options: SearchOptions,
+  preloaded?: StoredPlace[]
+): Promise<PlaceResult[]> {
   const { query, category = 'all', near, limit = 20 } = options;
   const queryNorm = normalizeQuery(query);
-  const all = await getAllStoredPlaces();
+  const all = preloaded ?? (await getAllStoredPlaces());
   if (all.length === 0) return [];
 
   const scored: { place: StoredPlace; score: number }[] = [];
@@ -149,7 +212,7 @@ export async function searchOnlinePhoton(
   options: SearchOptions,
   signal?: AbortSignal
 ): Promise<PlaceResult[]> {
-  if (!navigator.onLine) return [];
+  if (!canAttemptSearchNetwork()) return [];
   const { query, category = 'all', near, limit = 12, lang = 'en' } = options;
 
   let q = query.trim();
@@ -169,7 +232,7 @@ export async function searchOnlinePhoton(
     params.set('lon', near.lon.toFixed(5));
   }
 
-  const res = await fetch(`https://photon.komoot.io/api/?${params.toString()}`, { signal });
+  const res = await fetchSearchJson(`https://photon.komoot.io/api/?${params.toString()}`, {}, signal);
   if (!res.ok) return [];
   const data = (await res.json()) as {
     features?: {
@@ -217,7 +280,7 @@ async function searchOnlineNominatim(
   options: SearchOptions,
   signal?: AbortSignal
 ): Promise<PlaceResult[]> {
-  if (!navigator.onLine) return [];
+  if (!canAttemptSearchNetwork()) return [];
   const { query, category = 'all', near, limit = 12, lang = 'en' } = options;
 
   let q = query.trim();
@@ -234,17 +297,18 @@ async function searchOnlineNominatim(
     'accept-language': lang || 'en',
   });
   if (near) {
-    // Soft bias box (~0.4 deg around user)
+    // Soft bias box (~0.5 deg around user)
     params.set(
       'viewbox',
       `${(near.lon - 0.5).toFixed(3)},${(near.lat + 0.5).toFixed(3)},${(near.lon + 0.5).toFixed(3)},${(near.lat - 0.5).toFixed(3)}`
     );
   }
 
-  const res = await fetch(`https://nominatim.openstreetmap.org/search?${params.toString()}`, {
-    signal,
-    headers: { Accept: 'application/json' },
-  });
+  const res = await fetchSearchJson(
+    `https://nominatim.openstreetmap.org/search?${params.toString()}`,
+    { headers: { Accept: 'application/json' } },
+    signal
+  );
   if (!res.ok) return [];
   const rows = (await res.json()) as {
     osm_type?: string;
@@ -303,22 +367,25 @@ async function searchOnlineNominatim(
 export async function searchPlaces(
   options: SearchOptions,
   signal?: AbortSignal
-): Promise<{
-  results: PlaceResult[];
-  offlineCount: number;
-  onlineCount: number;
-  onlineError: boolean;
-}> {
-  const offlineResults = await searchOfflinePlaces(options);
+): Promise<SearchResponse> {
+  const allLocal = await getAllStoredPlaces();
+  const offlineResults = await searchOfflinePlaces(options, allLocal);
+  const localHouseNumbersCount = allLocal.reduce((n, p) => n + (p.houseNumber ? 1 : 0), 0);
+  const pmSummary = getLocalPmtilesSummary();
+  const pmtilesHasHouseNumberLayer = pmSummary.archives.some((a) =>
+    a.vectorLayers.includes('housenumber')
+  );
+  const queryHasHouseNumber = queryRequestsHouseNumber(options.query);
+
   let onlineResults: PlaceResult[] = [];
   let onlineError = false;
+  let offlineMode = options.allowOnline === false || !canAttemptSearchNetwork();
 
-  const allowOnline = options.allowOnline !== false && navigator.onLine;
-  const needOnline =
-    allowOnline &&
+  const shouldTryOnline =
+    !offlineMode &&
     (offlineResults.length < 5 || (options.query.trim().length >= 3 && offlineResults.length < 10));
 
-  if (needOnline) {
+  if (shouldTryOnline) {
     try {
       onlineResults = await searchOnlinePhoton(options, signal);
     } catch {
@@ -326,7 +393,7 @@ export async function searchPlaces(
       onlineResults = [];
     }
     // Fallback to OpenStreetMap Nominatim when Photon returns empty or fails
-    if (onlineResults.length === 0 && (!signal || !signal.aborted)) {
+    if (onlineResults.length === 0 && canAttemptSearchNetwork() && (!signal || !signal.aborted)) {
       try {
         const nomResults = await searchOnlineNominatim(options, signal);
         if (nomResults.length > 0) {
@@ -337,25 +404,43 @@ export async function searchPlaces(
         onlineError = true;
       }
     }
-  }
-
-  // Deduplicate nearby identical names favoring offline results first
-  const merged: PlaceResult[] = [...offlineResults];
-  for (const onItem of onlineResults) {
-    const duplicate = merged.some(
-      (ex) =>
-        ex.name.toLowerCase() === onItem.name.toLowerCase() &&
-        haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: onItem.lat, lon: onItem.lon }) < 80
-    );
-    if (!duplicate) {
-      merged.push(onItem);
+    if (onlineError && onlineResults.length === 0) {
+      offlineMode = true;
     }
   }
+
+  // When offline, strictly restrict results to the verified local index (never return stale/misleading online hits)
+  const merged: PlaceResult[] = [...offlineResults];
+  if (!offlineMode) {
+    for (const onItem of onlineResults) {
+      const duplicate = merged.some(
+        (ex) =>
+          ex.name.toLowerCase() === onItem.name.toLowerCase() &&
+          haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: onItem.lat, lon: onItem.lon }) < 80
+      );
+      if (!duplicate) {
+        merged.push(onItem);
+      }
+    }
+  }
+
+  const matchedHouseNumber = merged.some((r) => Boolean(r.houseNumber));
+  const missingHouseNumbersNotice =
+    offlineMode &&
+    queryHasHouseNumber &&
+    !matchedHouseNumber &&
+    (localHouseNumbersCount === 0 || !pmtilesHasHouseNumberLayer);
 
   return {
     results: merged.slice(0, options.limit ?? 20),
     offlineCount: offlineResults.length,
-    onlineCount: onlineResults.length,
+    onlineCount: offlineMode ? 0 : onlineResults.length,
     onlineError,
+    offlineMode,
+    localIndexTotal: allLocal.length,
+    localHouseNumbersCount,
+    pmtilesHasHouseNumberLayer,
+    queryHasHouseNumber,
+    missingHouseNumbersNotice,
   };
 }

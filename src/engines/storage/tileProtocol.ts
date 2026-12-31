@@ -1112,9 +1112,9 @@ export function buildOfflineVectorStyle(theme: 'day' | 'night', show3DBuildings:
   const bg = isDark ? '#0f172a' : '#ebe8e1';
   const water = isDark ? '#172554' : '#93c5fd';
   const park = isDark ? '#142d26' : '#cfe5cc';
-  const roadMajor = isDark ? '#334155' : '#ffffff';
-  const roadHighway = isDark ? '#475569' : '#f5d08a';
-  const roadMinor = isDark ? '#1e293b' : '#f7f7f5';
+  const roadMajor = isDark ? '#334155' : '#475569';
+  const roadHighway = isDark ? '#24344d' : '#1e293b';
+  const roadMinor = isDark ? '#1e293b' : '#64748b';
   const buildingColor = isDark ? '#1e293b' : '#d8d4cc';
   const labelColor = isDark ? '#e2e8f0' : '#334155';
   const labelHalo = isDark ? '#0f172a' : '#ffffff';

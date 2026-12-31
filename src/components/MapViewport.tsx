@@ -322,14 +322,14 @@ function computeAutoNavZoom(
   if (vehicleIconId === 'pedestrian') return 17.8;
   if (vehicleIconId === 'bicycle') return 17.3;
   // Smooth turn-approach zoom-in even on normal city/rural turns (not only motorway junctions)
-  if (distanceToNextTurn > 0 && distanceToNextTurn <= 160) return 17.7;
-  if (distanceToNextTurn > 160 && distanceToNextTurn <= 320 && speedKmh < 85) return 17.35;
-  // Speed-adaptive highway vs city zoom
-  if (speedKmh >= 120) return 15.65;
-  if (speedKmh >= 95) return 16.05;
-  if (speedKmh >= 65) return 16.5;
-  if (speedKmh >= 35) return 16.9;
-  return 17.25;
+  if (distanceToNextTurn > 0 && distanceToNextTurn <= 160) return 17.9;
+  if (distanceToNextTurn > 160 && distanceToNextTurn <= 320 && speedKmh < 85) return 17.5;
+  // Speed-adaptive highway vs city close driving zoom
+  if (speedKmh >= 120) return 15.7;
+  if (speedKmh >= 95) return 16.15;
+  if (speedKmh >= 65) return 16.65;
+  if (speedKmh >= 35) return 17.2;
+  return 17.65;
 }
 
 function computeNavPadding(
@@ -434,12 +434,28 @@ function updateRouteLayerPaint(
   }
 }
 
+function sanitizeLineCoordinates(coords: [number, number][]): [number, number][] {
+  return coords.filter(
+    (c) =>
+      Array.isArray(c) &&
+      c.length >= 2 &&
+      Number.isFinite(c[0]) &&
+      Number.isFinite(c[1]) &&
+      c[1] >= -90 &&
+      c[1] <= 90 &&
+      c[0] >= -180 &&
+      c[0] <= 180
+  );
+}
+
 function computeRoutesSignature(routes: RouteOption[], selectedRouteId: string | null): string {
   const active = routes.find((r) => r.id === selectedRouteId) ?? routes[0] ?? null;
   if (!active || active.coordinates.length < 2) return 'none';
   const c0 = active.coordinates[0];
+  const c1 = active.coordinates[1];
+  const cMid = active.coordinates[Math.floor(active.coordinates.length / 2)];
   const cN = active.coordinates[active.coordinates.length - 1];
-  return `${routes.map((r) => r.id).join(',')}|${active.id}|${active.coordinates.length}|${c0[0].toFixed(5)},${c0[1].toFixed(5)}->${cN[0].toFixed(5)},${cN[1].toFixed(5)}`;
+  return `${routes.map((r) => r.id).join(',')}|${active.id}|${active.engine}|${Math.round(active.distanceMeters)}|${Math.round(active.durationSeconds)}|${active.coordinates.length}|${c0[0].toFixed(6)},${c0[1].toFixed(6)};${c1[0].toFixed(6)},${c1[1].toFixed(6)};${cMid[0].toFixed(6)},${cMid[1].toFixed(6)}->${cN[0].toFixed(6)},${cN[1].toFixed(6)}`;
 }
 
 function syncRouteLayers(
@@ -460,11 +476,12 @@ function syncRouteLayers(
       : undefined;
 
   const activeRoute = routes.find((r) => r.id === selectedRouteId) ?? routes[0] ?? null;
+  const activeCoords = activeRoute ? sanitizeLineCoordinates(activeRoute.coordinates) : [];
 
   const activeGeojson = {
     type: 'FeatureCollection' as const,
     features:
-      activeRoute && activeRoute.coordinates.length >= 2
+      activeRoute && activeCoords.length >= 2
         ? [
             {
               type: 'Feature' as const,
@@ -474,7 +491,7 @@ function syncRouteLayers(
               },
               geometry: {
                 type: 'LineString' as const,
-                coordinates: activeRoute.coordinates,
+                coordinates: activeCoords,
               },
             },
           ]
@@ -484,11 +501,16 @@ function syncRouteLayers(
   const altGeojson = {
     type: 'FeatureCollection' as const,
     features: routes
-      .filter((r) => r.id !== activeRoute?.id && r.coordinates.length >= 2)
+      .filter((r) => r.id !== activeRoute?.id)
       .map((r) => ({
+        r,
+        coords: sanitizeLineCoordinates(r.coordinates),
+      }))
+      .filter((item) => item.coords.length >= 2)
+      .map(({ r, coords }) => ({
         type: 'Feature' as const,
         properties: { id: r.id },
-        geometry: { type: 'LineString' as const, coordinates: r.coordinates },
+        geometry: { type: 'LineString' as const, coordinates: coords },
       })),
   };
 
@@ -547,8 +569,8 @@ function syncRouteLayers(
       properties: { kind: string; label: string };
       geometry: { type: 'Point'; coordinates: [number, number] };
     }[] = [];
-    if (activeRoute && activeRoute.coordinates.length >= 2) {
-      const startCoord = activeRoute.coordinates[0];
+    if (activeRoute && activeCoords.length >= 2) {
+      const startCoord = activeCoords[0];
       maneuverFeatures.push({
         type: 'Feature',
         properties: { kind: 'origin', label: '' },
@@ -556,6 +578,7 @@ function syncRouteLayers(
       });
       for (const man of activeRoute.maneuvers) {
         if (man.type === 'depart' || man.type === 'arrive' || man.type === 'straight') continue;
+        if (!Number.isFinite(man.location.lon) || !Number.isFinite(man.location.lat)) continue;
         const isMajor =
           Boolean(man.isJunction) ||
           man.type === 'off-ramp' ||
@@ -1179,6 +1202,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
     const isUserZoomingRef = useRef<boolean>(false);
     const userZoomCooldownUntilRef = useRef<number>(0);
     const isProgrammaticMoveRef = useRef<boolean>(false);
+    const programmaticTimerRef = useRef<number | null>(null);
     const prevNavigatingRef = useRef<boolean>(false);
     const prevJunctionZoomRef = useRef<boolean>(false);
     const routeSignatureRef = useRef<string>('none');
@@ -1251,12 +1275,24 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       onViewportMoveEnd,
     };
 
+    const beginProgrammaticMove = (durationMs: number) => {
+      isProgrammaticMoveRef.current = true;
+      if (programmaticTimerRef.current !== null) {
+        window.clearTimeout(programmaticTimerRef.current);
+      }
+      programmaticTimerRef.current = window.setTimeout(() => {
+        isProgrammaticMoveRef.current = false;
+        programmaticTimerRef.current = null;
+      }, durationMs);
+    };
+
     useImperativeHandle(ref, () => ({
       flyTo: (center, zoom = 15.5, pitch, bearing) => {
         const m = mapRef.current;
         if (!m) return;
-        isProgrammaticMoveRef.current = true;
         const dur = mapPrefs.performanceMode ? 350 : 750;
+        beginProgrammaticMove(dur + 60);
+        m.stop();
         m.flyTo({
           center,
           zoom,
@@ -1266,14 +1302,11 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
           duration: dur,
           essential: true,
         });
-        window.setTimeout(() => {
-          isProgrammaticMoveRef.current = false;
-        }, dur + 40);
       },
       fitBounds: (bbox, padding = 48) => {
         const m = mapRef.current;
-        if (!m) return;
-        isProgrammaticMoveRef.current = true;
+        if (!m || latestPropsRef.current.isNavigating) return;
+        beginProgrammaticMove(760);
         m.fitBounds(
           [
             [bbox[0], bbox[1]],
@@ -1281,25 +1314,19 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
           ],
           { padding, duration: 700, pitch: m.getPitch() }
         );
-        window.setTimeout(() => {
-          isProgrammaticMoveRef.current = false;
-        }, 740);
       },
       fitCoordinates: (coords) => {
         const m = mapRef.current;
-        if (!m || coords.length === 0) return;
+        if (!m || coords.length === 0 || latestPropsRef.current.isNavigating) return;
         const bounds = new maplibregl.LngLatBounds(coords[0], coords[0]);
         for (const c of coords) bounds.extend(c);
-        isProgrammaticMoveRef.current = true;
+        beginProgrammaticMove(800);
         m.fitBounds(bounds, {
           padding: { top: 120, bottom: 210, left: 60, right: 60 },
           maxZoom: 16.5,
           pitch: 32,
           duration: 750,
         });
-        window.setTimeout(() => {
-          isProgrammaticMoveRef.current = false;
-        }, 790);
       },
       zoomIn: () => {
         const m = mapRef.current;
@@ -1310,12 +1337,9 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         const nextZoom = Math.min(m.getMaxZoom(), base + 0.9);
         manualZoomRef.current = nextZoom;
         userZoomCooldownUntilRef.current = performance.now() + 340;
-        isProgrammaticMoveRef.current = true;
+        beginProgrammaticMove(260);
         latestPropsRef.current.onManualZoomChange?.(true);
         m.easeTo({ zoom: nextZoom, duration: 220, essential: true });
-        window.setTimeout(() => {
-          isProgrammaticMoveRef.current = false;
-        }, 240);
       },
       zoomOut: () => {
         const m = mapRef.current;
@@ -1326,12 +1350,9 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         const nextZoom = Math.max(m.getMinZoom(), base - 0.9);
         manualZoomRef.current = nextZoom;
         userZoomCooldownUntilRef.current = performance.now() + 340;
-        isProgrammaticMoveRef.current = true;
+        beginProgrammaticMove(260);
         latestPropsRef.current.onManualZoomChange?.(true);
         m.easeTo({ zoom: nextZoom, duration: 220, essential: true });
-        window.setTimeout(() => {
-          isProgrammaticMoveRef.current = false;
-        }, 240);
       },
       resetNorth: () =>
         mapRef.current?.easeTo({ bearing: 0, duration: 300 }),
@@ -1339,6 +1360,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         mapRef.current?.easeTo({ pitch, duration: 320 }),
       resumeAutoFollow: () => {
         const m = mapRef.current;
+        isUserZoomingRef.current = false;
         manualZoomRef.current = null;
         userZoomCooldownUntilRef.current = 0;
         latestPropsRef.current.onManualZoomChange?.(false);
@@ -1364,8 +1386,9 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
             ? p.carHeading
             : m.getBearing();
         const dur = p.mapPrefs.performanceMode ? 350 : 650;
-        isProgrammaticMoveRef.current = true;
-        m.flyTo({
+        beginProgrammaticMove(dur + 60);
+        m.stop();
+        m.easeTo({
           center: [p.carPosition.lon, p.carPosition.lat],
           zoom: targetZoom,
           pitch: targetPitch,
@@ -1374,9 +1397,6 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
           duration: dur,
           essential: true,
         });
-        window.setTimeout(() => {
-          isProgrammaticMoveRef.current = false;
-        }, dur + 40);
       },
       getVisibleBBox: () => {
         const m = mapRef.current;
@@ -1798,13 +1818,16 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       updateHighwayRampEmphasis(map, isDark, junctionZoomActive);
     }, [junctionZoomActive, effectiveTheme, mapPrefs.visualStyle]);
 
-    // Sync route GeoJSON sources ONLY when routes or selection signature actually changes (NEVER on GPS ticks or colors)
+    // Sync route GeoJSON sources whenever route geometry/selection or navigation state resets
     useEffect(() => {
       const map = mapRef.current;
       if (!map || !isStyleReady(map)) return;
       const nextSig = computeRoutesSignature(routes, selectedRouteId);
       const missingLayer = routes.length > 0 && !map.getLayer('achour-route-main');
-      const needsDataRefresh = nextSig !== routeSignatureRef.current || missingLayer;
+      const needsDataRefresh =
+        nextSig !== routeSignatureRef.current ||
+        missingLayer ||
+        (isNavigating && !prevNavigatingRef.current);
 
       const lp = latestPropsRef.current;
       const isDark = lp.effectiveTheme === 'night' || lp.mapPrefs.visualStyle === 'night-vision';
@@ -1826,7 +1849,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       } catch {
         // Style transition in progress — styledata/style.load listener will reapply
       }
-    }, [routes, selectedRouteId]);
+    }, [routes, selectedRouteId, isNavigating, pmtilesTick]);
 
     // Update route colors cleanly when theme or user route color changes (zero GeoJSON source updates)
     useEffect(() => {
@@ -2028,14 +2051,18 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       prevJunctionZoomRef.current = junctionZoomActive;
 
       if (navJustStarted || navJustStopped) {
+        isUserZoomingRef.current = false;
         manualZoomRef.current = null;
         userZoomCooldownUntilRef.current = 0;
         latestPropsRef.current.onManualZoomChange?.(false);
+        if (navJustStarted) {
+          map.stop();
+        }
       }
 
       if (followCar) {
         // Never abort an active user pinch/wheel/+/- zoom animation!
-        if (isUserZoomingRef.current || performance.now() < userZoomCooldownUntilRef.current) {
+        if (!navJustStarted && (isUserZoomingRef.current || performance.now() < userZoomCooldownUntilRef.current)) {
           return;
         }
 
@@ -2083,6 +2110,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
                 ? 220
                 : 380,
           easing: (t: number) => (navJustStarted || junctionChanged ? 1 - Math.pow(1 - t, 3) : t),
+          essential: true,
         };
 
         // Automatically adjust zoom smoothly based on speed, road, and upcoming turn distance
@@ -2139,6 +2167,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
             pitch: targetPitch,
             zoom: targetZoom,
           };
+          beginProgrammaticMove((easeOpts.duration ?? 380) + 60);
           map.easeTo(easeOpts);
         }
       }

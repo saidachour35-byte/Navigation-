@@ -1,4 +1,5 @@
 import {
+  BBox,
   GeoPoint,
   GraphEdge,
   RouteManeuver,
@@ -6,8 +7,29 @@ import {
   RoutingPreferences,
   StoredRoadGraph,
 } from '../../types/navigation';
-import { angleDelta, bearingDegrees, classifyTurn, haversineMeters, isPointInBBox } from '../../utils/geo';
+import {
+  angleDelta,
+  bearingDegrees,
+  classifyTurn,
+  haversineMeters,
+  isPointInBBox,
+  lonLatToTile,
+  pointToSegmentDistance,
+} from '../../utils/geo';
 import { getAllRoadGraphs } from '../storage/offlineDb';
+import { getLocalDecodedVectorTile, getLocalPmtilesSummary } from '../storage/tileProtocol';
+import { MvtRegionDataBuilder } from '../storage/mvtExtractor';
+
+function isValidLonLat(lon: number, lat: number): boolean {
+  return (
+    Number.isFinite(lon) &&
+    Number.isFinite(lat) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180
+  );
+}
 
 class MinHeap {
   private items: { id: number; f: number }[] = [];
@@ -65,54 +87,116 @@ function edgeAllowsVehicle(edge: GraphEdge, prefs: RoutingPreferences): boolean 
   return footAllowed;
 }
 
-function findCandidateNodes(
+interface EdgeSnapCandidate {
+  nodeId: number;
+  fromId: number;
+  toId: number;
+  snappedPoint: GeoPoint;
+  dist: number;
+  edgeName?: string;
+}
+
+/**
+ * True edge-segment snap-to-road projection: projects `pt` perpendicularly onto all
+ * nearby accessible road edges `(u -> v)` instead of jumping up to 500m to vertices.
+ */
+function findSnappedEdgeCandidates(
   graph: StoredRoadGraph,
   pt: GeoPoint,
   prefs: RoutingPreferences,
-  maxCandidates = 3,
+  role: 'origin' | 'destination',
+  maxCandidates = 6,
   maxSnapDist = 2500
-): { id: number; dist: number }[] {
-  const accessible: { id: number; lat: number; lon: number; dist: number; deg: number }[] = [];
-  let bestAny: { id: number; dist: number } | null = null;
+): EdgeSnapCandidate[] {
+  const latDegPad = Math.max(0.008, (maxSnapDist / 110574) * 1.35);
+  const cosLat = Math.max(0.25, Math.cos((pt.lat * Math.PI) / 180));
+  const lonDegPad = Math.max(0.012, (maxSnapDist / (111320 * cosLat)) * 1.35);
 
-  for (let i = 0; i < graph.nodes.length; i++) {
-    const n = graph.nodes[i];
-    const edges = graph.adj[n.id];
+  const raw: (EdgeSnapCandidate & { score: number })[] = [];
+
+  for (let u = 0; u < graph.nodes.length; u++) {
+    const a = graph.nodes[u];
+    const edges = graph.adj[u];
     if (!edges || edges.length === 0) continue;
-    const d = haversineMeters(pt, { lat: n.lat, lon: n.lon });
-    if (d > maxSnapDist) continue;
-    if (!bestAny || d < bestAny.dist) {
-      bestAny = { id: n.id, dist: d };
-    }
-    let accessibleCount = 0;
+
+    // Fast bounding prefilter before scanning segments
+    const dLatA = Math.abs(a.lat - pt.lat);
+    const dLonA = Math.abs(a.lon - pt.lon);
     for (let j = 0; j < edges.length; j++) {
-      if (edgeAllowsVehicle(edges[j], prefs)) accessibleCount++;
-    }
-    if (accessibleCount > 0) {
-      accessible.push({ id: n.id, lat: n.lat, lon: n.lon, dist: d, deg: accessibleCount });
+      const e = edges[j];
+      if (!edgeAllowsVehicle(e, prefs)) continue;
+      const b = graph.nodes[e.to];
+      if (!b) continue;
+      if (
+        dLatA > latDegPad &&
+        Math.abs(b.lat - pt.lat) > latDegPad &&
+        Math.sign(a.lat - pt.lat) === Math.sign(b.lat - pt.lat)
+      ) {
+        continue;
+      }
+      if (
+        dLonA > lonDegPad &&
+        Math.abs(b.lon - pt.lon) > lonDegPad &&
+        Math.sign(a.lon - pt.lon) === Math.sign(b.lon - pt.lon)
+      ) {
+        continue;
+      }
+
+      const proj = pointToSegmentDistance(pt, { lat: a.lat, lon: a.lon }, { lat: b.lat, lon: b.lon });
+      if (proj.dist > maxSnapDist) continue;
+
+      // Keep road-direction alignment accurate:
+      // For origin along driven edge (u -> v), leaving via `v` avoids cutting diagonally across blocks;
+      // for destination along driven edge (u -> v), arriving at `u` stops directly at the target projection.
+      const primaryNodeId = role === 'origin' ? e.to : u;
+      const deg = graph.adj[primaryNodeId]?.length ?? 0;
+      const score = proj.dist + (deg >= 2 ? 0 : 8);
+
+      raw.push({
+        nodeId: primaryNodeId,
+        fromId: u,
+        toId: e.to,
+        snappedPoint: proj.closest,
+        dist: proj.dist,
+        edgeName: e.name,
+        score,
+      });
+
+      // Also keep alternate endpoint if on same road segment near end
+      const altNodeId = role === 'origin' ? u : e.to;
+      const hasReverse = graph.adj[e.to]?.some((rev) => rev.to === u && edgeAllowsVehicle(rev, prefs));
+      if (hasReverse || proj.dist <= 65) {
+        raw.push({
+          nodeId: altNodeId,
+          fromId: u,
+          toId: e.to,
+          snappedPoint: proj.closest,
+          dist: proj.dist,
+          edgeName: e.name,
+          score: proj.dist + (hasReverse ? 2 : 12),
+        });
+      }
     }
   }
 
-  accessible.sort((a, b) => {
-    const aConn = a.deg >= 2 ? 0 : 1;
-    const bConn = b.deg >= 2 ? 0 : 1;
-    if (aConn !== bConn && Math.abs(a.dist - b.dist) < 500) return aConn - bConn;
-    return a.dist - b.dist;
-  });
+  raw.sort((x, y) => x.score - y.score);
 
-  const picked: { id: number; dist: number; lat: number; lon: number }[] = [];
-  for (const c of accessible) {
-    if (c.dist > maxSnapDist && picked.length > 0) break;
-    const tooClose = picked.some(
-      (p) => haversineMeters({ lat: p.lat, lon: p.lon }, { lat: c.lat, lon: c.lon }) < 220
-    );
-    if (!tooClose) {
-      picked.push(c);
-      if (picked.length >= maxCandidates) break;
-    }
+  const picked: EdgeSnapCandidate[] = [];
+  const seenNodes = new Set<number>();
+  for (const cand of raw) {
+    if (seenNodes.has(cand.nodeId)) continue;
+    seenNodes.add(cand.nodeId);
+    picked.push({
+      nodeId: cand.nodeId,
+      fromId: cand.fromId,
+      toId: cand.toId,
+      snappedPoint: cand.snappedPoint,
+      dist: cand.dist,
+      edgeName: cand.edgeName,
+    });
+    if (picked.length >= maxCandidates) break;
   }
-  if (picked.length === 0 && bestAny) return [bestAny];
-  return picked.map(({ id, dist }) => ({ id, dist }));
+  return picked;
 }
 
 function edgeSpeedKmh(edge: GraphEdge, prefs: RoutingPreferences): number {
@@ -242,14 +326,49 @@ function buildManeuversFromPath(
   graph: StoredRoadGraph,
   nodePath: number[],
   edges: GraphEdge[],
-  prefs: RoutingPreferences
+  prefs: RoutingPreferences,
+  snappedStart?: GeoPoint,
+  snappedGoal?: GeoPoint,
+  startStreetName?: string,
+  prependedStartCoord = false,
+  totalCoordsLen = nodePath.length
 ): RouteManeuver[] {
   const maneuvers: RouteManeuver[] = [];
-  if (nodePath.length < 2) return maneuvers;
+  if (nodePath.length < 1) return maneuvers;
 
-  let accumDist = 0;
-  let accumSec = 0;
-  let currentStreet = edges[0]?.name || '';
+  const coordOffset = prependedStartCoord ? 1 : 0;
+  const firstNode = graph.nodes[nodePath[0]];
+  const departLoc = snappedStart ?? { lat: firstNode.lat, lon: firstNode.lon };
+
+  if (edges.length === 0 || nodePath.length < 2) {
+    const endLoc = snappedGoal ?? departLoc;
+    const directDist = haversineMeters(departLoc, endLoc);
+    maneuvers.push({
+      id: 'm-0',
+      type: 'depart',
+      streetName: startStreetName || '',
+      distanceMeters: directDist,
+      durationSeconds: directDist / Math.max(1.2, (prefs.vehicle === 'pedestrian' ? 5 : 30) / 3.6),
+      location: departLoc,
+      coordinateIndex: 0,
+    });
+    maneuvers.push({
+      id: 'm-1',
+      type: 'arrive',
+      streetName: '',
+      distanceMeters: 0,
+      durationSeconds: 0,
+      location: endLoc,
+      coordinateIndex: Math.max(0, totalCoordsLen - 1),
+    });
+    return maneuvers;
+  }
+
+  let accumDist = prependedStartCoord
+    ? haversineMeters(departLoc, { lat: firstNode.lat, lon: firstNode.lon })
+    : 0;
+  let accumSec = accumDist / Math.max(1.2, edgeSpeedKmh(edges[0], prefs) / 3.6);
+  let currentStreet = edges[0]?.name || startStreetName || '';
   let stepStartIdx = 0;
 
   maneuvers.push({
@@ -262,7 +381,7 @@ function buildManeuversFromPath(
     ...(edges[0]?.postedMaxspeed ? { postedMaxspeedKmh: edges[0].postedMaxspeed } : {}),
     distanceMeters: 0,
     durationSeconds: 0,
-    location: { lat: graph.nodes[nodePath[0]].lat, lon: graph.nodes[nodePath[0]].lon },
+    location: departLoc,
     coordinateIndex: 0,
   });
 
@@ -302,7 +421,7 @@ function buildManeuversFromPath(
         distanceMeters: 0,
         durationSeconds: 0,
         location: { lat: b.lat, lon: b.lon },
-        coordinateIndex: i + 1,
+        coordinateIndex: Math.min(totalCoordsLen - 1, i + 1 + coordOffset),
       });
       currentStreet = next.name || currentStreet;
       accumDist = 0;
@@ -312,25 +431,268 @@ function buildManeuversFromPath(
   }
 
   const lastEdge = edges[edges.length - 1];
-  accumDist += lastEdge.dist;
-  accumSec += lastEdge.dist / Math.max(1.2, edgeSpeedKmh(lastEdge, prefs) / 3.6);
+  const lastNode = graph.nodes[nodePath[nodePath.length - 1]];
+  const arriveLoc = snappedGoal ?? { lat: lastNode.lat, lon: lastNode.lon };
+  const tailDist = haversineMeters({ lat: lastNode.lat, lon: lastNode.lon }, arriveLoc);
+  accumDist += lastEdge.dist + tailDist;
+  accumSec += (lastEdge.dist + tailDist) / Math.max(1.2, edgeSpeedKmh(lastEdge, prefs) / 3.6);
   if (stepStartIdx < nodePath.length - 1) {
     maneuvers[maneuvers.length - 1].distanceMeters = accumDist;
     maneuvers[maneuvers.length - 1].durationSeconds = accumSec;
   }
 
-  const lastNode = graph.nodes[nodePath[nodePath.length - 1]];
   maneuvers.push({
     id: `m-${maneuvers.length}`,
     type: 'arrive',
     streetName: '',
     distanceMeters: 0,
     durationSeconds: 0,
-    location: { lat: lastNode.lat, lon: lastNode.lon },
-    coordinateIndex: nodePath.length - 1,
+    location: arriveLoc,
+    coordinateIndex: Math.max(0, totalCoordsLen - 1),
   });
 
   return maneuvers;
+}
+
+function buildRouteFromGraphSolution(
+  id: string,
+  fallbackSummary: string,
+  isPrimary: boolean,
+  graph: StoredRoadGraph,
+  res: NonNullable<ReturnType<typeof runAStar>>,
+  start: EdgeSnapCandidate,
+  goal: EdgeSnapCandidate,
+  preferences: RoutingPreferences
+): RouteOption | null {
+  const coords: [number, number][] = [];
+  for (const nodeId of res.nodePath) {
+    const n = graph.nodes[nodeId];
+    if (n && isValidLonLat(n.lon, n.lat)) {
+      coords.push([n.lon, n.lat]);
+    }
+  }
+  if (coords.length === 0) return null;
+
+  let prependedStart = false;
+  if (isValidLonLat(start.snappedPoint.lon, start.snappedPoint.lat)) {
+    const d0 = haversineMeters(start.snappedPoint, { lon: coords[0][0], lat: coords[0][1] });
+    if (d0 > 1.5) {
+      coords.unshift([start.snappedPoint.lon, start.snappedPoint.lat]);
+      prependedStart = true;
+    }
+  }
+
+  let appendedGoalDist = 0;
+  if (isValidLonLat(goal.snappedPoint.lon, goal.snappedPoint.lat)) {
+    const last = coords[coords.length - 1];
+    const dN = haversineMeters({ lon: last[0], lat: last[1] }, goal.snappedPoint);
+    if (dN > 1.5) {
+      coords.push([goal.snappedPoint.lon, goal.snappedPoint.lat]);
+      appendedGoalDist = dN;
+    }
+  }
+
+  if (coords.length < 2) {
+    coords.push([goal.snappedPoint.lon, goal.snappedPoint.lat]);
+  }
+
+  const startExtraDist = prependedStart
+    ? haversineMeters(start.snappedPoint, {
+        lon: graph.nodes[res.nodePath[0]].lon,
+        lat: graph.nodes[res.nodePath[0]].lat,
+      })
+    : 0;
+  const startSpeedMps = Math.max(
+    1.2,
+    edgeSpeedKmh(res.edges[0] ?? { speedCar: 40, flags: 64, dist: 10, to: 0 }, preferences) / 3.6
+  );
+  const totalDist = Math.max(1, res.totalDist + startExtraDist + appendedGoalDist);
+  const totalSec = Math.max(1, res.totalSec + (startExtraDist + appendedGoalDist) / startSpeedMps);
+
+  return {
+    id,
+    summary: res.edges.find((e) => e.name)?.name || start.edgeName || fallbackSummary,
+    coordinates: coords,
+    distanceMeters: totalDist,
+    durationSeconds: totalSec,
+    maneuvers: buildManeuversFromPath(
+      graph,
+      res.nodePath,
+      res.edges,
+      preferences,
+      start.snappedPoint,
+      goal.snappedPoint,
+      start.edgeName,
+      prependedStart,
+      coords.length
+    ),
+    engine: 'offline-graph',
+    isPrimary,
+    hasToll: res.hasToll,
+    hasFerry: res.hasFerry,
+  };
+}
+
+function solveWithinGraph(
+  graph: StoredRoadGraph,
+  origin: GeoPoint,
+  destination: GeoPoint,
+  preferences: RoutingPreferences,
+  maxSnapDist: number
+): {
+  routes: RouteOption[];
+  startSnapDist: number;
+  goalSnapDist: number;
+} | null {
+  const startOpts = findSnappedEdgeCandidates(graph, origin, preferences, 'origin', 6, maxSnapDist);
+  const goalOpts = findSnappedEdgeCandidates(graph, destination, preferences, 'destination', 6, maxSnapDist);
+  if (startOpts.length === 0 || goalOpts.length === 0) return null;
+
+  let bestSolution: {
+    res: NonNullable<ReturnType<typeof runAStar>>;
+    start: EdgeSnapCandidate;
+    goal: EdgeSnapCandidate;
+    score: number;
+  } | null = null;
+
+  for (const s of startOpts) {
+    for (const t of goalOpts) {
+      if (s.nodeId === t.nodeId) {
+        // Same-edge or immediate segment direct snap
+        const dist = haversineMeters(s.snappedPoint, t.snappedPoint);
+        const directRes: NonNullable<ReturnType<typeof runAStar>> = {
+          nodePath: [s.nodeId],
+          edges: [],
+          totalDist: Math.max(1, dist),
+          totalSec: Math.max(1, dist / 8.3),
+          hasToll: false,
+          hasFerry: false,
+        };
+        const score = s.dist + t.dist + dist / 8.3;
+        if (!bestSolution || score < bestSolution.score) {
+          bestSolution = { res: directRes, start: s, goal: t, score };
+        }
+        continue;
+      }
+      const res = runAStar(graph, s.nodeId, t.nodeId, preferences);
+      if (res) {
+        const snapPenaltySec = (s.dist + t.dist) / 4;
+        const score = res.totalSec + snapPenaltySec;
+        if (!bestSolution || score < bestSolution.score) {
+          bestSolution = { res, start: s, goal: t, score };
+        }
+      }
+    }
+    if (bestSolution && s.dist <= 25) break;
+  }
+
+  if (!bestSolution) return null;
+
+  const primaryRoute = buildRouteFromGraphSolution(
+    'offline-primary',
+    'Local OSM Route',
+    true,
+    graph,
+    bestSolution.res,
+    bestSolution.start,
+    bestSolution.goal,
+    preferences
+  );
+  if (!primaryRoute) return null;
+
+  const routes: RouteOption[] = [primaryRoute];
+
+  if (bestSolution.res.nodePath.length >= 2) {
+    const penalized = new Set<string>();
+    for (let i = 0; i < bestSolution.res.nodePath.length - 1; i++) {
+      penalized.add(`${bestSolution.res.nodePath[i]}:${bestSolution.res.nodePath[i + 1]}`);
+    }
+    const alt = runAStar(
+      graph,
+      bestSolution.start.nodeId,
+      bestSolution.goal.nodeId,
+      preferences,
+      penalized
+    );
+    if (alt && Math.abs(alt.totalDist - bestSolution.res.totalDist) > 120) {
+      const altRoute = buildRouteFromGraphSolution(
+        'offline-alt-1',
+        'Alternative OSM Route',
+        false,
+        graph,
+        alt,
+        bestSolution.start,
+        bestSolution.goal,
+        preferences
+      );
+      if (altRoute) routes.push(altRoute);
+    }
+  }
+
+  return {
+    routes,
+    startSnapDist: bestSolution.start.dist,
+    goalSnapDist: bestSolution.goal.dist,
+  };
+}
+
+/**
+ * Extracts a high-detail local urban street graph (`z13`/`z14`) directly from the
+ * imported PMTiles archive along the `origin -> destination` corridor when stored
+ * regional graphs lack residential/minor streets (`snapDist > 45m` or no graph).
+ */
+async function buildLocalPmtilesCorridorGraph(
+  origin: GeoPoint,
+  destination: GeoPoint
+): Promise<StoredRoadGraph | null> {
+  const pmSummary = getLocalPmtilesSummary();
+  if (!pmSummary.hasVectorArchive) return null;
+
+  const z = Math.min(14, Math.max(12, pmSummary.maxZoom || 13));
+  const padLat = 0.014;
+  const padLon = 0.020;
+  const minLat = Math.min(origin.lat, destination.lat) - padLat;
+  const maxLat = Math.max(origin.lat, destination.lat) + padLat;
+  const minLon = Math.min(origin.lon, destination.lon) - padLon;
+  const maxLon = Math.max(origin.lon, destination.lon) + padLon;
+
+  const tMin = lonLatToTile(minLon, maxLat, z);
+  const tMax = lonLatToTile(maxLon, minLat, z);
+  const minX = Math.min(tMin.x, tMax.x);
+  const maxX = Math.max(tMin.x, tMax.x);
+  const minY = Math.min(tMin.y, tMax.y);
+  const maxY = Math.max(tMin.y, tMax.y);
+  const tileCount = (maxX - minX + 1) * (maxY - minY + 1);
+
+  if (tileCount <= 0 || tileCount > 45) {
+    return null;
+  }
+
+  const bbox: BBox = [minLon, minLat, maxLon, maxLat];
+  const builder = new MvtRegionDataBuilder({
+    regionId: 'pmtiles-corridor',
+    regionName: 'Local PMTiles',
+    bbox,
+    graphZoom: z,
+    regionTier: 'custom',
+    isPriorityState: true,
+  });
+
+  let decodedTiles = 0;
+  for (let x = minX; x <= maxX; x++) {
+    for (let y = minY; y <= maxY; y++) {
+      const bytes = await getLocalDecodedVectorTile(z, x, y);
+      if (bytes) {
+        builder.ingestTile({ z, x, y }, bytes);
+        decodedTiles++;
+      }
+    }
+  }
+  if (decodedTiles === 0) return null;
+
+  const built = builder.finalize();
+  if (built.graph.nodes.length < 2) return null;
+  return built.graph;
 }
 
 export async function computeOfflineRoutes(
@@ -338,6 +700,10 @@ export async function computeOfflineRoutes(
   destination: GeoPoint,
   preferences: RoutingPreferences
 ): Promise<RouteOption[] | null> {
+  if (!isValidLonLat(origin.lon, origin.lat) || !isValidLonLat(destination.lon, destination.lat)) {
+    return null;
+  }
+
   const graphs = await getAllRoadGraphs();
   const candidates = graphs
     .filter(
@@ -349,70 +715,57 @@ export async function computeOfflineRoutes(
       return areaA - areaB;
     });
 
-  let matching: StoredRoadGraph | null = null;
-  let primary: ReturnType<typeof runAStar> = null;
-  let start: { id: number; dist: number } | null = null;
-  let goal: { id: number; dist: number } | null = null;
-
+  let bestStored: ReturnType<typeof solveWithinGraph> = null;
   for (const g of candidates) {
     const areaDeg2 = Math.abs((g.bbox[2] - g.bbox[0]) * (g.bbox[3] - g.bbox[1]));
     const maxSnapDist = areaDeg2 > 4 ? 6000 : 2500;
-    const startOpts = findCandidateNodes(g, origin, preferences, 3, maxSnapDist);
-    const goalOpts = findCandidateNodes(g, destination, preferences, 3, maxSnapDist);
-    for (const s of startOpts) {
-      if (s.dist > maxSnapDist) continue;
-      for (const t of goalOpts) {
-        if (t.dist > maxSnapDist) continue;
-        const res = runAStar(g, s.id, t.id, preferences);
-        if (res) {
-          matching = g;
-          primary = res;
-          start = s;
-          goal = t;
-          break;
+    const solved = solveWithinGraph(g, origin, destination, preferences, maxSnapDist);
+    if (solved) {
+      bestStored = solved;
+      break;
+    }
+  }
+
+  // If no stored graph covered the trip OR the stored graph lacked minor streets (>45m snap offset),
+  // build an on-demand high-detail z13/z14 urban street graph directly from loaded local PMTiles.
+  if (
+    !bestStored ||
+    bestStored.startSnapDist > 45 ||
+    bestStored.goalSnapDist > 45
+  ) {
+    const corridorGraph = await buildLocalPmtilesCorridorGraph(origin, destination);
+    if (corridorGraph) {
+      const corridorSolved = solveWithinGraph(
+        corridorGraph,
+        origin,
+        destination,
+        preferences,
+        900
+      );
+      if (corridorSolved) {
+        const storedSnapSum = bestStored
+          ? bestStored.startSnapDist + bestStored.goalSnapDist
+          : Infinity;
+        const corridorSnapSum = corridorSolved.startSnapDist + corridorSolved.goalSnapDist;
+        if (!bestStored || corridorSnapSum + 15 < storedSnapSum) {
+          console.info('[Routing:offline] Using high-detail PMTiles corridor snap-to-road', {
+            startSnapMeters: Math.round(corridorSolved.startSnapDist),
+            goalSnapMeters: Math.round(corridorSolved.goalSnapDist),
+          });
+          return corridorSolved.routes;
         }
       }
-      if (primary) break;
     }
-    if (primary) break;
   }
-  if (!matching || !primary || !start || !goal) return null;
 
-  const routes: RouteOption[] = [
-    {
-      id: 'offline-primary',
-      summary: primary.edges.find((e) => e.name)?.name || 'Local OSM Route',
-      coordinates: primary.nodePath.map((id) => [matching.nodes[id].lon, matching.nodes[id].lat]),
-      distanceMeters: primary.totalDist,
-      durationSeconds: primary.totalSec,
-      maneuvers: buildManeuversFromPath(matching, primary.nodePath, primary.edges, preferences),
-      engine: 'offline-graph',
-      isPrimary: true,
-      hasToll: primary.hasToll,
-      hasFerry: primary.hasFerry,
-    },
-  ];
-
-  // Try finding one distinct alternative route by penalizing edges from primary path
-  const penalized = new Set<string>();
-  for (let i = 0; i < primary.nodePath.length - 1; i++) {
-    penalized.add(`${primary.nodePath[i]}:${primary.nodePath[i + 1]}`);
-  }
-  const alt = runAStar(matching, start.id, goal.id, preferences, penalized);
-  if (alt && Math.abs(alt.totalDist - primary.totalDist) > 120) {
-    routes.push({
-      id: 'offline-alt-1',
-      summary: alt.edges.find((e) => e.name)?.name || 'Alternative OSM Route',
-      coordinates: alt.nodePath.map((id) => [matching.nodes[id].lon, matching.nodes[id].lat]),
-      distanceMeters: alt.totalDist,
-      durationSeconds: alt.totalSec,
-      maneuvers: buildManeuversFromPath(matching, alt.nodePath, alt.edges, preferences),
-      engine: 'offline-graph',
-      isPrimary: false,
-      hasToll: alt.hasToll,
-      hasFerry: alt.hasFerry,
+  if (bestStored) {
+    console.info('[Routing:offline] Computed offline route', {
+      startSnapMeters: Math.round(bestStored.startSnapDist),
+      goalSnapMeters: Math.round(bestStored.goalSnapDist),
+      startCoord: bestStored.routes[0]?.coordinates[0],
     });
+    return bestStored.routes;
   }
 
-  return routes;
+  return null;
 }

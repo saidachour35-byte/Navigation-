@@ -121,12 +121,27 @@ async function fetchOsrmWithFallback(
   throw lastError ?? new Error('Routing mirrors unreachable');
 }
 
+function isValidLonLatCoord(coord: unknown): coord is [number, number] {
+  return (
+    Array.isArray(coord) &&
+    coord.length >= 2 &&
+    typeof coord[0] === 'number' &&
+    typeof coord[1] === 'number' &&
+    Number.isFinite(coord[0]) &&
+    Number.isFinite(coord[1]) &&
+    coord[1] >= -90 &&
+    coord[1] <= 90 &&
+    coord[0] >= -180 &&
+    coord[0] <= 180
+  );
+}
+
 async function computeOnlineOsrmRoutes(
   req: RouteRequest,
   signal?: AbortSignal
 ): Promise<RouteOption[]> {
-  if (!navigator.onLine) {
-    throw new Error('Offline and route is outside downloaded regions');
+  if (!isValidLonLatCoord([req.origin.lon, req.origin.lat]) || !isValidLonLatCoord([req.destination.lon, req.destination.lat])) {
+    throw new Error('Invalid origin or destination coordinates');
   }
   const profile = osrmProfile(req.preferences.vehicle);
   const excludes: string[] = [];
@@ -149,6 +164,11 @@ async function computeOnlineOsrmRoutes(
   const res = await fetchOsrmWithFallback(urls, signal);
   const data = (await res.json()) as {
     code: string;
+    waypoints?: {
+      name?: string;
+      location?: [number, number];
+      distance?: number;
+    }[];
     routes?: {
       distance: number;
       duration: number;
@@ -190,14 +210,45 @@ async function computeOnlineOsrmRoutes(
     throw new Error('No route found');
   }
 
+  const snappedOrigin = isValidLonLatCoord(data.waypoints?.[0]?.location)
+    ? data.waypoints![0].location!
+    : null;
+  const snappedDest = isValidLonLatCoord(data.waypoints?.[1]?.location)
+    ? data.waypoints![1].location!
+    : null;
+
   return data.routes.map((r, rIdx) => {
     const leg = r.legs[0];
+    const cleanCoords: [number, number][] = (r.geometry?.coordinates ?? []).filter(isValidLonLatCoord);
+    if (cleanCoords.length >= 2) {
+      if (snappedOrigin) {
+        const dStartSq =
+          Math.pow(cleanCoords[0][0] - snappedOrigin[0], 2) +
+          Math.pow(cleanCoords[0][1] - snappedOrigin[1], 2);
+        if (dStartSq > 1e-10) {
+          cleanCoords[0] = [snappedOrigin[0], snappedOrigin[1]];
+        }
+      }
+      if (snappedDest) {
+        const lastIdx = cleanCoords.length - 1;
+        const dEndSq =
+          Math.pow(cleanCoords[lastIdx][0] - snappedDest[0], 2) +
+          Math.pow(cleanCoords[lastIdx][1] - snappedDest[1], 2);
+        if (dEndSq > 1e-10) {
+          cleanCoords[lastIdx] = [snappedDest[0], snappedDest[1]];
+        }
+      }
+    }
+
     let searchCursor = 0;
 
     const maneuvers: RouteManeuver[] = (leg?.steps ?? []).map((step, sIdx) => {
       const mType = mapOsrmManeuver(step.maneuver.type, step.maneuver.modifier);
-      const [lon, lat] = step.maneuver.location;
-      const coordIdx = findNearestCoordIndex(r.geometry.coordinates, lon, lat, searchCursor);
+      const rawLoc = isValidLonLatCoord(step.maneuver.location)
+        ? step.maneuver.location
+        : cleanCoords[Math.min(searchCursor, Math.max(0, cleanCoords.length - 1))] ?? [req.origin.lon, req.origin.lat];
+      const [lon, lat] = rawLoc;
+      const coordIdx = findNearestCoordIndex(cleanCoords, lon, lat, searchCursor);
       searchCursor = coordIdx;
 
       const roadRef = step.ref ? step.ref.split(';')[0].trim() : undefined;
@@ -289,7 +340,7 @@ async function computeOnlineOsrmRoutes(
     return {
       id: `osrm-${rIdx}`,
       summary: leg?.summary || `Route ${rIdx + 1}`,
-      coordinates: r.geometry.coordinates,
+      coordinates: cleanCoords,
       distanceMeters: r.distance,
       durationSeconds: r.duration,
       maneuvers,
@@ -301,8 +352,8 @@ async function computeOnlineOsrmRoutes(
 
 /**
  * Decoupled routing facade:
- * 1. Always attempts local offline OSM A* graph first when `preferOffline` is true.
- * 2. Falls back to free OSM-based OSRM server only when online and outside local coverage.
+ * - Online mode (`preferOffline === false`): attempts OSRM first (snaps directly to full OSM street graph) and falls back cleanly to local offline graph/PMTiles on failure.
+ * - Offline mode (`preferOffline === true`): attempts local offline graph / PMTiles corridor graph first, then OSRM only if explicitly reachable.
  */
 export async function computeRoutes(
   req: RouteRequest,
@@ -313,8 +364,27 @@ export async function computeRoutes(
     if (offline && offline.length > 0) {
       return { routes: offline, usedOnlineFallback: false };
     }
+    const online = await computeOnlineOsrmRoutes(req, signal);
+    return { routes: online, usedOnlineFallback: true };
   }
 
-  const online = await computeOnlineOsrmRoutes(req, signal);
-  return { routes: online, usedOnlineFallback: true };
+  try {
+    const online = await computeOnlineOsrmRoutes(req, signal);
+    if (online && online.length > 0) {
+      console.info('[Routing:online] Computed snapped OSRM route', {
+        startCoord: online[0].coordinates[0],
+        distanceMeters: Math.round(online[0].distanceMeters),
+      });
+      return { routes: online, usedOnlineFallback: false };
+    }
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    console.warn('[Routing:online] OSRM unavailable, falling back to offline graph:', err);
+  }
+
+  const offline = await computeOfflineRoutes(req.origin, req.destination, req.preferences);
+  if (offline && offline.length > 0) {
+    return { routes: offline, usedOnlineFallback: false };
+  }
+  throw new Error('No online or offline route available');
 }

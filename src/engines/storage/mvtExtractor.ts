@@ -788,12 +788,74 @@ export class MvtRegionDataBuilder {
       }
     }
 
+    // 3b. Housenumber layer (present in z14 OpenMapTiles / Protomaps tiles)
+    const houseLayer = vt.layers.housenumber;
+    if (houseLayer && this.places.length < this.streetPlaceCap + 12_000) {
+      for (let i = 0; i < houseLayer.length; i++) {
+        const f = houseLayer.feature(i);
+        const props = f.properties as Record<string, unknown>;
+        const rawNum =
+          typeof props.housenumber === 'string' || typeof props.housenumber === 'number'
+            ? String(props.housenumber).trim()
+            : typeof props['addr:housenumber'] === 'string' || typeof props['addr:housenumber'] === 'number'
+              ? String(props['addr:housenumber']).trim()
+              : '';
+        if (!rawNum) continue;
+        const geom = f.loadGeometry();
+        const pt = geom[0]?.[0];
+        if (!pt) continue;
+        const { lon, lat } = tileXYToLonLat(z, x, y, pt.x, pt.y, f.extent);
+        if (!this.inStrictBBox(lon, lat)) continue;
+
+        const propStreet =
+          typeof props.street === 'string'
+            ? props.street.trim()
+            : typeof props['addr:street'] === 'string'
+              ? props['addr:street'].trim()
+              : '';
+        const streetName = propStreet || this.lookupRoadName(lon, lat).name || '';
+        const nearCity =
+          typeof props['addr:city'] === 'string' && props['addr:city'].trim()
+            ? props['addr:city'].trim()
+            : this.nearestCityName(lat, lon);
+        const displayName = streetName ? `${streetName} ${rawNum}` : rawNum;
+        const addrKey = `addr:${displayName.toLowerCase()}:${Math.round(lat * 1000)}:${Math.round(lon * 1000)}`;
+        if (this.seenPlaceKeys.has(addrKey)) continue;
+        this.seenPlaceKeys.add(addrKey);
+
+        this.places.push({
+          id: `${this.regionId}:hn:${z}:${x}:${y}:${i}`,
+          regionId: this.regionId,
+          name: displayName,
+          nameLower: displayName.toLowerCase(),
+          ...(streetName ? { street: streetName } : {}),
+          houseNumber: rawNum,
+          city: nearCity,
+          category: 'address',
+          lat: Number(lat.toFixed(6)),
+          lon: Number(lon.toFixed(6)),
+          searchTokens: `${displayName} ${streetName} ${rawNum} ${nearCity} address`.toLowerCase().trim(),
+        });
+      }
+    }
+
     // 4. Transportation layer -> build connected road routing graph at `graphZoom`
     // (Also add local tertiary/minor urban links if `z > graphZoom` inside custom/hub tiles when nodes <= 260k)
     const isPrimaryGraphZoom = z === this.graphZoom;
     const allowLocalTertiary = z > this.graphZoom && z <= 12 && this.nodes.length < this.nodeEnrichCap;
     const trLayer = vt.layers.transportation;
     if (!trLayer || (!isPrimaryGraphZoom && !allowLocalTertiary)) return;
+
+    const parseTileMaxspeed = (val: unknown): number | undefined => {
+      if (typeof val === 'number' && Number.isFinite(val) && val >= 5 && val <= 200) {
+        return Math.round(val);
+      }
+      if (typeof val !== 'string') return undefined;
+      const m = val.trim().toLowerCase().match(/^(\d{1,3})(?:\s*km\/?h)?$/);
+      if (!m) return undefined;
+      const n = parseInt(m[1], 10);
+      return n >= 5 && n <= 200 ? n : undefined;
+    };
 
     for (let i = 0; i < trLayer.length; i++) {
       const f = trLayer.feature(i);
@@ -819,6 +881,8 @@ export class MvtRegionDataBuilder {
       }
 
       const speedCar = estimateMvtRoadSpeed(cls);
+      const postedFwd = parseTileMaxspeed(props['maxspeed:forward'] ?? props.maxspeed);
+      const postedBwd = parseTileMaxspeed(props['maxspeed:backward'] ?? props.maxspeed);
       const isFerry = cls === 'ferry';
       const isMotorway = cls === 'motorway';
       const isBridge = props.brunnel === 'bridge';
@@ -871,6 +935,7 @@ export class MvtRegionDataBuilder {
               to: b,
               dist,
               speedCar,
+              ...(postedFwd ? { postedMaxspeed: postedFwd } : {}),
               flags,
               ...(name ? { name } : {}),
               ...(ref ? { ref } : {}),
@@ -881,6 +946,7 @@ export class MvtRegionDataBuilder {
               to: a,
               dist,
               speedCar,
+              ...(postedBwd ? { postedMaxspeed: postedBwd } : {}),
               flags,
               ...(name ? { name } : {}),
               ...(ref ? { ref } : {}),

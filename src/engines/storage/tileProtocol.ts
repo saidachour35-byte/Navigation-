@@ -694,6 +694,42 @@ export function getRegisteredLocalPmtiles(regionId: string): RegisteredLocalPmti
   return localPmtilesRegistry.get(regionId);
 }
 
+/**
+ * Reads and decompresses a single local vector tile (`.pbf`) directly from
+ * imported PMTiles archives or cached IndexedDB `STORE_TILES` (strictly offline,
+ * zero network requests). Returns null if no local tile covers `z/x/y`.
+ */
+export async function getLocalDecodedVectorTile(
+  z: number,
+  x: number,
+  y: number
+): Promise<ArrayBuffer | null> {
+  await ensureLocalPmtilesHydrated();
+  const archives = getSortedArchives();
+  for (const entry of archives) {
+    if (!isVectorTileType(entry.tileType)) continue;
+    if (z < entry.minZoom || z > entry.maxZoom) continue;
+    if (!tileIntersectsBounds(z, x, y, entry.bounds)) continue;
+    try {
+      const resp = await entry.archive.getZxy(z, x, y);
+      if (resp && resp.data && resp.data.byteLength > 0) {
+        return await ensureUncompressedVectorTile(resp.data);
+      }
+    } catch {
+      // Try next archive or IDB tile
+    }
+  }
+  try {
+    const cached = await getVectorTile(z, x, y);
+    if (cached && cached.byteLength > 0) {
+      return await ensureUncompressedVectorTile(cached);
+    }
+  } catch {
+    // Ignore IDB read failure
+  }
+  return null;
+}
+
 export function getLocalPmtilesSummary(): LocalPmtilesSummary {
   const archives = getSortedArchives();
   const vectorArchives = archives.filter((a) => isVectorTileType(a.tileType));

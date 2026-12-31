@@ -22,6 +22,9 @@ import {
   RegionProgress,
   RegionUpdateInfo,
   RouteOption,
+  RouteSpeedSpan,
+  SpeedLimitSegment,
+  StoredRoadGraph,
   SupportedLanguage,
   TrafficSignItem,
 } from './types/navigation';
@@ -42,12 +45,14 @@ import {
   getAllDownloadCursors,
   getAllRegions,
   getAllRoadGraphs,
+  getAllSpeedSegments,
   getAllStoredPlaces,
   getAllTrafficSigns,
   getDownloadCursor,
   getStorageEstimate,
   loadRegionUpdatesMap,
   loadUpdatesLastCheckedAt,
+  mergeLiveSpeedSegments,
   saveTrafficSignsForRegion,
   verifyRegionIntegrity,
 } from './engines/storage/offlineDb';
@@ -63,6 +68,14 @@ import {
   extractSpeedSignsFromRoadGraph,
   fetchOverpassTrafficSigns,
 } from './engines/signs/trafficSignEngine';
+import {
+  createSpeedLimitStabilizer,
+  extractSpeedSegmentsFromLocalPmtilesNear,
+  fetchOverpassSpeedSegments,
+  fetchValhallaFreeDriveMatch,
+  fetchValhallaRouteSpeedSpans,
+  resolveLiveSpeedLimit,
+} from './engines/signs/speedLimitEngine';
 import {
   fetchOverpassPois,
   MapPoiFeature,
@@ -100,6 +113,7 @@ import {
   formatDuration,
   formatEta,
   haversineMeters,
+  lonLatToTile,
 } from './utils/geo';
 
 const FALLBACK_CAR_POSITION = { lat: 50.938, lon: 6.957 };
@@ -197,6 +211,8 @@ export default function App() {
   const gpsCopyRef = useRef({ denied: t.gpsDenied, unavailable: t.gpsUnavailable });
   gpsCopyRef.current = { denied: t.gpsDenied, unavailable: t.gpsUnavailable };
   const [isNavigating, setIsNavigating] = useState(false);
+  const isNavigatingRef = useRef<boolean>(false);
+  isNavigatingRef.current = isNavigating;
   const [isRerouting, setIsRerouting] = useState(false);
   const [hasArrived, setHasArrived] = useState(false);
   const [currentManeuverIndex, setCurrentManeuverIndex] = useState(0);
@@ -219,6 +235,21 @@ export default function App() {
   const [osmTrafficSigns, setOsmTrafficSigns] = useState<TrafficSignItem[]>([]);
   const lastSignFetchKeyRef = useRef<string>('');
   const signFetchAbortRef = useRef<AbortController | null>(null);
+
+  // Real Speed Limits (Valhalla trace_attributes + Overpass ways + offline segments/graphs/PMTiles)
+  const [speedSegments, setSpeedSegments] = useState<SpeedLimitSegment[]>([]);
+  const [roadGraphs, setRoadGraphs] = useState<StoredRoadGraph[]>([]);
+  const [routeSpeedSpansMap, setRouteSpeedSpansMap] = useState<Record<string, RouteSpeedSpan[]>>({});
+  const [liveRouteSegmentIndex, setLiveRouteSegmentIndex] = useState<number | null>(null);
+  const [liveRouteOffDist, setLiveRouteOffDist] = useState<number | null>(null);
+  const speedLimitStabilizerRef = useRef(createSpeedLimitStabilizer());
+  const speedFetchAbortRef = useRef<AbortController | null>(null);
+  const lastSpeedFetchKeyRef = useRef<string>('');
+  const lastValhallaRouteKeyRef = useRef<string>('');
+  const valhallaFreeDriveAbortRef = useRef<AbortController | null>(null);
+  const lastValhallaFreeDriveAtRef = useRef<number>(0);
+  const freeDriveTrailRef = useRef<{ lat: number; lon: number; ts: number }[]>([]);
+  const lastPmtilesSpeedTileKeyRef = useRef<string>('');
 
   // Real OSM & offline POIs (fuel stations, shops, restaurants, named buildings)
   const [osmPois, setOsmPois] = useState<MapPoiFeature[]>([]);
@@ -435,6 +466,8 @@ export default function App() {
       gpsHandleRef.current = null;
       voiceListenRef.current?.stop();
       signFetchAbortRef.current?.abort();
+      speedFetchAbortRef.current?.abort();
+      valhallaFreeDriveAbortRef.current?.abort();
       poiFetchAbortRef.current?.abort();
       bldgFetchAbortRef.current?.abort();
       stopSpeaking();
@@ -454,10 +487,12 @@ export default function App() {
 
       const hasRealOrigin = Boolean(explicitOrigin || gps.position);
       let origin = explicitOrigin ?? gps.position;
+      let resolvedFromRealGps = hasRealOrigin;
       if (!origin) {
         const singleFix = await getSingleGpsFix(5000);
         if (singleFix) {
           origin = singleFix.position;
+          resolvedFromRealGps = true;
           setStandbyPosition(singleFix.position);
         } else if (standbyPosition) {
           origin = standbyPosition;
@@ -472,17 +507,20 @@ export default function App() {
         }));
         return null;
       }
-      routeOriginWasFallbackRef.current = false;
+      routeOriginWasFallbackRef.current = !resolvedFromRealGps;
 
       try {
         const res = await computeRoutes({
           origin,
           destination: { lat: dest.lat, lon: dest.lon },
           preferences: settings.routing,
-          preferOffline: true,
+          preferOffline: !isOnline,
         });
         setRoutes(res.routes);
         setSelectedRouteId(res.routes[0]?.id ?? null);
+        setLiveRouteSegmentIndex(0);
+        setLiveRouteOffDist(0);
+        speedLimitStabilizerRef.current.reset();
         const firstRoute = res.routes[0] ?? null;
         const startManeuverIdx =
           firstRoute && firstRoute.maneuvers.length > 1 && firstRoute.maneuvers[0].type === 'depart'
@@ -505,7 +543,7 @@ export default function App() {
                 )
               : firstRoute.maneuvers[0]?.distanceMeters ?? 0;
           setDistanceToNextTurn(initialDist);
-          if (shouldFit) {
+          if (shouldFit && !isNavigatingRef.current) {
             mapRef.current?.fitCoordinates(firstRoute.coordinates);
           }
           return firstRoute;
@@ -520,7 +558,7 @@ export default function App() {
         setRouteLoading(false);
       }
     },
-    [gps.position, settings.routing, t.routeError]
+    [gps.position, standbyPosition, settings.routing, isOnline, t.routeError, t.gpsUnavailable]
   );
 
   // Progress & voice cue evaluator for both real GPS and route simulation
@@ -529,6 +567,8 @@ export default function App() {
       if (!isNavigating || !selectedRoute || !selectedPlace) return;
 
       const match = closestPointOnRoute(pos, selectedRoute.coordinates);
+      setLiveRouteSegmentIndex(match.segmentIndex);
+      setLiveRouteOffDist(match.distanceMeters);
       const speedMps = Math.max(
         4,
         selectedRoute.distanceMeters / Math.max(1, selectedRoute.durationSeconds)
@@ -744,11 +784,13 @@ export default function App() {
           timestamp: fix.timestamp,
           permissionError: null,
         });
-        mapRef.current?.flyTo(
-          [fix.position.lon, fix.position.lat],
-          16.4,
-          Math.max(48, settings.map.defaultPitch)
-        );
+        if (!isNavigatingRef.current) {
+          mapRef.current?.flyTo(
+            [fix.position.lon, fix.position.lat],
+            16.4,
+            Math.max(48, settings.map.defaultPitch)
+          );
+        }
       });
     }
 
@@ -849,15 +891,47 @@ export default function App() {
   );
 
   const startNavigation = useCallback(
-    (routeOverride?: RouteOption) => {
+    async (routeOverride?: RouteOption) => {
       unlockAudioPlayback();
-      const activeRoute = routeOverride ?? selectedRoute;
+      let activeRoute = routeOverride ?? selectedRoute;
       if (!activeRoute) return;
-      if (!gps.position && !routeOverride) {
-        setRouteError(t.gpsUnavailable);
-        void handleLocateMe();
-        return;
+
+      if (!routeOverride) {
+        let liveOrigin = gps.position;
+        if (!liveOrigin) {
+          const singleFix = await getSingleGpsFix(3500);
+          if (singleFix) {
+            liveOrigin = singleFix.position;
+            setStandbyPosition(singleFix.position);
+          }
+        }
+        if (!liveOrigin) {
+          setRouteError(t.gpsUnavailable);
+          void handleLocateMe();
+          return;
+        }
+
+        // Verify the preview route actually starts on the user's current road;
+        // if fallback origin was used or user is >25m off-route / >45m from start, re-snap from liveOrigin now.
+        const match = closestPointOnRoute(liveOrigin, activeRoute.coordinates);
+        const startPt = activeRoute.coordinates[0]
+          ? { lon: activeRoute.coordinates[0][0], lat: activeRoute.coordinates[0][1] }
+          : null;
+        const distFromStart = startPt ? haversineMeters(liveOrigin, startPt) : Infinity;
+
+        if (
+          selectedPlace &&
+          (routeOriginWasFallbackRef.current ||
+            match.distanceMeters > 25 ||
+            distFromStart > 45)
+        ) {
+          const resnapped = await calculateRouteTo(selectedPlace, liveOrigin, { fitCamera: false });
+          if (resnapped) {
+            activeRoute = resnapped;
+          }
+        }
       }
+
       const startIdx =
         activeRoute.maneuvers.length > 1 && activeRoute.maneuvers[0].type === 'depart'
           ? 1
@@ -874,10 +948,13 @@ export default function App() {
             )
           : firstUpcoming?.distanceMeters ?? 0;
 
+      isNavigatingRef.current = true;
       setIsNavigating(true);
       setHasArrived(false);
       setFollowCar(true);
       setManualZoomActive(false);
+      setLiveRouteSegmentIndex(0);
+      setLiveRouteOffDist(0);
       setCurrentManeuverIndex(startIdx);
       setDistanceToNextTurn(initialTurnDist);
       announcedStepRef.current.clear();
@@ -905,7 +982,15 @@ export default function App() {
         void handleLocateMe();
       }
     },
-    [selectedRoute, gps.active, handleLocateMe]
+    [
+      selectedRoute,
+      selectedPlace,
+      gps.position,
+      gps.active,
+      calculateRouteTo,
+      handleLocateMe,
+      t.gpsUnavailable,
+    ]
   );
 
   const cancelVoiceSearch = useCallback(() => {
@@ -1267,16 +1352,30 @@ export default function App() {
   const activeCarHeading = gps.heading;
   const activeSpeedKmh = gps.speedKmh;
 
-  // Load real cached offline traffic signs immediately on startup & after downloads
+  // Load real cached offline traffic signs, road graphs & speed segments immediately on startup & after downloads
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const stored = await getAllTrafficSigns();
-        let combined = stored;
-        if (stored.length === 0) {
+        const [storedSigns, graphs, storedSpeedSegs] = await Promise.all([
+          getAllTrafficSigns(),
+          getAllRoadGraphs(),
+          getAllSpeedSegments(),
+        ]);
+        if (!cancelled) {
+          setRoadGraphs(graphs);
+          if (storedSpeedSegs.length > 0) {
+            setSpeedSegments((prev) => {
+              const byId = new Map<string, SpeedLimitSegment>();
+              for (const seg of prev) byId.set(seg.id, seg);
+              for (const seg of storedSpeedSegs) byId.set(seg.id, seg);
+              return Array.from(byId.values()).slice(-1200);
+            });
+          }
+        }
+        let combined = storedSigns;
+        if (storedSigns.length === 0 && graphs.length > 0) {
           // Fallback for regions downloaded before v2 traffic_signs store existed
-          const graphs = await getAllRoadGraphs();
           combined = graphs.flatMap((g) => extractSpeedSignsFromRoadGraph(g));
         }
         if (!cancelled && combined.length > 0) {
@@ -1356,6 +1455,141 @@ export default function App() {
       window.clearTimeout(timer);
     };
   }, [isOnline, selectedRoute, selectedRouteId, signFocusLat, signFocusLon]);
+
+  // Fetch genuine OSM directional speed-limit segments via Overpass when online & persist for offline use
+  useEffect(() => {
+    if (!isOnline) return;
+    const focus: GeoPoint = { lat: signFocusLat, lon: signFocusLon };
+    const fetchKey = `${selectedRouteId ?? 'free'}:${Math.round(focus.lat * 55)}:${Math.round(focus.lon * 55)}`;
+    if (lastSpeedFetchKeyRef.current === fetchKey) return;
+
+    const timer = window.setTimeout(() => {
+      lastSpeedFetchKeyRef.current = fetchKey;
+      speedFetchAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      speedFetchAbortRef.current = ctrl;
+      const bbox = buildCorridorBBox(selectedRoute, focus, 0.022);
+
+      fetchOverpassSpeedSegments(bbox, ctrl.signal)
+        .then((fresh) => {
+          if (ctrl.signal.aborted || fresh.length === 0) return;
+          setSpeedSegments((prev) => {
+            const byId = new Map<string, SpeedLimitSegment>();
+            for (const seg of prev) byId.set(seg.id, seg);
+            for (const seg of fresh) byId.set(seg.id, seg);
+            const arr = Array.from(byId.values());
+            return arr.length > 1200 ? arr.slice(arr.length - 1200) : arr;
+          });
+          void mergeLiveSpeedSegments(fresh).catch(() => {});
+        })
+        .catch(() => {
+          // Keep cached offline speed segments on transient Overpass timeout
+        });
+    }, selectedRoute ? 240 : 600);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [isOnline, selectedRoute, selectedRouteId, signFocusLat, signFocusLon]);
+
+  // Fetch exact Valhalla OSM carriageway speed spans along the active route when online
+  useEffect(() => {
+    if (!isOnline || !selectedRoute || selectedRoute.coordinates.length < 2) return;
+    const c0 = selectedRoute.coordinates[0];
+    const cN = selectedRoute.coordinates[selectedRoute.coordinates.length - 1];
+    const routeKey = `${selectedRoute.id}:${Math.round(selectedRoute.distanceMeters)}:${c0[0].toFixed(4)},${c0[1].toFixed(4)}->${cN[0].toFixed(4)},${cN[1].toFixed(4)}`;
+    if (lastValhallaRouteKeyRef.current === routeKey) return;
+    lastValhallaRouteKeyRef.current = routeKey;
+
+    const ctrl = new AbortController();
+    fetchValhallaRouteSpeedSpans(selectedRoute, ctrl.signal)
+      .then(({ spans, segments }) => {
+        if (ctrl.signal.aborted) return;
+        if (spans.length > 0) {
+          setRouteSpeedSpansMap((prev) => ({ ...prev, [selectedRoute.id]: spans }));
+        }
+        if (segments.length > 0) {
+          setSpeedSegments((prev) => {
+            const byId = new Map<string, SpeedLimitSegment>();
+            for (const seg of prev) byId.set(seg.id, seg);
+            for (const seg of segments) byId.set(seg.id, seg);
+            const arr = Array.from(byId.values());
+            return arr.length > 1200 ? arr.slice(arr.length - 1200) : arr;
+          });
+          void mergeLiveSpeedSegments(segments).catch(() => {});
+        }
+      })
+      .catch(() => {
+        // Valhalla optional enhancement
+      });
+
+    return () => {
+      ctrl.abort();
+    };
+  }, [isOnline, selectedRoute]);
+
+  // Track short GPS breadcrumb trail for online free-drive Valhalla map matching
+  useEffect(() => {
+    if (!gps.position) return;
+    const now = Date.now();
+    const trail = freeDriveTrailRef.current;
+    const last = trail[trail.length - 1];
+    if (!last || haversineMeters(last, gps.position) >= 12) {
+      trail.push({ lat: gps.position.lat, lon: gps.position.lon, ts: now });
+      if (trail.length > 8) trail.shift();
+    }
+
+    if (
+      isOnline &&
+      !selectedRoute &&
+      gps.active &&
+      trail.length >= 2 &&
+      now - lastValhallaFreeDriveAtRef.current > 9000
+    ) {
+      lastValhallaFreeDriveAtRef.current = now;
+      valhallaFreeDriveAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      valhallaFreeDriveAbortRef.current = ctrl;
+      fetchValhallaFreeDriveMatch([...trail], ctrl.signal)
+        .then((seg) => {
+          if (ctrl.signal.aborted || !seg) return;
+          setSpeedSegments((prev) => {
+            const byId = new Map<string, SpeedLimitSegment>();
+            for (const item of prev) byId.set(item.id, item);
+            byId.set(seg.id, seg);
+            return Array.from(byId.values()).slice(-1200);
+          });
+          void mergeLiveSpeedSegments([seg]).catch(() => {});
+        })
+        .catch(() => {});
+    }
+  }, [gps.position, gps.active, isOnline, selectedRoute]);
+
+  // Read any maxspeed tags directly from loaded local PMTiles tiles around current vehicle position (offline enhancement)
+  useEffect(() => {
+    if (!activeCarPosition) return;
+    const tile = lonLatToTile(activeCarPosition.lon, activeCarPosition.lat, 14);
+    const tileKey = `14/${tile.x}/${tile.y}`;
+    if (lastPmtilesSpeedTileKeyRef.current === tileKey) return;
+    lastPmtilesSpeedTileKeyRef.current = tileKey;
+
+    let cancelled = false;
+    extractSpeedSegmentsFromLocalPmtilesNear(activeCarPosition)
+      .then((pmSegs) => {
+        if (cancelled || pmSegs.length === 0) return;
+        setSpeedSegments((prev) => {
+          const byId = new Map<string, SpeedLimitSegment>();
+          for (const seg of prev) byId.set(seg.id, seg);
+          for (const seg of pmSegs) byId.set(seg.id, seg);
+          return Array.from(byId.values()).slice(-1200);
+        });
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCarPosition]);
 
   // Fetch genuine OSM POIs (fuel stations, shops, restaurants, named buildings) near viewport or driving focus
   useEffect(() => {
@@ -1488,7 +1722,59 @@ export default function App() {
     selectedRoute?.maneuvers[Math.max(0, currentManeuverIndex - 1)]?.roadRef ??
     activeManeuver?.roadRef ??
     null;
-  const postedMaxspeedKmh = activeManeuver?.postedMaxspeedKmh ?? null;
+
+  const routeSegMatch = useMemo(() => {
+    if (!selectedRoute || !activeCarPosition || selectedRoute.coordinates.length < 2) return null;
+    return closestPointOnRoute(activeCarPosition, selectedRoute.coordinates);
+  }, [selectedRoute, activeCarPosition]);
+
+  const activeRouteWithSpans = useMemo(() => {
+    if (!selectedRoute) return null;
+    const extraSpans = routeSpeedSpansMap[selectedRoute.id];
+    return extraSpans && extraSpans.length > 0
+      ? { ...selectedRoute, speedSpans: extraSpans }
+      : selectedRoute;
+  }, [selectedRoute, routeSpeedSpansMap]);
+
+  const resolvedSpeedLimit = useMemo(() => {
+    const candidate = resolveLiveSpeedLimit({
+      carPosition: activeCarPosition,
+      carHeading: activeCarHeading,
+      carSpeedKmh: activeSpeedKmh,
+      activeRoute: activeRouteWithSpans,
+      routeSegmentIndex: liveRouteSegmentIndex ?? routeSegMatch?.segmentIndex ?? null,
+      routeOffDistanceMeters: liveRouteOffDist ?? routeSegMatch?.distanceMeters ?? null,
+      activeManeuver,
+      currentRoadRef,
+      speedSegments,
+      roadGraphs,
+      trafficSigns,
+      isOnline,
+    });
+    return speedLimitStabilizerRef.current.update(candidate);
+  }, [
+    activeCarPosition,
+    activeCarHeading,
+    activeSpeedKmh,
+    activeRouteWithSpans,
+    liveRouteSegmentIndex,
+    liveRouteOffDist,
+    routeSegMatch,
+    activeManeuver,
+    currentRoadRef,
+    speedSegments,
+    roadGraphs,
+    trafficSigns,
+    isOnline,
+  ]);
+
+  const postedMaxspeedKmh =
+    resolvedSpeedLimit.status === 'known' && resolvedSpeedLimit.speedValue !== null
+      ? settings.map.units === 'mi' && resolvedSpeedLimit.unit === 'km/h'
+        ? Math.round((resolvedSpeedLimit.speedValue * 0.621371) / 5) * 5
+        : resolvedSpeedLimit.speedValue
+      : null;
+  const isUnlimitedSpeed = resolvedSpeedLimit.status === 'unlimited';
   const junctionZoomActive = Boolean(
     isNavigating &&
       activeManeuver?.isJunction &&
@@ -1823,15 +2109,47 @@ export default function App() {
         </div>
       )}
 
-      {/* Real Speed Limit Sign (ONLY when explicitly tagged in OSM) + Live Speedometer */}
-      {gps.active && (
+      {/* Real Legal Speed Limit Sign (known numeric, unlimited Autobahn DE-282, or honest '—' fallback) + Live Speedometer */}
+      {(gps.active || isNavigating) && (
         <div className="absolute start-3 sm:start-4 z-20 flex flex-col items-center gap-2.5 bottom-28 sm:bottom-24">
-          {postedMaxspeedKmh !== null && (
+          {postedMaxspeedKmh !== null ? (
             <div
-              className="w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-white text-slate-950 border-[6px] border-[#dc2626] shadow-xl flex items-center justify-center font-data text-2xl font-bold leading-none"
+              className={`w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-white text-slate-950 border-[6px] ${
+                resolvedSpeedLimit.isTemporary ? 'border-[#d97706]' : 'border-[#dc2626]'
+              } shadow-xl flex items-center justify-center font-data text-2xl font-bold leading-none`}
               aria-label={`Speed limit ${postedMaxspeedKmh}`}
+              title={resolvedSpeedLimit.conditionalNote || resolvedSpeedLimit.rawTag || undefined}
             >
               {postedMaxspeedKmh}
+            </div>
+          ) : isUnlimitedSpeed ? (
+            <div
+              className="w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-white text-slate-800 border-[4px] border-slate-400 shadow-xl flex items-center justify-center font-data text-xl font-bold leading-none relative overflow-hidden"
+              aria-label={t.speedLimitUnlimited}
+              title={t.speedLimitUnlimited}
+            >
+              <span
+                aria-hidden="true"
+                className="absolute inset-0 opacity-20"
+                style={{
+                  backgroundImage:
+                    'repeating-linear-gradient(-45deg, #334155 0px, #334155 2px, transparent 2px, transparent 6px)',
+                }}
+              />
+              <span className="relative z-10">∞</span>
+            </div>
+          ) : (
+            <div
+              style={{
+                backgroundColor: 'var(--ui-control-bg)',
+                borderColor: 'var(--ui-control-border)',
+                color: 'var(--ui-control-muted)',
+              }}
+              className="w-16 h-16 sm:w-18 sm:h-18 rounded-full backdrop-blur-md border-[4px] shadow-lg flex items-center justify-center font-data text-xl font-bold leading-none"
+              aria-label={t.speedLimitUnknown}
+              title={t.speedLimitNoDataNote}
+            >
+              —
             </div>
           )}
           <div
@@ -1989,20 +2307,6 @@ export default function App() {
                 </div>
               </div>
             </div>
-
-            {/* Center: Current real road shield badge (only when data exists) */}
-            {currentRoadRef && (
-              <div
-                style={{
-                  backgroundColor: 'var(--ui-control-bg)',
-                  borderColor: 'var(--ui-control-border)',
-                  color: 'var(--ui-control-text)',
-                }}
-                className="pointer-events-auto hidden sm:inline-flex items-center justify-center px-3.5 py-1.5 rounded-lg border-2 font-data text-sm font-bold shadow-lg"
-              >
-                {currentRoadRef}
-              </div>
-            )}
 
             {/* End Corner: ETA + Steps + End button */}
             <div

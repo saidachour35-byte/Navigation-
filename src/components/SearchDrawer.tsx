@@ -638,7 +638,13 @@ export function SearchDrawer({
                   : copy.offlineEmptyIndex}
               </div>
               {searchMeta.missingHouseNumbersNotice && (
-                <div className="px-3 py-2 rounded-xl border border-red-300/80 dark:border-red-800/80 bg-red-50/90 dark:bg-red-950/40 text-xs text-red-800 dark:text-red-200 leading-relaxed">
+                <div
+                  className={`px-3 py-2 rounded-xl border text-xs leading-relaxed ${
+                    results.length > 0
+                      ? 'border-amber-300/80 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/35 text-amber-900 dark:text-amber-200'
+                      : 'border-red-300/80 dark:border-red-800/80 bg-red-50/90 dark:bg-red-950/40 text-red-800 dark:text-red-200'
+                  }`}
+                >
                   {copy.missingHouseNumbers}
                 </div>
               )}
@@ -647,7 +653,6 @@ export function SearchDrawer({
 
           {/* Subtle notice when exact house number wasn't found and street+city fallback returned results */}
           {!loading &&
-            !searchMeta?.offlineMode &&
             searchMeta?.usedStreetFallback &&
             searchMeta?.fallbackQuery &&
             results.length > 0 && (

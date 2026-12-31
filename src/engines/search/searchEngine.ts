@@ -1,9 +1,12 @@
 import { Capacitor } from '@capacitor/core';
+import { PbfReader } from 'pbf';
+import { VectorTile } from '@mapbox/vector-tile';
 import { GeoPoint, PlaceResult, PoiCategory, StoredPlace } from '../../types/navigation';
-import { formatDistance, haversineMeters } from '../../utils/geo';
+import { formatDistance, haversineMeters, lonLatToTile, pointToSegmentDistance } from '../../utils/geo';
 import { getAllStoredPlaces } from '../storage/offlineDb';
+import { tileXYToLonLat } from '../storage/mvtExtractor';
 import { getSavedPlaces } from '../storage/savedPlacesStore';
-import { getLocalPmtilesSummary } from '../storage/tileProtocol';
+import { getLocalDecodedVectorTile, getLocalPmtilesSummary } from '../storage/tileProtocol';
 
 export interface SearchOptions {
   query: string;
@@ -139,15 +142,23 @@ async function fetchProviderJson(
   return fetchSearchJson(provider, directUrl, {}, outerSignal);
 }
 
-function normalizeQuery(text: string): string {
+export function normalizeQuery(text: string): string {
   return text
     .toLowerCase()
     .trim()
+    .replace(/ß/g, 'ss')
     .replace(/[أإآ]/g, 'ا')
     .replace(/ة/g, 'ه')
     .replace(/ى/g, 'ي')
-    .replace(/[.,;]+/g, ' ')
+    .replace(/[.,;/-]+/g, ' ')
     .replace(/\s+/g, ' ');
+}
+
+function foldGermanUmlauts(text: string): string {
+  return normalizeQuery(text)
+    .replace(/ä/g, 'a')
+    .replace(/ö/g, 'o')
+    .replace(/ü/g, 'u');
 }
 
 function parseCoordinatePair(text: string): GeoPoint | null {
@@ -164,51 +175,103 @@ function looksLikeCoordinatePair(text: string): boolean {
   return parseCoordinatePair(text) !== null;
 }
 
+export interface ParsedAddressQuery {
+  raw: string;
+  expanded: string;
+  streetOnly: string;
+  houseNumber?: string;
+  city?: string;
+}
+
 function queryRequestsHouseNumber(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed || looksLikeCoordinatePair(trimmed)) return false;
-  // Matches patterns like "Hauptstraße 12", "Kölnerstr 7 Dormagen", "Berliner Str 45a", "شارع 12"
-  return /\p{L}.*\b\d+[a-zA-Z]?\b/u.test(trimmed);
+  // Matches patterns like "Hauptstraße 12", "KölnerStr 142 dormagen", "Berliner Str.45a", "شارع 12"
+  return /\p{L}.*?\d+[a-zA-Z]?\b/u.test(trimmed);
 }
 
 /**
- * Expands common German street abbreviations (e.g. "Kölnerstr 7 Dormagen" -> "Kölner Straße 7 Dormagen")
- * and cleans punctuation so Photon & Nominatim match reliably.
+ * Expands common German street abbreviations (e.g. "KölnerStr 142 dormagen" -> "Kölner Straße 142 dormagen")
+ * and normalizes Str./Strasse/Straße spacing so Photon, Nominatim, and offline MVT tiles match reliably.
  */
-function expandGermanStreetQuery(raw: string): string {
+export function expandGermanStreetQuery(raw: string): string {
   return raw
     .trim()
-    // Attached "-erstr" / "-erstr." -> "-er Straße" (e.g. Kölnerstr -> Kölner Straße, Berlinerstr -> Berliner Straße)
+    // Insert space between street letters and house number if stuck together (e.g. "Kölnerstr.142" or "Hauptstraße12" -> "Kölnerstr 142" / "Hauptstraße 12")
+    .replace(/(\p{L})\.?(\d+[a-zA-Z]?)\b/gu, '$1 $2')
+    // Attached "-erstr" / "-erstr." -> "-er Straße" (e.g. KölnerStr -> Kölner Straße, Berlinerstr. -> Berliner Straße)
     .replace(/(\p{L}{2,}er)str\.?(?=\s|,|\d|$)/giu, '$1 Straße')
+    // Attached "...strasse" -> "...straße" for OSM street canonical match
+    .replace(/(\p{L}{3,})strasse\b/giu, '$1straße')
     // Other attached "...str" / "...str." -> "...straße" (e.g. Hauptstr. -> Hauptstraße)
     .replace(/(\p{L}{3,})str\.?(?=\s|,|\d|$)/giu, '$1straße')
-    // Standalone "str." / "str" -> "Straße"
-    .replace(/\bstr\.?(?=\s|,|\d|$)/giu, 'Straße')
+    // Standalone "str." / "str" / "strasse" -> "Straße"
+    .replace(/\b(?:strasse|str\.?)(?=\s|,|\d|$)/giu, 'Straße')
     // Standalone "pl." -> "Platz"
     .replace(/\bpl\.(?=\s|,|\d|$)/giu, 'Platz')
-    // Insert space between street letters and house number if stuck together (e.g. "Hauptstraße12" -> "Hauptstraße 12")
-    .replace(/(\p{L})(\d+[a-zA-Z]?)\b/gu, '$1 $2')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 /**
- * Strips house number (e.g. "Kölner Straße 7 Dormagen" -> "Kölner Straße, Dormagen")
+ * Separates street name, house number, and optional city from free-text addresses
+ * such as "KölnerStr 142 dormagen" or "Kölner Straße 142, 41539 Dormagen".
+ */
+export function parseStreetAndHouseNumber(raw: string): ParsedAddressQuery {
+  const trimmed = raw.trim().replace(/\s+/g, ' ');
+  const expanded = expandGermanStreetQuery(trimmed);
+
+  // Pattern 1: "<street> <number><letter?>, <optional postal?> <city>"
+  const withCity = expanded.match(
+    /^(.+?)\s+(\d+[a-zA-Z]?)(?:[-/]\d+[a-zA-Z]?)?\s*[,\s]\s*(?:(\d{4,5})\s+)?(.+)$/
+  );
+  if (withCity && /\p{L}/u.test(withCity[1]) && /\p{L}/u.test(withCity[4])) {
+    return {
+      raw: trimmed,
+      expanded,
+      streetOnly: withCity[1].replace(/,\s*$/, '').trim(),
+      houseNumber: withCity[2].trim(),
+      city: withCity[4].trim(),
+    };
+  }
+
+  // Pattern 2: "<street> <number><letter?>"
+  const streetOnlyMatch = expanded.match(/^(.+?)\s+(\d+[a-zA-Z]?)(?:[-/]\d+[a-zA-Z]?)?$/);
+  if (streetOnlyMatch && /\p{L}/u.test(streetOnlyMatch[1])) {
+    return {
+      raw: trimmed,
+      expanded,
+      streetOnly: streetOnlyMatch[1].replace(/,\s*$/, '').trim(),
+      houseNumber: streetOnlyMatch[2].trim(),
+    };
+  }
+
+  // Pattern 3: "<street>, <city>" (no house number)
+  const commaParts = expanded.split(',').map((s) => s.trim()).filter(Boolean);
+  if (commaParts.length >= 2 && /\p{L}/u.test(commaParts[0])) {
+    return {
+      raw: trimmed,
+      expanded,
+      streetOnly: commaParts[0],
+      city: commaParts.slice(1).join(' ').replace(/\b\d{4,5}\b/g, '').trim() || undefined,
+    };
+  }
+
+  return {
+    raw: trimmed,
+    expanded,
+    streetOnly: expanded,
+  };
+}
+
+/**
+ * Strips house number (e.g. "Kölner Straße 142 dormagen" -> "Kölner Straße, dormagen")
  * for fallback when the exact house number is missing from geocoders or local index.
  */
 function stripHouseNumber(query: string): string | null {
-  const trimmed = query.trim().replace(/\s+/g, ' ');
-  // Pattern 1: "<street> <number><letter?>, <city>" or "<street> <number><letter?> <city>"
-  const withCity = trimmed.match(/^(.+?)\s+(\d+[a-zA-Z]?)(?:[-/]\d+[a-zA-Z]?)?\s*[,\s]\s*(.+)$/);
-  if (withCity && /\p{L}/u.test(withCity[1]) && /\p{L}/u.test(withCity[3])) {
-    return `${withCity[1].trim()}, ${withCity[3].trim()}`;
-  }
-  // Pattern 2: "<street> <number><letter?>"
-  const streetOnly = trimmed.match(/^(.+?)\s+(\d+[a-zA-Z]?)(?:[-/]\d+[a-zA-Z]?)?$/);
-  if (streetOnly && /\p{L}/u.test(streetOnly[1])) {
-    return streetOnly[1].trim();
-  }
-  return null;
+  const parsed = parseStreetAndHouseNumber(query);
+  if (!parsed.houseNumber) return null;
+  return parsed.city ? `${parsed.streetOnly}, ${parsed.city}` : parsed.streetOnly;
 }
 
 interface SearchCandidate {
@@ -231,22 +294,31 @@ function buildSearchCandidates(rawQuery: string): SearchCandidate[] {
   };
 
   const expanded = expandGermanStreetQuery(trimmed);
-  // Try expanded German form first when it actually normalized an abbreviation (e.g. Kölnerstr -> Kölner Straße)
+  const strasseVariant = expanded.replace(/straße/gi, 'Strasse');
+
+  // Try expanded German form first when it actually normalized an abbreviation (e.g. KölnerStr -> Kölner Straße)
   if (expanded.toLowerCase() !== trimmed.toLowerCase()) {
     push(expanded, false);
   }
+  if (strasseVariant.toLowerCase() !== expanded.toLowerCase()) {
+    push(strasseVariant, false);
+  }
   push(trimmed, false);
 
-  const strippedExpanded = stripHouseNumber(expanded);
-  if (strippedExpanded) {
-    push(strippedExpanded, true);
-    // Also include space-separated version for providers that prefer no comma
-    push(strippedExpanded.replace(/,\s*/g, ' '), true);
-  }
-
-  const strippedRaw = stripHouseNumber(trimmed);
-  if (strippedRaw) {
-    push(strippedRaw, true);
+  const parsed = parseStreetAndHouseNumber(trimmed);
+  if (parsed.houseNumber) {
+    if (parsed.city) {
+      push(`${parsed.streetOnly}, ${parsed.city}`, true);
+      push(`${parsed.streetOnly} ${parsed.city}`, true);
+      push(`${parsed.streetOnly.replace(/straße/gi, 'Strasse')}, ${parsed.city}`, true);
+    }
+    push(parsed.streetOnly, true);
+  } else {
+    const strippedExpanded = stripHouseNumber(expanded);
+    if (strippedExpanded) {
+      push(strippedExpanded, true);
+      push(strippedExpanded.replace(/,\s*/g, ' '), true);
+    }
   }
 
   return out;
@@ -262,17 +334,27 @@ function scoreOfflinePlace(
     const nameNorm = normalizeQuery(place.nameLower);
     const tokensNorm = normalizeQuery(place.searchTokens);
     const houseNorm = place.houseNumber ? normalizeQuery(place.houseNumber) : '';
-    if (nameNorm === queryNorm) score += 120;
-    else if (nameNorm.startsWith(queryNorm)) score += 90;
-    else if (nameNorm.includes(queryNorm)) score += 65;
-    else if (tokensNorm.includes(queryNorm)) score += 40;
+    const nameFolded = foldGermanUmlauts(place.nameLower);
+    const tokensFolded = foldGermanUmlauts(place.searchTokens);
+    const queryFolded = foldGermanUmlauts(queryNorm);
+
+    if (nameNorm === queryNorm) score += 130;
+    else if (nameNorm.startsWith(queryNorm)) score += 95;
+    else if (nameNorm.includes(queryNorm)) score += 70;
+    else if (tokensNorm.includes(queryNorm)) score += 45;
     else {
       const parts = queryNorm.split(' ').filter(Boolean);
-      const matched = parts.filter((p) => tokensNorm.includes(p)).length;
-      if (matched === 0) return -1;
-      score += (matched / parts.length) * 35;
+      const foldedParts = queryFolded.split(' ').filter(Boolean);
+      const matched = parts.filter(
+        (p, idx) => tokensNorm.includes(p) || tokensFolded.includes(foldedParts[idx] ?? p)
+      ).length;
+      if (matched === 0 && !nameFolded.includes(queryFolded)) return -1;
+      score += (matched / Math.max(1, parts.length)) * 38;
       if (houseNorm && parts.includes(houseNorm)) {
-        score += 30;
+        score += 34;
+      }
+      if (place.category === 'street' && matched >= Math.max(1, parts.length - 1)) {
+        score += 10;
       }
     }
   } else {
@@ -613,15 +695,321 @@ async function searchOnlineNominatim(
   });
 }
 
+interface OnDemandPmtilesSearchResult {
+  results: PlaceResult[];
+  tileHasHouseNumberLayer: boolean;
+  tileHouseNumbersSeen: number;
+  matchedExactHouseNumber: boolean;
+  usedStreetFallback: boolean;
+}
+
+function extractMvtFeatureName(props: Record<string, unknown>): string {
+  for (const k of ['name', 'name:latin', 'name:de', 'name:en', 'name_int', 'ref']) {
+    const v = props[k];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+function matchStreetTokensScore(candidateName: string, streetNorm: string): number {
+  const cNorm = normalizeQuery(candidateName);
+  const cFold = foldGermanUmlauts(candidateName);
+  const sFold = foldGermanUmlauts(streetNorm);
+  if (!cNorm || !streetNorm) return 0;
+  if (cNorm === streetNorm || cFold === sFold) return 140;
+  if (cNorm.startsWith(streetNorm) || cFold.startsWith(sFold)) return 110;
+  if (cNorm.includes(streetNorm) || cFold.includes(sFold)) return 90;
+  const parts = sFold.split(' ').filter((p) => p.length >= 2);
+  if (parts.length === 0) return 0;
+  const hits = parts.filter((p) => cFold.includes(p)).length;
+  if (hits === parts.length) return 80;
+  if (parts.length > 1 && hits >= parts.length - 1 && parts[0].length >= 4 && cFold.includes(parts[0])) {
+    return 55;
+  }
+  return 0;
+}
+
+/**
+ * Inspects local vector PMTiles / cached MVT tiles on-demand around `near` or a matched city
+ * so large country archives (e.g. Germany PMTiles) can resolve residential streets and check
+ * `vt.layers.housenumber` at z14 completely offline.
+ */
+async function searchLocalPmtilesOnDemand(
+  parsed: ParsedAddressQuery,
+  allLocal: StoredPlace[],
+  near: GeoPoint | null | undefined,
+  limit: number
+): Promise<OnDemandPmtilesSearchResult> {
+  const summary = getLocalPmtilesSummary();
+  const hasAnyArchive = summary.hasVectorArchive || allLocal.length > 0;
+  if (!hasAnyArchive || !parsed.streetOnly) {
+    return {
+      results: [],
+      tileHasHouseNumberLayer: false,
+      tileHouseNumbersSeen: 0,
+      matchedExactHouseNumber: false,
+      usedStreetFallback: false,
+    };
+  }
+
+  const anchors: { pt: GeoPoint; cityName?: string }[] = [];
+  const cityNorm = parsed.city ? foldGermanUmlauts(parsed.city) : '';
+
+  if (cityNorm) {
+    for (const p of allLocal) {
+      if (p.category !== 'city') continue;
+      const pFold = foldGermanUmlauts(p.nameLower);
+      if (pFold === cityNorm || pFold.includes(cityNorm)) {
+        anchors.push({ pt: { lat: p.lat, lon: p.lon }, cityName: p.name });
+        if (anchors.length >= 2) break;
+      }
+    }
+    // If city wasn't in pre-indexed places, scan low-zoom place tiles of imported PMTiles archive
+    if (anchors.length === 0 && summary.hasVectorArchive) {
+      const vecArchive = summary.archives.find((a) => a.tileType === 'mvt' || a.tileType === 'mlt');
+      if (vecArchive) {
+        const probeZ = Math.min(vecArchive.maxZoom, Math.max(vecArchive.minZoom, 7));
+        const nw = lonLatToTile(vecArchive.bounds[0], vecArchive.bounds[3], probeZ);
+        const se = lonLatToTile(vecArchive.bounds[2], vecArchive.bounds[1], probeZ);
+        let checked = 0;
+        for (let tx = Math.min(nw.x, se.x); tx <= Math.max(nw.x, se.x) && checked < 24; tx++) {
+          for (let ty = Math.min(nw.y, se.y); ty <= Math.max(nw.y, se.y) && checked < 24; ty++) {
+            checked++;
+            const raw = await getLocalDecodedVectorTile(probeZ, tx, ty);
+            if (!raw) continue;
+            try {
+              const vt = new VectorTile(new PbfReader(new Uint8Array(raw)));
+              const pl = vt.layers.place;
+              if (!pl) continue;
+              for (let i = 0; i < pl.length; i++) {
+                const f = pl.feature(i);
+                const name = extractMvtFeatureName(f.properties as Record<string, unknown>);
+                if (!name) continue;
+                const fFold = foldGermanUmlauts(name);
+                if (fFold === cityNorm || fFold.includes(cityNorm)) {
+                  const pt = f.loadGeometry()[0]?.[0];
+                  if (pt) {
+                    const geo = tileXYToLonLat(probeZ, tx, ty, pt.x, pt.y, f.extent);
+                    anchors.push({ pt: { lat: geo.lat, lon: geo.lon }, cityName: name });
+                    break;
+                  }
+                }
+              }
+            } catch {
+              // Ignore malformed tile
+            }
+            if (anchors.length >= 2) break;
+          }
+          if (anchors.length >= 2) break;
+        }
+      }
+    }
+  }
+
+  if (near) {
+    anchors.push({ pt: near, cityName: parsed.city });
+  }
+  if (anchors.length === 0) {
+    return {
+      results: [],
+      tileHasHouseNumberLayer: false,
+      tileHouseNumbersSeen: 0,
+      matchedExactHouseNumber: false,
+      usedStreetFallback: false,
+    };
+  }
+
+  const streetNorm = normalizeQuery(parsed.streetOnly);
+  const queryHouseNorm = parsed.houseNumber ? parsed.houseNumber.toLowerCase().trim() : '';
+  const detailZ = Math.min(14, Math.max(12, summary.maxZoom));
+
+  let tileHasHouseNumberLayer = false;
+  let tileHouseNumbersSeen = 0;
+
+  interface MatchedStreetSegment {
+    name: string;
+    city?: string;
+    score: number;
+    pts: GeoPoint[];
+    center: GeoPoint;
+  }
+
+  const matchedStreets: MatchedStreetSegment[] = [];
+  const houseCandidates: Array<{ num: string; lat: number; lon: number; street?: string }> = [];
+  const seenTiles = new Set<string>();
+
+  for (const anchor of anchors.slice(0, 2)) {
+    const centerTile = lonLatToTile(anchor.pt.lon, anchor.pt.lat, detailZ);
+    const radius = detailZ >= 14 ? 1 : 0; // 3x3 at z14 covers ~4.5km x 4.5km around city/car
+    for (let dx = -radius; dx <= radius; dx++) {
+      for (let dy = -radius; dy <= radius; dy++) {
+        const key = `${detailZ}/${centerTile.x + dx}/${centerTile.y + dy}`;
+        if (seenTiles.has(key)) continue;
+        seenTiles.add(key);
+
+        const raw = await getLocalDecodedVectorTile(detailZ, centerTile.x + dx, centerTile.y + dy);
+        if (!raw) continue;
+
+        let vt: VectorTile;
+        try {
+          vt = new VectorTile(new PbfReader(new Uint8Array(raw)));
+        } catch {
+          continue;
+        }
+
+        const trName = vt.layers.transportation_name;
+        if (trName) {
+          for (let i = 0; i < trName.length; i++) {
+            const f = trName.feature(i);
+            const name = extractMvtFeatureName(f.properties as Record<string, unknown>);
+            if (!name) continue;
+            const sc = matchStreetTokensScore(name, streetNorm);
+            if (sc <= 0) continue;
+            const geom = f.loadGeometry();
+            const ring = geom[0];
+            if (!ring || ring.length === 0) continue;
+            const pts = ring.map((p) => {
+              const g = tileXYToLonLat(detailZ, centerTile.x + dx, centerTile.y + dy, p.x, p.y, f.extent);
+              return { lat: g.lat, lon: g.lon };
+            });
+            const mid = pts[Math.floor(pts.length / 2)];
+            matchedStreets.push({
+              name,
+              city: anchor.cityName,
+              score: sc,
+              pts,
+              center: mid,
+            });
+          }
+        }
+
+        const hnLayer = vt.layers.housenumber;
+        if (hnLayer && hnLayer.length > 0) {
+          tileHasHouseNumberLayer = true;
+          tileHouseNumbersSeen += hnLayer.length;
+          if (queryHouseNorm) {
+            for (let i = 0; i < hnLayer.length; i++) {
+              const f = hnLayer.feature(i);
+              const props = f.properties as Record<string, unknown>;
+              const rawNum =
+                typeof props.housenumber === 'string' || typeof props.housenumber === 'number'
+                  ? String(props.housenumber).trim()
+                  : typeof props['addr:housenumber'] === 'string' || typeof props['addr:housenumber'] === 'number'
+                    ? String(props['addr:housenumber']).trim()
+                    : '';
+              if (!rawNum) continue;
+              if (rawNum.toLowerCase() !== queryHouseNorm) continue;
+              const pt = f.loadGeometry()[0]?.[0];
+              if (!pt) continue;
+              const geo = tileXYToLonLat(detailZ, centerTile.x + dx, centerTile.y + dy, pt.x, pt.y, f.extent);
+              const propStreet =
+                typeof props.street === 'string'
+                  ? props.street.trim()
+                  : typeof props['addr:street'] === 'string'
+                    ? props['addr:street'].trim()
+                    : undefined;
+              houseCandidates.push({ num: rawNum, lat: geo.lat, lon: geo.lon, street: propStreet });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  matchedStreets.sort((a, b) => b.score - a.score);
+  const out: PlaceResult[] = [];
+  let matchedExactHouseNumber = false;
+
+  // 1) Try matching exact housenumber near matched street segments
+  if (queryHouseNorm && houseCandidates.length > 0 && matchedStreets.length > 0) {
+    for (const hn of houseCandidates) {
+      let bestStreet: MatchedStreetSegment | null = null;
+      let bestDist = Infinity;
+      for (const st of matchedStreets) {
+        if (hn.street && matchStreetTokensScore(hn.street, normalizeQuery(st.name)) <= 0) continue;
+        for (let k = 0; k < st.pts.length - 1; k++) {
+          const d = pointToSegmentDistance({ lat: hn.lat, lon: hn.lon }, st.pts[k], st.pts[k + 1]).dist;
+          if (d < bestDist) {
+            bestDist = d;
+            bestStreet = st;
+          }
+        }
+        if (st.pts.length === 1) {
+          const d = haversineMeters({ lat: hn.lat, lon: hn.lon }, st.pts[0]);
+          if (d < bestDist) {
+            bestDist = d;
+            bestStreet = st;
+          }
+        }
+      }
+      if (bestStreet && bestDist <= 140) {
+        matchedExactHouseNumber = true;
+        const subParts = [bestStreet.city || parsed.city || ''].filter(Boolean);
+        if (near) {
+          subParts.push(formatDistance(haversineMeters(near, { lat: hn.lat, lon: hn.lon }), 'km'));
+        }
+        out.push({
+          id: `pmtiles-addr:${bestStreet.name}:${hn.num}:${hn.lat.toFixed(5)}:${hn.lon.toFixed(5)}`,
+          name: `${bestStreet.name} ${hn.num}`,
+          subtitle: subParts.join(' · '),
+          category: 'address',
+          lat: Number(hn.lat.toFixed(6)),
+          lon: Number(hn.lon.toFixed(6)),
+          houseNumber: hn.num,
+          street: bestStreet.name,
+          city: bestStreet.city || parsed.city,
+          source: 'offline',
+        });
+      }
+    }
+  }
+
+  // 2) Add deduplicated matched street-level results (works as primary street fallback when housenumber missing)
+  for (const st of matchedStreets) {
+    const dup = out.some(
+      (ex) =>
+        ex.street?.toLowerCase() === st.name.toLowerCase() &&
+        !ex.houseNumber &&
+        haversineMeters({ lat: ex.lat, lon: ex.lon }, st.center) < 300
+    );
+    if (dup) continue;
+    const subParts = [st.city || parsed.city || ''].filter(Boolean);
+    if (near) {
+      subParts.push(formatDistance(haversineMeters(near, st.center), 'km'));
+    }
+    out.push({
+      id: `pmtiles-st:${st.name}:${st.center.lat.toFixed(5)}:${st.center.lon.toFixed(5)}`,
+      name: st.name,
+      subtitle: subParts.join(' · '),
+      category: 'street',
+      lat: Number(st.center.lat.toFixed(6)),
+      lon: Number(st.center.lon.toFixed(6)),
+      street: st.name,
+      city: st.city || parsed.city,
+      source: 'offline',
+    });
+    if (out.length >= limit) break;
+  }
+
+  return {
+    results: out.slice(0, limit),
+    tileHasHouseNumberLayer,
+    tileHouseNumbersSeen,
+    matchedExactHouseNumber,
+    usedStreetFallback: Boolean(parsed.houseNumber && !matchedExactHouseNumber && out.length > 0),
+  };
+}
+
 export async function searchPlaces(
   options: SearchOptions,
   signal?: AbortSignal
 ): Promise<SearchResponse> {
   const pmSummary = getLocalPmtilesSummary();
-  const pmtilesHasHouseNumberLayer = pmSummary.archives.some((a) =>
+  const pmtilesHasHouseNumberLayerMeta = pmSummary.archives.some((a) =>
     a.vectorLayers.includes('housenumber')
   );
-  const queryHasHouseNumber = queryRequestsHouseNumber(options.query);
+  const parsedAddress = parseStreetAndHouseNumber(options.query);
+  const queryHasHouseNumber = Boolean(parsedAddress.houseNumber) || queryRequestsHouseNumber(options.query);
 
   // 0. Direct coordinate parsing (works instantaneously both online and offline)
   const parsedCoords = parseCoordinatePair(options.query);
@@ -645,14 +1033,14 @@ export async function searchPlaces(
       offlineMode: false,
       localIndexTotal: 0,
       localHouseNumbersCount: 0,
-      pmtilesHasHouseNumberLayer,
+      pmtilesHasHouseNumberLayer: pmtilesHasHouseNumberLayerMeta,
       queryHasHouseNumber: false,
       missingHouseNumbersNotice: false,
     };
   }
 
   const allLocal = await getAllStoredPlaces();
-  const offlineResults = await searchOfflinePlaces(options, allLocal);
+  const offlineIndexResults = await searchOfflinePlaces(options, allLocal);
   const localHouseNumbersCount = allLocal.reduce((n, p) => n + (p.houseNumber ? 1 : 0), 0);
 
   // Only skip online when explicitly instructed via offlineOnly: true
@@ -736,10 +1124,41 @@ export async function searchPlaces(
   // Only treat search as offline mode if caller forced offlineOnly OR every online attempt actually failed
   const offlineMode = explicitOfflineOnly || (!onlineSucceeded && onlineError);
 
+  // Run on-demand local PMTiles z14/z12 lookup when in offline mode (or when online & pre-indexed local hits lack exact address/street)
+  let onDemand: OnDemandPmtilesSearchResult = {
+    results: [],
+    tileHasHouseNumberLayer: false,
+    tileHouseNumbersSeen: 0,
+    matchedExactHouseNumber: false,
+    usedStreetFallback: false,
+  };
+  if (offlineMode && options.query.trim().length >= 2 && (!options.category || options.category === 'all')) {
+    onDemand = await searchLocalPmtilesOnDemand(
+      parsedAddress,
+      allLocal,
+      options.near,
+      options.limit ?? 20
+    );
+  }
+
+  const pmtilesHasHouseNumberLayer =
+    pmtilesHasHouseNumberLayerMeta || onDemand.tileHasHouseNumberLayer;
+
+  // Combine offline sources: on-demand PMTiles exact address/street + IndexedDB places + saved places
+  const combinedOffline: PlaceResult[] = [...onDemand.results];
+  for (const offItem of offlineIndexResults) {
+    const duplicate = combinedOffline.some(
+      (ex) =>
+        ex.name.toLowerCase() === offItem.name.toLowerCase() &&
+        haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: offItem.lat, lon: offItem.lon }) < 80
+    );
+    if (!duplicate) combinedOffline.push(offItem);
+  }
+
   // Merge results: online first when available, supplemented by saved/local places (deduplicated)
-  const merged: PlaceResult[] = offlineMode ? [...offlineResults] : [...onlineResults];
+  const merged: PlaceResult[] = offlineMode ? combinedOffline : [...onlineResults];
   if (!offlineMode) {
-    for (const offItem of offlineResults) {
+    for (const offItem of combinedOffline) {
       const duplicate = merged.some(
         (ex) =>
           ex.name.toLowerCase() === offItem.name.toLowerCase() &&
@@ -752,15 +1171,41 @@ export async function searchPlaces(
   }
 
   const matchedHouseNumber = merged.some((r) => Boolean(r.houseNumber));
+  if (offlineMode && queryHasHouseNumber && !matchedHouseNumber && merged.length > 0) {
+    usedStreetFallback = true;
+    fallbackQuery =
+      parsedAddress.city ? `${parsedAddress.streetOnly}, ${parsedAddress.city}` : parsedAddress.streetOnly;
+  }
+
+  // Explicitly document offline housenumber capability in console for transparency & diagnostics
+  if (offlineMode && queryHasHouseNumber) {
+    const conclusion = matchedHouseNumber
+      ? 'Matched exact house number from local index / PMTiles housenumber layer.'
+      : !pmtilesHasHouseNumberLayer && localHouseNumbersCount === 0
+        ? 'Local PMTiles/IndexedDB lacks a full street+housenumber address index; using normalized street-level fallback (separate address index needed for exact house numbers).'
+        : 'Vector tiles at low/mid zoom or nearby blocks lack matching housenumber point; using street-level fallback.';
+    console.info('[Search:offline] House-number index support check:', {
+      query: options.query,
+      parsed: parsedAddress,
+      localIndexTotal: allLocal.length,
+      localHouseNumbersCount,
+      pmtilesHasHouseNumberLayer,
+      onDemandTileHouseNumbersSeen: onDemand.tileHouseNumbersSeen,
+      matchedHouseNumber,
+      usedStreetFallback,
+      fallbackQuery,
+      conclusion,
+    });
+  }
+
   const missingHouseNumbersNotice =
     offlineMode &&
     queryHasHouseNumber &&
-    !matchedHouseNumber &&
-    (localHouseNumbersCount === 0 || !pmtilesHasHouseNumberLayer);
+    !matchedHouseNumber;
 
   return {
     results: merged.slice(0, options.limit ?? 20),
-    offlineCount: offlineResults.length,
+    offlineCount: combinedOffline.length,
     onlineCount: offlineMode ? 0 : onlineResults.length,
     onlineError: !onlineSucceeded && onlineError,
     offlineMode,

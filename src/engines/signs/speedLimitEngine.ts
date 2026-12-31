@@ -1,3 +1,5 @@
+import { PbfReader } from 'pbf';
+import { VectorTile } from '@mapbox/vector-tile';
 import {
   BBox,
   GeoPoint,
@@ -11,7 +13,15 @@ import {
   StoredRoadGraph,
   TrafficSignItem,
 } from '../../types/navigation';
-import { angleDelta, bearingDegrees, haversineMeters, pointToSegmentDistance } from '../../utils/geo';
+import {
+  angleDelta,
+  bearingDegrees,
+  haversineMeters,
+  lonLatToTile,
+  pointToSegmentDistance,
+} from '../../utils/geo';
+import { getLocalDecodedVectorTile, getLocalPmtilesSummary } from '../storage/tileProtocol';
+import { tileXYToLonLat } from '../storage/mvtExtractor';
 
 const OVERPASS_ENDPOINTS = [
   'https://overpass.private.coffee/api/interpreter',
@@ -870,6 +880,136 @@ function findMatchingOfflineGraphEdge(
   return bestMatch;
 }
 
+let loggedPmtilesMaxspeedCapability = false;
+
+/**
+ * Reads explicit `maxspeed` / `maxspeed:forward` / `maxspeed:backward` / `zone:maxspeed`
+ * attributes from the active local vector PMTiles archive around `pos` when available.
+ * Never fabricates limits; returns `[]` cleanly when the vector schema omits `maxspeed`.
+ */
+export async function extractSpeedSegmentsFromLocalPmtilesNear(
+  pos: GeoPoint
+): Promise<SpeedLimitSegment[]> {
+  const pmSummary = getLocalPmtilesSummary();
+  if (!pmSummary.hasVectorArchive) return [];
+
+  const z = Math.min(14, Math.max(11, pmSummary.maxZoom || 14));
+  const { x, y } = lonLatToTile(pos.lon, pos.lat, z);
+  const bytes = await getLocalDecodedVectorTile(z, x, y);
+  if (!bytes) return [];
+
+  let vt: VectorTile;
+  try {
+    vt = new VectorTile(new PbfReader(new Uint8Array(bytes)));
+  } catch {
+    return [];
+  }
+
+  const trLayer = vt.layers.transportation;
+  if (!trLayer) return [];
+
+  const segments: SpeedLimitSegment[] = [];
+  const now = new Date();
+  const ts = now.getTime();
+  let sawAnyMaxspeedTag = false;
+
+  for (let i = 0; i < trLayer.length; i++) {
+    const f = trLayer.feature(i);
+    const props = f.properties as Record<string, unknown>;
+    const rawMax =
+      props.maxspeed !== undefined && props.maxspeed !== null ? String(props.maxspeed) : undefined;
+    const rawFwd =
+      props['maxspeed:forward'] !== undefined && props['maxspeed:forward'] !== null
+        ? String(props['maxspeed:forward'])
+        : rawMax;
+    const rawBwd =
+      props['maxspeed:backward'] !== undefined && props['maxspeed:backward'] !== null
+        ? String(props['maxspeed:backward'])
+        : rawMax;
+    const rawZone =
+      typeof props['zone:maxspeed'] === 'string' ? props['zone:maxspeed'] : undefined;
+
+    if (!rawFwd && !rawBwd && !rawZone) continue;
+    sawAnyMaxspeedTag = true;
+
+    const hw = String(props.class || 'road').toLowerCase();
+    const geom = f.loadGeometry();
+    for (let rIdx = 0; rIdx < geom.length; rIdx++) {
+      const ring = geom[rIdx];
+      if (!ring || ring.length < 2) continue;
+      const coords: [number, number][] = [];
+      let minLon = Infinity;
+      let minLat = Infinity;
+      let maxLon = -Infinity;
+      let maxLat = -Infinity;
+      for (const p of ring) {
+        const { lon, lat } = tileXYToLonLat(z, x, y, p.x, p.y, f.extent);
+        coords.push([lon, lat]);
+        if (lon < minLon) minLon = lon;
+        if (lon > maxLon) maxLon = lon;
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+      }
+
+      const onewayVal = props.oneway;
+      const oneway: SpeedLimitSegment['oneway'] =
+        onewayVal === -1 || onewayVal === '-1'
+          ? '-1'
+          : onewayVal === 1 || onewayVal === 'yes' || hw === 'motorway'
+            ? 'yes'
+            : 'no';
+
+      const forward = parseSpeedRule({
+        maxspeed: rawFwd,
+        zoneMaxspeed: rawZone,
+        highway: hw,
+        now,
+      });
+      const backward =
+        oneway === 'yes'
+          ? null
+          : parseSpeedRule({
+              maxspeed: rawBwd,
+              zoneMaxspeed: rawZone,
+              highway: hw,
+              now,
+            });
+
+      if (!forward && !backward) continue;
+
+      segments.push({
+        id: `pmtiles-spd-${z}-${x}-${y}-${i}-${rIdx}`,
+        regionId: 'local-pmtiles',
+        coords,
+        minLon,
+        minLat,
+        maxLon,
+        maxLat,
+        oneway,
+        highway: hw,
+        ref: typeof props.ref === 'string' ? props.ref.split(';')[0].trim() : undefined,
+        name: typeof props.name === 'string' ? props.name.trim() : undefined,
+        forward,
+        backward,
+        source: 'offline-region',
+        updatedAt: ts,
+      });
+    }
+  }
+
+  if (!loggedPmtilesMaxspeedCapability) {
+    loggedPmtilesMaxspeedCapability = true;
+    console.info('[SpeedLimit:pmtiles] Tile maxspeed check:', {
+      zoom: z,
+      tile: `${z}/${x}/${y}`,
+      sawAnyMaxspeedTag,
+      extractedSegments: segments.length,
+    });
+  }
+
+  return segments;
+}
+
 /**
  * Resolves the genuine legal speed limit for the vehicle's current road & travel direction.
  * Fuses route-snapped OSM spans (Valhalla), directional OSM Overpass / Offline segments,
@@ -970,7 +1110,7 @@ export function resolveLiveSpeedLimit(params: {
     }
     if (
       sign.kind === 'speed-limit' &&
-      sign.source === 'osm-node' &&
+      (sign.source === 'osm-node' || sign.source === 'osm-way' || sign.source === 'offline-graph') &&
       typeof sign.speedKmh === 'number' &&
       d < nearestSignDist
     ) {

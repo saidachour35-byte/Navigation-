@@ -497,10 +497,16 @@ export default function App() {
       setRouteError(null);
       setHasArrived(false);
 
-      const rawGps = explicitOrigin ?? gps.position;
-      const gpsTimestamp = gps.timestamp ?? Date.now();
-      const gpsAgeMs = rawGps ? Date.now() - gpsTimestamp : Infinity;
-      const originSource = explicitOrigin ? 'explicit' : rawGps ? 'gps' : 'none';
+            const rawGps = explicitOrigin ?? gps.position;
+      const gpsAgeMs =
+        gps.position && gps.timestamp != null
+          ? Date.now() - gps.timestamp
+          : Infinity;
+      const originSource = explicitOrigin
+        ? 'explicit'
+        : rawGps
+          ? 'gps'
+          : 'none';
 
       if (import.meta.env.DEV) {
         console.log('rawGps:', rawGps);
@@ -508,52 +514,53 @@ export default function App() {
         console.log('originSource:', originSource);
       }
 
-      if (!rawGps || gpsAgeMs > 15000) {
-  const freshFix = await getSingleGpsFix(7000);
+      let origin =
+        explicitOrigin ??
+        (gps.position && gps.timestamp != null && gpsAgeMs <= 15000
+          ? gps.position
+          : undefined);
 
-  if (reqSeq !== routeRequestSeqRef.current) return null;
-
-  if (freshFix) {
-    origin = freshFix.position;
-    resolvedFromRealGps = true;
-    setStandbyPosition(freshFix.position);
-    setGps({
-      active: true,
-      isSimulated: false,
-      position: freshFix.position,
-      heading: freshFix.heading,
-      speedKmh: freshFix.speedKmh,
-      accuracyMeters: freshFix.accuracyMeters,
-      timestamp: freshFix.timestamp,
-      permissionError: null,
-    });
-
-    if (freshFix.speedKmh >= 4 && Number.isFinite(freshFix.heading)) {
-      resolvedHeading = freshFix.heading;
-    }
-  }
-}
-
-      let origin = explicitOrigin ?? gps.position;
       let resolvedHeading =
-        typeof options?.originHeading === 'number' && Number.isFinite(options.originHeading)
+        typeof options?.originHeading === 'number' &&
+        Number.isFinite(options.originHeading)
           ? options.originHeading
           : gps.speedKmh >= 4 && Number.isFinite(gps.heading)
             ? gps.heading
             : undefined;
-      let resolvedFromRealGps = Boolean(explicitOrigin || gps.position);
+
+      let resolvedFromRealGps = Boolean(origin);
+
       if (!origin) {
-        const singleFix = await getSingleGpsFix(5000);
+        const freshFix = await getSingleGpsFix(7000);
+
         if (reqSeq !== routeRequestSeqRef.current) return null;
-        if (singleFix) {
-          origin = singleFix.position;
+
+        if (freshFix) {
+          origin = freshFix.position;
           resolvedFromRealGps = true;
-          if (singleFix.speedKmh >= 4 && Number.isFinite(singleFix.heading)) {
-            resolvedHeading = singleFix.heading;
+
+          setStandbyPosition(freshFix.position);
+
+          setGps({
+            active: true,
+            isSimulated: false,
+            position: freshFix.position,
+            heading: freshFix.heading,
+            speedKmh: freshFix.speedKmh,
+            accuracyMeters: freshFix.accuracyMeters,
+            timestamp: freshFix.timestamp,
+            permissionError: null,
+          });
+
+          if (
+            freshFix.speedKmh >= 4 &&
+            Number.isFinite(freshFix.heading)
+          ) {
+            resolvedHeading = freshFix.heading;
           }
-          setStandbyPosition(singleFix.position);
         }
       }
+
       if (!origin) {
         if (reqSeq === routeRequestSeqRef.current) {
           setRouteLoading(false);

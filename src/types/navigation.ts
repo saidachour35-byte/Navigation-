@@ -280,6 +280,8 @@ export interface DownloadedRegionRecord {
   missingTileCount?: number;
   missingTileKeys?: string[];
   isPriorityState?: boolean;
+  isPartialBundle?: boolean;
+  partialReason?: string;
   sizeBytes: number;
   tileCount: number;
   aerialTileCount?: number;

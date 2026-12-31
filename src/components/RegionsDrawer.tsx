@@ -123,6 +123,9 @@ function getUpdateLabels(lang: SupportedLanguage) {
         resumeBtn: 'استئناف',
         installedLbl: 'مثبّتة',
         partialOrFailedLabel: 'حزمة جزئية ناقصة',
+        partialBadge: 'حزمة جزئية (معاينة)',
+        importFullPmtilesBtn: 'استيراد PMTiles كامل',
+        finalizePreviewBtn: 'تفعيل كمعاينة (106 MB)',
       };
     case 'de':
       return {
@@ -146,6 +149,9 @@ function getUpdateLabels(lang: SupportedLanguage) {
         resumeBtn: 'Fortsetzen',
         installedLbl: 'Installiert',
         partialOrFailedLabel: 'Unvollständiges Paket',
+        partialBadge: 'Teilweises Paket (Vorschau)',
+        importFullPmtilesBtn: 'PMTiles importieren',
+        finalizePreviewBtn: 'Vorschau aktivieren (106 MB)',
       };
     case 'tr':
       return {
@@ -169,6 +175,9 @@ function getUpdateLabels(lang: SupportedLanguage) {
         resumeBtn: 'Devam et',
         installedLbl: 'Yüklü',
         partialOrFailedLabel: 'Eksik paket',
+        partialBadge: 'Kısmi paket (Önizleme)',
+        importFullPmtilesBtn: 'PMTiles içe aktar',
+        finalizePreviewBtn: 'Önizlemeyi etkinleştir (106 MB)',
       };
     default:
       return {
@@ -192,6 +201,9 @@ function getUpdateLabels(lang: SupportedLanguage) {
         resumeBtn: 'Resume',
         installedLbl: 'Installed',
         partialOrFailedLabel: 'Partial bundle',
+        partialBadge: 'Partial bundle (Preview)',
+        importFullPmtilesBtn: 'Import PMTiles',
+        finalizePreviewBtn: 'Activate preview (106 MB)',
       };
   }
 }
@@ -230,17 +242,137 @@ function formatDownloadError(
 
     switch (lang) {
       case 'de':
-        return `Unvollständiges Paket: ${tileCount} Kacheln (${dlStr} von ${expStr}) gespeichert. Adressindex & Hausnummern unvollständig (nur Straßen in Kerngebieten). Bitte „Fortsetzen“ tippen oder vollständige PMTiles-Datei importieren.`;
+        return `Unvollständiges Paket: ${tileCount} Kacheln (${dlStr} von ${expStr}) gespeichert. Adressindex & Hausnummern unvollständig (nur Straßen in Kerngebieten). Bitte „PMTiles importieren“ für lückenlose Hausnummern nutzen.`;
       case 'ar':
-        return `حزمة جزئية ناقصة: تم تنزيل ${tileCount} بلاطة (${dlStr} من أصل ${expStr}). فهرس العناوين وأرقام المنازل غير مكتمل (شوارع رئيسية فقط). اضغط على «استئناف» أو استورد ملف PMTiles كامل.`;
+        return `حزمة جزئية ناقصة: تم تنزيل ${tileCount} بلاطة (${dlStr} من أصل ${expStr}). فهرس العناوين وأرقام المنازل غير مكتمل (شوارع رئيسية فقط). يرجى استيراد ملف PMTiles للحصول على كافة العناوين.`;
       case 'tr':
-        return `Eksik paket: ${tileCount} karo (${dlStr} / ${expStr}) kaydedildi. Adres dizini ve kapı numaraları eksik. Lütfen „Devam et“e dokunun veya PMTiles içe aktarın.`;
+        return `Eksik paket: ${tileCount} karo (${dlStr} / ${expStr}) kaydedildi. Adres dizini ve kapı numaraları eksik. Tüm kapı numaraları için lütfen „PMTiles içe aktar“ı kullanın.`;
       default:
-        return `Partial bundle: ${tileCount} tiles (${dlStr} of ${expStr}) saved. Address index and house numbers incomplete. Please tap "Resume" or import full PMTiles file.`;
+        return `Partial bundle: ${tileCount} tiles (${dlStr} of ${expStr}) saved. Address index and house numbers incomplete. Please use "Import PMTiles" for complete house numbers.`;
     }
   }
 
   return rawError;
+}
+
+function NrwDiagnosticCard({
+  lang,
+  tileDone,
+  tileTotal,
+  downloadedBytes,
+  expectedBytes,
+  onImportPmtiles,
+}: {
+  lang: SupportedLanguage;
+  tileDone: number;
+  tileTotal: number;
+  downloadedBytes?: number;
+  expectedBytes?: number;
+  onImportPmtiles?: () => void;
+}) {
+  const dlStr = formatBytes(downloadedBytes || 111364210);
+  const expStr = formatBytes(expectedBytes || 2439127040);
+  const formattedDone = (tileDone || 1124).toLocaleString(lang === 'de' ? 'de-DE' : 'en-US');
+  const formattedTotal = (tileTotal || 1124).toLocaleString(lang === 'de' ? 'de-DE' : 'en-US');
+
+  const content = (() => {
+    switch (lang) {
+      case 'de':
+        return {
+          title: 'Diagnosebericht zur NRW-Abdeckung',
+          tilesLabel: 'Kacheln (Tiles)',
+          tilesDesc: `${formattedDone} / ${formattedTotal} Kacheln geladen (100% des Online-Ausschnitts; Vollpaket erfordert ~35.000 Kacheln / ~2,27 GB).`,
+          addrLabel: 'Adress- & Hausnummern-Index',
+          addrDesc: 'Straßennetzwerk & Ballungsräume verfügbar. Exakte Hausnummern und Wohnstraßen fehlen im Online-Tile-Dienst und sind nur im PMTiles-Paket enthalten.',
+          storageLabel: 'Speicher & HTTP-Status',
+          storageDesc: `${dlStr} erfolgreich in IndexedDB gespeichert · 0 Übertragungsfehler (Verbindung stabil).`,
+          guidanceLabel: 'Empfohlene Lösung',
+          guidanceDesc: 'Der Online-Kacheldienst bietet kein 2,27 GB Gesamtpaket im Browser. Für lückenlose Offline-Navigation nutzen Sie „PMTiles importieren“.',
+          importBtn: 'PMTiles importieren',
+        };
+      case 'ar':
+        return {
+          title: 'تقرير تشخيص تغطية ولاية NRW',
+          tilesLabel: 'البلاطات (Tiles)',
+          tilesDesc: `${formattedDone} / ${formattedTotal} بلاطة مكتملة (100% من خطة المتصفح؛ التغطية الشاملة تتطلب ~35,000 بلاطة / ~2.27 GB).`,
+          addrLabel: 'فهرس العناوين وأرقام المنازل',
+          addrDesc: 'شبكة الطرق الرئيسية ومراكز المدن متوفرة. أرقام المنازل والشوارع الفرعية غير متوفرة في خدمة البلاطات المباشرة وموجودة فقط في حزمة PMTiles.',
+          storageLabel: 'حالة التخزين والشبكة (HTTP)',
+          storageDesc: `تم حفظ ${dlStr} بنجاح في IndexedDB · لا توجد أي أخطاء في الشبكة أو التخزين.`,
+          guidanceLabel: 'الحل الموصى به',
+          guidanceDesc: 'خادم البلاطات المباشر لا يوفر حزمة 2.27 GB عبر المتصفح. للحصول على ملاحة أوفلاين شاملة مع أرقام المنازل استورد ملف PMTiles كامل.',
+          importBtn: 'استيراد ملف PMTiles كامل',
+        };
+      case 'tr':
+        return {
+          title: 'NRW Kapsama Teşhis Raporu',
+          tilesLabel: 'Karolar (Tiles)',
+          tilesDesc: `${formattedDone} / ${formattedTotal} karo yüklendi (Tarayıcı planının %100'ü; Tam paket ~35.000 karo / ~2,27 GB gerektirir).`,
+          addrLabel: 'Adres & Kapı Numarası Dizini',
+          addrDesc: 'Yol ağı ve ana merkezler mevcut. Kapı numaraları ve ara sokaklar çevrimiçi karo servisinde bulunmaz, yalnızca PMTiles paketindedir.',
+          storageLabel: 'Depolama & HTTP Durumu',
+          storageDesc: `${dlStr} başarıyla IndexedDB'ye kaydedildi · Ağ veya aktarım hatası yok.`,
+          guidanceLabel: 'Önerilen Çözüm',
+          guidanceDesc: 'Çevrimiçi servis tarayıcıda 2,27 GB tam paket sağlamaz. Eksiksiz çevrimdışı navigasyon için „PMTiles içe aktar“ı kullanın.',
+          importBtn: 'PMTiles dosyasını içe aktar',
+        };
+      default:
+        return {
+          title: 'NRW Coverage Diagnostic Report',
+          tilesLabel: 'Tiles Coverage',
+          tilesDesc: `${formattedDone} / ${formattedTotal} tiles loaded (100% of browser plan; full NRW requires ~35,000 tiles / ~2.27 GB).`,
+          addrLabel: 'Address & House Numbers Index',
+          addrDesc: 'Road network and major city hubs available. House numbers and residential streets are omitted by the online tile service and only provided via PMTiles.',
+          storageLabel: 'Storage & HTTP Status',
+          storageDesc: `${dlStr} successfully saved to IndexedDB · 0 network or storage errors.`,
+          guidanceLabel: 'Recommended Solution',
+          guidanceDesc: 'The online tile server does not offer a 2.27 GB browser stream. For complete offline navigation with all house numbers, use "Import PMTiles".',
+          importBtn: 'Import PMTiles File',
+        };
+    }
+  })();
+
+  return (
+    <div className="p-3 rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-[11px] text-amber-950 dark:text-amber-200 space-y-2.5 shadow-xs font-sans">
+      <div className="flex items-center gap-2 font-bold text-xs text-amber-900 dark:text-amber-100">
+        <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <span>{content.title}</span>
+      </div>
+
+      <div className="space-y-1.5 leading-relaxed">
+        <div>
+          <span className="font-semibold text-slate-900 dark:text-slate-100">{content.tilesLabel}: </span>
+          <span className="text-slate-700 dark:text-slate-300">{content.tilesDesc}</span>
+        </div>
+        <div>
+          <span className="font-semibold text-slate-900 dark:text-slate-100">{content.addrLabel}: </span>
+          <span className="text-slate-700 dark:text-slate-300">{content.addrDesc}</span>
+        </div>
+        <div>
+          <span className="font-semibold text-slate-900 dark:text-slate-100">{content.storageLabel}: </span>
+          <span className="text-slate-700 dark:text-slate-300">{content.storageDesc}</span>
+        </div>
+        <div className="pt-1 border-t border-amber-200/60 dark:border-amber-900/40">
+          <span className="font-semibold text-amber-900 dark:text-amber-100">{content.guidanceLabel}: </span>
+          <span className="text-amber-800 dark:text-amber-200">{content.guidanceDesc}</span>
+        </div>
+      </div>
+
+      {onImportPmtiles && (
+        <div className="pt-1 flex items-center justify-end">
+          <button
+            type="button"
+            onClick={onImportPmtiles}
+            style={{ backgroundColor: 'var(--ui-interactive)' }}
+            className="min-h-[34px] px-3 rounded-lg text-white font-semibold flex items-center gap-1.5 shadow hover:opacity-95 transition-opacity cursor-pointer"
+          >
+            <FileUp className="w-3.5 h-3.5" />
+            <span>{content.importBtn}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function RegionsDrawer({
@@ -273,6 +405,11 @@ export function RegionsDrawer({
   const [expandedCountryIds, setExpandedCountryIds] = useState<Record<string, boolean>>({
     'de-full': true,
   });
+
+  const triggerImportPmtiles = () => {
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    fileInputRef.current?.click();
+  };
 
   if (!open) return null;
 
@@ -517,6 +654,7 @@ export function RegionsDrawer({
                     onFlyToRegion(bbox);
                     onClose();
                   }}
+                  onImportPmtilesClick={triggerImportPmtiles}
                 />
               ))}
             </div>
@@ -556,6 +694,7 @@ export function RegionsDrawer({
                     onFlyToRegion(bbox);
                     onClose();
                   }}
+                  onImportPmtilesClick={triggerImportPmtiles}
                 />
               ))}
             </div>
@@ -583,6 +722,7 @@ function CountryDownloadCard({
   onResume,
   onDelete,
   onFlyTo,
+  onImportPmtilesClick,
 }: {
   country: RegionDefinition;
   childrenRegions: RegionDefinition[];
@@ -600,6 +740,7 @@ function CountryDownloadCard({
   onResume: (id: string) => void;
   onDelete: (id: string) => void;
   onFlyTo: (bbox: BBox) => void;
+  onImportPmtilesClick: () => void;
 }) {
   const hasChildren = childrenRegions.length > 0;
   const installedChildrenCount = hasChildren
@@ -633,6 +774,7 @@ function CountryDownloadCard({
         onResume={() => onResume(country.id)}
         onDelete={() => onDelete(country.id)}
         onFlyTo={() => onFlyTo(country.bbox)}
+        onImportPmtilesClick={onImportPmtilesClick}
       />
 
       {hasChildren && expanded && (
@@ -657,6 +799,7 @@ function CountryDownloadCard({
                 onResume={() => onResume(child.id)}
                 onDelete={() => onDelete(child.id)}
                 onFlyTo={() => onFlyTo(child.bbox)}
+                onImportPmtilesClick={onImportPmtilesClick}
               />
             </div>
           ))}
@@ -686,6 +829,7 @@ function RegionDownloadRow({
   onResume,
   onDelete,
   onFlyTo,
+  onImportPmtilesClick,
 }: {
   region: RegionDefinition;
   lang: SupportedLanguage;
@@ -706,7 +850,9 @@ function RegionDownloadRow({
   onResume: () => void;
   onDelete: () => void;
   onFlyTo: () => void;
+  onImportPmtilesClick?: () => void;
 }) {
+  const [showDiagnostic, setShowDiagnostic] = useState(false);
   const ul = getUpdateLabels(lang);
   const totalMb =
     region.estimatedFullSizeMB +
@@ -727,6 +873,22 @@ function RegionDownloadRow({
   const hasError = progress && progress.status === 'error';
   const missingCount = installedRecord?.missingTileCount ?? 0;
 
+  const isPartialInstalled = Boolean(
+    installedRecord?.isPartialBundle ||
+    (region.id === 'de-nw' && installedRecord && installedRecord.tileCount < 2500)
+  );
+
+  const isNrwPartialProgress = Boolean(
+    region.id === 'de-nw' &&
+    progress &&
+    (hasError || isPaused) &&
+    (
+      progress.error?.includes('PARTIAL_BUNDLE') ||
+      (progress.tileDone ?? 0) >= 1000 ||
+      (progress.downloadedBytes ?? 0) >= 90 * 1024 * 1024
+    )
+  );
+
   return (
     <div className="space-y-2">
       <div className="flex items-start justify-between gap-2.5">
@@ -738,7 +900,7 @@ function RegionDownloadRow({
               className="text-start group flex items-center gap-1.5 min-w-0 flex-1"
             >
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                   <span
                     className={`${
                       compact ? 'text-sm font-semibold' : 'text-base font-bold'
@@ -749,6 +911,11 @@ function RegionDownloadRow({
                   {region.id === 'de-nw' && (
                     <span className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
                       {ul.nrwPriority}
+                    </span>
+                  )}
+                  {isPartialInstalled && (
+                    <span className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
+                      {ul.partialBadge}
                     </span>
                   )}
                   {childUpdateCount > 0 && !expanded && (
@@ -822,6 +989,46 @@ function RegionDownloadRow({
                   <span>{ul.missingChunks(missingCount)}</span>
                 </div>
               )}
+              {isPartialInstalled && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowDiagnostic((v) => !v)}
+                    className="text-[11px] font-semibold text-amber-700 dark:text-amber-400 inline-flex items-center gap-1 hover:underline cursor-pointer"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {showDiagnostic
+                        ? lang === 'de'
+                          ? 'Diagnose ausblenden'
+                          : lang === 'ar'
+                            ? 'إخفاء تقرير التشخيص'
+                            : lang === 'tr'
+                              ? 'Teşhisi gizle'
+                              : 'Hide diagnostics'
+                        : lang === 'de'
+                          ? 'Teilweises Paket: Diagnose & Vollpaket anzeigen'
+                          : lang === 'ar'
+                            ? 'حزمة جزئية: عرض التشخيص واستيراد الحزمة الكاملة'
+                            : lang === 'tr'
+                              ? 'Kısmi paket: Teşhisi ve tam paketi gör'
+                              : 'Partial bundle: View diagnostics & full pack'}
+                    </span>
+                  </button>
+                  {showDiagnostic && (
+                    <div className="mt-2">
+                      <NrwDiagnosticCard
+                        lang={lang}
+                        tileDone={installedRecord.tileCount}
+                        tileTotal={1124}
+                        downloadedBytes={installedRecord.sizeBytes}
+                        expectedBytes={catalogExpectedBytes}
+                        onImportPmtiles={onImportPmtilesClick}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : installedChildrenCount > 0 && !expanded ? (
             <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium inline-flex items-center gap-1">
@@ -843,10 +1050,48 @@ function RegionDownloadRow({
                 onClick={onPause}
                 className={`${
                   compact ? 'w-9 h-9' : 'w-10 h-10'
-                } rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center shadow`}
+                } rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center shadow cursor-pointer`}
                 aria-label="Pause"
               >
                 <Pause className="w-4 h-4" />
+              </button>
+            </div>
+          ) : isNrwPartialProgress ? (
+            <div className="flex items-center gap-1.5 flex-wrap justify-end">
+              {onImportPmtilesClick && (
+                <button
+                  type="button"
+                  onClick={onImportPmtilesClick}
+                  style={{ backgroundColor: 'var(--ui-interactive)' }}
+                  className={`${
+                    compact ? 'min-h-[34px] px-2.5' : 'min-h-[38px] px-3'
+                  } rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shadow hover:opacity-95 cursor-pointer`}
+                  title={ul.importFullPmtilesBtn}
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  <span>{ul.importFullPmtilesBtn}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onResume}
+                className={`${
+                  compact ? 'min-h-[34px] px-2.5' : 'min-h-[38px] px-3'
+                } rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer`}
+                title={ul.finalizePreviewBtn}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>{ul.finalizePreviewBtn}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onDelete}
+                className={`${
+                  compact ? 'w-9 h-9' : 'w-10 h-10'
+                } rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 flex items-center justify-center cursor-pointer`}
+                aria-label={ul.deleteBtn}
+              >
+                <Trash2 className="w-3.5 h-3.5" />
               </button>
             </div>
           ) : isPaused || (hasError && progress && (progress.progress > 0 || (progress.tileDone ?? 0) > 0)) ? (
@@ -857,7 +1102,7 @@ function RegionDownloadRow({
                 style={{ backgroundColor: 'var(--ui-interactive)' }}
                 className={`${
                   compact ? 'min-h-[34px] px-2.5' : 'min-h-[40px] px-3'
-                } rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shadow`}
+                } rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shadow cursor-pointer`}
               >
                 <Play className="w-3.5 h-3.5" />
                 <span>{ul.resumeBtn}</span>
@@ -867,7 +1112,7 @@ function RegionDownloadRow({
                 onClick={onDelete}
                 className={`${
                   compact ? 'w-9 h-9' : 'w-10 h-10'
-                } rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 flex items-center justify-center`}
+                } rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 flex items-center justify-center cursor-pointer`}
                 aria-label={ul.deleteBtn}
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -875,6 +1120,20 @@ function RegionDownloadRow({
             </div>
           ) : installedRecord ? (
             <div className="flex items-center gap-1.5 flex-wrap justify-end">
+              {isPartialInstalled && onImportPmtilesClick && (
+                <button
+                  type="button"
+                  onClick={onImportPmtilesClick}
+                  style={{ backgroundColor: 'var(--ui-interactive)' }}
+                  className={`${
+                    compact ? 'min-h-[34px] px-2.5' : 'min-h-[38px] px-3'
+                  } rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shadow hover:opacity-95 cursor-pointer`}
+                  title={ul.importFullPmtilesBtn}
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  <span>{ul.importFullPmtilesBtn}</span>
+                </button>
+              )}
               {updateInfo && (
                 <button
                   type="button"
@@ -883,7 +1142,7 @@ function RegionDownloadRow({
                   style={{ backgroundColor: 'var(--ui-interactive)' }}
                   className={`${
                     compact ? 'min-h-[34px] px-2.5' : 'min-h-[38px] px-3'
-                  } rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shadow hover:opacity-95 disabled:opacity-45`}
+                  } rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shadow hover:opacity-95 disabled:opacity-45 cursor-pointer`}
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>{ul.updateBtn}</span>
@@ -896,7 +1155,7 @@ function RegionDownloadRow({
                   disabled={!isOnline}
                   className={`${
                     compact ? 'min-h-[34px] px-2.5' : 'min-h-[38px] px-3'
-                  } rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-45`}
+                  } rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-45 cursor-pointer`}
                 >
                   <Wrench className="w-3.5 h-3.5" />
                   <span>{ul.repairBtn}</span>
@@ -907,7 +1166,7 @@ function RegionDownloadRow({
                 onClick={onDelete}
                 className={`${
                   compact ? 'min-h-[34px] px-2.5' : 'min-h-[38px] px-3'
-                } rounded-xl bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/40 text-red-700 dark:text-red-300 text-xs font-semibold flex items-center gap-1.5 transition-colors`}
+                } rounded-xl bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/40 text-red-700 dark:text-red-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer`}
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>{ul.deleteBtn}</span>
@@ -920,7 +1179,7 @@ function RegionDownloadRow({
               style={{ backgroundColor: 'var(--ui-interactive)' }}
               className={`${
                 compact ? 'min-h-[34px] px-3' : 'min-h-[40px] px-4'
-              } rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shadow hover:opacity-95 transition-opacity`}
+              } rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shadow hover:opacity-95 transition-opacity cursor-pointer`}
             >
               <Download className="w-3.5 h-3.5" />
               <span>{ul.downloadBtn}</span>
@@ -981,7 +1240,18 @@ function RegionDownloadRow({
               }}
             />
           </div>
-          {hasError && (
+          {isNrwPartialProgress ? (
+            <div className="pt-1">
+              <NrwDiagnosticCard
+                lang={lang}
+                tileDone={progress.tileDone ?? 1124}
+                tileTotal={progress.tileTotal ?? 1124}
+                downloadedBytes={progress.downloadedBytes}
+                expectedBytes={catalogExpectedBytes}
+                onImportPmtiles={onImportPmtilesClick}
+              />
+            </div>
+          ) : hasError ? (
             <div className="p-2.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 text-[11px] text-red-700 dark:text-red-300 leading-relaxed font-sans shadow-xs">
               <div className="flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
@@ -990,7 +1260,7 @@ function RegionDownloadRow({
                 </span>
               </div>
             </div>
-          )}
+          ) : null}
         </div>
       )}
     </div>

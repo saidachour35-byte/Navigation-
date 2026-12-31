@@ -81,7 +81,7 @@ import {
   extractTrafficSignsFromOverpassElements,
 } from '../signs/trafficSignEngine';
 import { extractSpeedSegmentsFromOverpassElements } from '../signs/speedLimitEngine';
-import { lonLatToTile } from '../../utils/geo';
+import { formatBytes, lonLatToTile } from '../../utils/geo';
 import { getCatalogRegionById } from './regionsCatalog';
 
 const SNAPSHOT_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -900,10 +900,10 @@ export async function downloadOfflineRegionBundle(params: {
     const minAcceptableTiles =
       expectedNonEmpty > 10 ? Math.floor(expectedNonEmpty * 0.9) : expectedNonEmpty;
     const isPartialBundle = regionId === 'de-nw' && (actualTileCount < 2500 || savedPlaces.length < 800);
-    if (actualTileCount < minAcceptableTiles || isPartialBundle) {
+    if (actualTileCount < minAcceptableTiles) {
       throw new OsmRequestError(
         'network',
-        `PARTIAL_BUNDLE:${actualTileCount}:${expectedNonEmpty}:${savedPlaces.length}:${totalBytes}`
+        `Integrity check failed: ${actualTileCount} of ${expectedNonEmpty} tiles downloaded. Please resume or retry.`
       );
     }
 
@@ -932,6 +932,10 @@ export async function downloadOfflineRegionBundle(params: {
       missingTileCount: missingList.length,
       ...(missingList.length > 0 ? { missingTileKeys: missingList } : {}),
       isPriorityState,
+      isPartialBundle,
+      partialReason: isPartialBundle
+        ? `Teilweises Paket: ${actualTileCount} Kacheln (${formatBytes(totalBytes)}). Vollständige Hausnummern & Straßen erfordern PMTiles-Datei.`
+        : undefined,
       sizeBytes: totalBytes,
       tileCount: actualTileCount,
       aerialTileCount: aerialDone,

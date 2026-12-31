@@ -508,17 +508,31 @@ export default function App() {
         console.log('originSource:', originSource);
       }
 
-      if (!isOnline && (!rawGps || gpsAgeMs > 15000)) {
-        if (reqSeq === routeRequestSeqRef.current) {
-          setRouteLoading(false);
-          setRouteError('بانتظار تحديد الموقع الحالي');
-          setGps((prev) => ({
-            ...prev,
-            permissionError: 'بانتظار تحديد الموقع الحالي',
-          }));
-        }
-        return null;
-      }
+      if (!rawGps || gpsAgeMs > 15000) {
+  const freshFix = await getSingleGpsFix(7000);
+
+  if (reqSeq !== routeRequestSeqRef.current) return null;
+
+  if (freshFix) {
+    origin = freshFix.position;
+    resolvedFromRealGps = true;
+    setStandbyPosition(freshFix.position);
+    setGps({
+      active: true,
+      isSimulated: false,
+      position: freshFix.position,
+      heading: freshFix.heading,
+      speedKmh: freshFix.speedKmh,
+      accuracyMeters: freshFix.accuracyMeters,
+      timestamp: freshFix.timestamp,
+      permissionError: null,
+    });
+
+    if (freshFix.speedKmh >= 4 && Number.isFinite(freshFix.heading)) {
+      resolvedHeading = freshFix.heading;
+    }
+  }
+}
 
       let origin = explicitOrigin ?? gps.position;
       let resolvedHeading =

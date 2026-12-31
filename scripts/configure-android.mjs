@@ -301,4 +301,37 @@ if (fs.existsSync(variablesGradle)) {
   }
 }
 
+// 7. Wire release signingConfig in generated android/app/build.gradle from CI environment variables
+const appBuildGradlePath = path.join(androidDir, 'app', 'build.gradle');
+if (fs.existsSync(appBuildGradlePath)) {
+  let appGradle = fs.readFileSync(appBuildGradlePath, 'utf8');
+  if (!appGradle.includes('signingConfigs {')) {
+    const signingBlock = `    signingConfigs {
+        release {
+            def ksFile = System.getenv("KEYSTORE_FILE")
+            if (ksFile != null && !ksFile.isEmpty() && file(ksFile).exists()) {
+                storeFile file(ksFile)
+                storePassword System.getenv("KEYSTORE_PASSWORD")
+                keyAlias System.getenv("KEY_ALIAS")
+                keyPassword System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+`;
+    if (/^\s*buildTypes\s*\{/m.test(appGradle)) {
+      appGradle = appGradle.replace(/^(\s*buildTypes\s*\{)/m, `${signingBlock}$1`);
+    }
+  }
+
+  if (!appGradle.includes('signingConfig signingConfigs.release')) {
+    appGradle = appGradle.replace(
+      /(buildTypes\s*\{[\s\S]*?release\s*\{)/,
+      `$1\n            if (System.getenv("KEYSTORE_FILE")) {\n                signingConfig signingConfigs.release\n            }`
+    );
+  }
+
+  fs.writeFileSync(appBuildGradlePath, appGradle, 'utf8');
+  console.log('[configure-android] Wired release signingConfig in android/app/build.gradle');
+}
+
 console.log('[configure-android] Done.');

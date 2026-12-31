@@ -459,7 +459,7 @@ export async function startGpsWatch(
         },
       };
     }
-
+} 
   if (typeof navigator === 'undefined' || !navigator.geolocation) {
     console.info('[GPS] Geolocation API unavailable in this environment');
     return { stop: () => {} };

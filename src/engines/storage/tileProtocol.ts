@@ -1,6 +1,6 @@
 import * as maplibregl from 'maplibre-gl';
 import { Protocol } from 'pmtiles';
-import { getRasterTile, getVectorTile } from './offlineDb';
+import { getRasterTile, getVectorTile, saveVectorTile } from './offlineDb';
 
 let initialized = false;
 
@@ -28,55 +28,68 @@ export function registerMapProtocols(): void {
   maplibregl.addProtocol(
     'achour-offline',
     async (params: maplibregl.RequestParameters, abortController: AbortController) => {
-    // URL format: achour-offline://{z}/{x}/{y}.pbf?fallback=https://...
-    if (abortController?.signal?.aborted) {
-      const abortErr = new Error('Aborted');
-      (abortErr as unknown as { status: number }).status = 499;
-      throw abortErr;
-    }
-    const stripped = params.url.replace('achour-offline://', '');
-    const [pathPart, queryPart] = stripped.split('?');
-    const match = pathPart.match(/^(\d+)\/(\d+)\/(\d+)/);
-    if (!match) {
-      const notFoundErr = new Error('Invalid vector tile URL');
-      (notFoundErr as unknown as { status: number }).status = 404;
-      throw notFoundErr;
-    }
-    const z = parseInt(match[1], 10);
-    const x = parseInt(match[2], 10);
-    const y = parseInt(match[3], 10);
-
-    // 1. Check local IndexedDB first (true offline hit)
-    const cached = await getVectorTile(z, x, y);
-    if (abortController?.signal?.aborted) {
-      const abortErr = new Error('Aborted');
-      (abortErr as unknown as { status: number }).status = 499;
-      throw abortErr;
-    }
-    if (cached && cached.byteLength > 0) {
-      return { data: cached };
-    }
-
-    // 2. Fallback to network only if online and URL includes fallback
-    const search = new URLSearchParams(queryPart || '');
-    const fallbackUrl = search.get('fallback');
-    if (fallbackUrl && navigator.onLine) {
-      try {
-        const res = await fetch(fallbackUrl, { signal: abortController.signal });
-        if (res.ok) {
-          return { data: await res.arrayBuffer() };
-        }
-      } catch {
-        // Offline or aborted
+      // URL format: achour-offline://{z}/{x}/{y}.pbf?fallback=https://...
+      if (abortController?.signal?.aborted) {
+        const abortErr = new Error('Aborted');
+        (abortErr as unknown as { status: number }).status = 499;
+        throw abortErr;
       }
-    }
+      const stripped = params.url.replace('achour-offline://', '');
+      const [pathPart, queryPart] = stripped.split('?');
+      const match = pathPart.match(/^(\d+)\/(\d+)\/(\d+)/);
+      if (!match) {
+        return { data: new ArrayBuffer(0) };
+      }
+      const z = parseInt(match[1], 10);
+      const x = parseInt(match[2], 10);
+      const y = parseInt(match[3], 10);
 
-    // Throw 404 error so MapLibre's sparse vector source triggers _loadFromNearestAncestor
-    // to overscale higher-coverage parent tiles (z11/z10/z9) seamlessly
-    const notFoundErr = new Error(`Offline vector tile not cached: ${z}/${x}/${y}`);
-    (notFoundErr as unknown as { status: number }).status = 404;
-    throw notFoundErr;
-  });
+      // 1. Check local IndexedDB first (true offline hit)
+      const cached = await getVectorTile(z, x, y);
+      if (abortController?.signal?.aborted) {
+        const abortErr = new Error('Aborted');
+        (abortErr as unknown as { status: number }).status = 499;
+        throw abortErr;
+      }
+      if (cached && cached.byteLength > 0) {
+        return { data: cached };
+      }
+
+      // 2. If not in IndexedDB, try live fetch from OpenFreeMap public vector tiles if browser has network connection
+      if (navigator.onLine) {
+        try {
+          const liveUrl = `https://tiles.openfreemap.org/planet/${z}/${x}/${y}.pbf`;
+          const res = await fetch(liveUrl, { signal: abortController.signal });
+          if (res.ok) {
+            const buf = await res.arrayBuffer();
+            if (buf && buf.byteLength > 0) {
+              saveVectorTile(z, x, y, 'auto-cache', buf).catch(() => {});
+              return { data: buf };
+            }
+          }
+        } catch {
+          // Network fetch failed
+        }
+      }
+
+      // 3. Fallback URL if provided in query params
+      const search = new URLSearchParams(queryPart || '');
+      const fallbackUrl = search.get('fallback');
+      if (fallbackUrl && navigator.onLine) {
+        try {
+          const res = await fetch(fallbackUrl, { signal: abortController.signal });
+          if (res.ok) {
+            return { data: await res.arrayBuffer() };
+          }
+        } catch {
+          // Offline or aborted
+        }
+      }
+
+      // 4. Return graceful empty ArrayBuffer so MapLibre renders background without blanking out
+      return { data: new ArrayBuffer(0) };
+    }
+  );
 
   maplibregl.addProtocol(
     'achour-raster',
@@ -90,9 +103,7 @@ export function registerMapProtocols(): void {
       const stripped = params.url.replace('achour-raster://', '');
       const match = stripped.match(/^(aerial|dem)\/(\d+)\/(\d+)\/(\d+)/);
       if (!match) {
-        const notFoundErr = new Error('Invalid raster tile URL');
-        (notFoundErr as unknown as { status: number }).status = 404;
-        throw notFoundErr;
+        return { data: new ArrayBuffer(0) };
       }
       const kind = match[1] as 'aerial' | 'dem';
       const z = parseInt(match[2], 10);
@@ -107,9 +118,25 @@ export function registerMapProtocols(): void {
       if (cached && cached.byteLength > 0) {
         return { data: cached };
       }
-      const notFoundErr = new Error(`Offline raster tile not cached: ${kind}/${z}/${x}/${y}`);
-      (notFoundErr as unknown as { status: number }).status = 404;
-      throw notFoundErr;
+
+      if (navigator.onLine) {
+        try {
+          const liveUrl =
+            kind === 'dem'
+              ? `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`
+              : `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;
+          const res = await fetch(liveUrl, { signal: abortController.signal });
+          if (res.ok) {
+            const buf = await res.arrayBuffer();
+            if (buf && buf.byteLength > 0) {
+              return { data: buf };
+            }
+          }
+        } catch {
+          // Fallback
+        }
+      }
+      return { data: new ArrayBuffer(0) };
     }
   );
 

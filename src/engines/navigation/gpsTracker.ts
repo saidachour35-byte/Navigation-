@@ -200,8 +200,10 @@ export async function startGpsWatch(
 
   let prevPoint: GeoPoint | null = null;
   let lastHeading = 0;
-  let lastAccuracy = Infinity;
+    let lastAccuracy = Infinity;
   let stopped = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryHandle: GpsWatchHandle | null = null;
 
   const processCoords = (
     lat: number,
@@ -416,21 +418,47 @@ export async function startGpsWatch(
           void Geolocation.clearWatch({ id: watchId }).catch(() => {});
         },
       };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'GPS unavailable';
+        } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       const lower = msg.toLowerCase();
+
       if (lower.includes('denied') || lower.includes('permission')) {
-        console.warn('[GPS] Native watch init permission denied:', msg);
         onError(msg, 'denied');
-      } else {
-        console.info('[GPS] Transient error (kept alive):', {
-          source: 'capacitor-watch-init',
-          message: msg,
-        });
+        return { stop: () => {} };
       }
-      return { stop: () => {} };
+
+      if (!stopped) {
+        retryTimer = setTimeout(async () => {
+          if (stopped) return;
+
+          const handle = await startGpsWatch(
+            onFix,
+            onError,
+            `${reason}-retry`
+          );
+
+          if (stopped) {
+            handle.stop();
+          } else {
+            retryHandle = handle;
+          }
+        }, 5000);
+      }
+
+      return {
+        stop: () => {
+          stopped = true;
+
+          if (retryTimer !== null) {
+            clearTimeout(retryTimer);
+            retryTimer = null;
+          }
+
+          retryHandle?.stop();
+          retryHandle = null;
+        },
+      };
     }
-  }
 
   if (typeof navigator === 'undefined' || !navigator.geolocation) {
     console.info('[GPS] Geolocation API unavailable in this environment');

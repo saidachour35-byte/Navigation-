@@ -492,7 +492,29 @@ export default function App() {
       setRouteError(null);
       setHasArrived(false);
 
-      const hasRealOrigin = Boolean(explicitOrigin || gps.position);
+      const rawGps = explicitOrigin ?? gps.position;
+      const gpsTimestamp = gps.timestamp ?? Date.now();
+      const gpsAgeMs = rawGps ? Date.now() - gpsTimestamp : Infinity;
+      const originSource = explicitOrigin ? 'explicit' : rawGps ? 'gps' : 'none';
+
+      if (import.meta.env.DEV) {
+        console.log('rawGps:', rawGps);
+        console.log('gpsAgeMs:', gpsAgeMs);
+        console.log('originSource:', originSource);
+      }
+
+      if (!isOnline && (!rawGps || gpsAgeMs > 15000)) {
+        if (reqSeq === routeRequestSeqRef.current) {
+          setRouteLoading(false);
+          setRouteError('بانتظار تحديد الموقع الحالي');
+          setGps((prev) => ({
+            ...prev,
+            permissionError: 'بانتظار تحديد الموقع الحالي',
+          }));
+        }
+        return null;
+      }
+
       let origin = explicitOrigin ?? gps.position;
       let resolvedHeading =
         typeof options?.originHeading === 'number' && Number.isFinite(options.originHeading)
@@ -500,7 +522,7 @@ export default function App() {
           : gps.speedKmh >= 4 && Number.isFinite(gps.heading)
             ? gps.heading
             : undefined;
-      let resolvedFromRealGps = hasRealOrigin;
+      let resolvedFromRealGps = Boolean(explicitOrigin || gps.position);
       if (!origin) {
         const singleFix = await getSingleGpsFix(5000);
         if (reqSeq !== routeRequestSeqRef.current) return null;
@@ -511,17 +533,15 @@ export default function App() {
             resolvedHeading = singleFix.heading;
           }
           setStandbyPosition(singleFix.position);
-        } else if (standbyPosition) {
-          origin = standbyPosition;
         }
       }
       if (!origin) {
         if (reqSeq === routeRequestSeqRef.current) {
           setRouteLoading(false);
-          setRouteError(t.gpsUnavailable);
+          setRouteError('بانتظار تحديد الموقع الحالي');
           setGps((prev) => ({
             ...prev,
-            permissionError: t.gpsUnavailable,
+            permissionError: 'بانتظار تحديد الموقع الحالي',
           }));
         }
         return null;

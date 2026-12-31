@@ -552,13 +552,14 @@ function solveWithinGraph(
   startSnapDist: number;
   goalSnapDist: number;
 } | null {
+  const startMaxSnap = Math.min(maxSnapDist, 75);
   const startOpts = findSnappedEdgeCandidates(
     graph,
     origin,
     preferences,
     'origin',
     6,
-    maxSnapDist,
+    startMaxSnap,
     originHeading
   );
   const goalOpts = findSnappedEdgeCandidates(graph, destination, preferences, 'destination', 6, maxSnapDist);
@@ -603,6 +604,10 @@ function solveWithinGraph(
   }
 
   if (!bestSolution) return null;
+
+  if (import.meta.env.DEV) {
+    console.log('snappedOrigin:', bestSolution?.start?.snappedPoint ?? null);
+  }
 
   const primaryRoute = buildRouteFromGraphSolution(
     'offline-primary',

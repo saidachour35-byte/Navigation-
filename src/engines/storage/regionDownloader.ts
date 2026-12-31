@@ -888,10 +888,11 @@ export async function downloadOfflineRegionBundle(params: {
     const expectedNonEmpty = Math.max(1, plannedTiles.length - emptyTiles.size);
     const minAcceptableTiles =
       expectedNonEmpty > 10 ? Math.floor(expectedNonEmpty * 0.9) : expectedNonEmpty;
-    if (actualTileCount < minAcceptableTiles) {
+    const isPartialBundle = regionId === 'de-nw' && (actualTileCount < 2500 || savedPlaces.length < 800);
+    if (actualTileCount < minAcceptableTiles || isPartialBundle) {
       throw new OsmRequestError(
         'network',
-        `Incomplete region download (${actualTileCount}/${expectedNonEmpty} tiles saved, ${failedTileKeys.size} missing). Tap Resume to fetch missing chunks.`
+        'حزمة جزئية / ناقصة: عدد البلاطات أو فهرس العناوين غير كافٍ لـ NRW. يرجى استئناف التحميل (Resume).'
       );
     }
 
@@ -1155,7 +1156,7 @@ export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegi
           break;
         }
       }
-      const coords = enumerateTiles(registered.bounds, chosenZoom, chosenZoom, 120);
+      const coords = enumerateTiles(registered.bounds, chosenZoom, chosenZoom, 400);
       if (coords.length > 0) {
         const builder = new MvtRegionDataBuilder({
           regionId: id,

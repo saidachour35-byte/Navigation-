@@ -61,6 +61,7 @@ import {
   saveStagedPlaces,
   saveStagedTrafficSigns,
   saveStagedVectorTile,
+  saveSpeedSegmentsForRegion,
   saveTrafficSignsForRegion,
   saveVectorTile,
   verifyRegionIntegrity,
@@ -79,6 +80,7 @@ import {
   extractSpeedSignsFromRoadGraph,
   extractTrafficSignsFromOverpassElements,
 } from '../signs/trafficSignEngine';
+import { extractSpeedSegmentsFromOverpassElements } from '../signs/speedLimitEngine';
 import { lonLatToTile } from '../../utils/geo';
 
 const SNAPSHOT_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -264,7 +266,8 @@ function buildDistributedRasterTiles(
   places: StoredPlace[],
   zoom: number,
   perHubRadius: number,
-  maxTotal: number
+  maxTotal: number,
+  maxHubs = 12
 ): TileCoord[] {
   const [west, south, east, north] = bbox;
   const anchors: { lon: number; lat: number }[] = [{ lon: center[0], lat: center[1] }];
@@ -276,8 +279,29 @@ function buildDistributedRasterTiles(
       p.lat >= south &&
       p.lat <= north
   );
-  for (const c of cities.slice(0, 6)) {
-    anchors.push({ lon: c.lon, lat: c.lat });
+
+  // Greedy farthest-point spread across cities so all sub-regions/corridors (e.g. Rhine/Dormagen/Ruhr/Westphalia)
+  // receive aerial hub coverage instead of clustering in the first 6 MVT features.
+  const remaining = [...cities];
+  while (anchors.length < maxHubs && remaining.length > 0) {
+    let bestIdx = 0;
+    let bestMinD2 = -1;
+    for (let i = 0; i < remaining.length; i++) {
+      const cand = remaining[i];
+      let minD2 = Infinity;
+      for (const a of anchors) {
+        const dl = (cand.lon - a.lon) * 0.63;
+        const dt = cand.lat - a.lat;
+        const d2 = dl * dl + dt * dt;
+        if (d2 < minD2) minD2 = d2;
+      }
+      if (minD2 > bestMinD2) {
+        bestMinD2 = minD2;
+        bestIdx = i;
+      }
+    }
+    const picked = remaining.splice(bestIdx, 1)[0];
+    anchors.push({ lon: picked.lon, lat: picked.lat });
   }
 
   const seen = new Set<string>();
@@ -620,11 +644,19 @@ export async function downloadOfflineRegionBundle(params: {
     await saveRoadGraph(graph);
     await persistCursor('downloading', 'roads', 68);
 
-    // Phase 1b: Optional Open-Licensed High-Res Aerial Orthophotos across region hubs
+    // Phase 1b: Optional Open-Licensed High-Res Aerial Orthophotos across distributed region hubs
     const aerialSource = resolveAerialSourceForBBox(bbox);
-    const maxAerialTiles = isPriorityState ? 48 : regionTier === 'custom' ? 48 : 36;
+    const maxAerialTiles = isPriorityState ? 112 : regionTier === 'custom' ? 54 : 36;
     const aerialTiles = aerialSource.offlineAllowed
-      ? buildDistributedRasterTiles(bbox, center, mvtPlaces, 14, 1, maxAerialTiles)
+      ? buildDistributedRasterTiles(
+          bbox,
+          center,
+          mvtPlaces,
+          14,
+          1,
+          maxAerialTiles,
+          isPriorityState ? 14 : 7
+        )
       : [];
     let aerialDone = completedAerial.size;
     if (aerialTiles.length > 0) {
@@ -818,6 +850,14 @@ export async function downloadOfflineRegionBundle(params: {
     const graphSigns = extractSpeedSignsFromRoadGraph(graph);
     const mergedSigns: TrafficSignItem[] = [...overpassSigns, ...mvtShields, ...graphSigns];
     await saveTrafficSignsForRegion(regionId, mergedSigns);
+
+    const regionSpeedSegments =
+      signElements.length > 0
+        ? extractSpeedSegmentsFromOverpassElements(signElements, regionId)
+        : [];
+    if (regionSpeedSegments.length > 0) {
+      await saveSpeedSegmentsForRegion(regionId, regionSpeedSegments);
+    }
 
     // Phase 4: Strict SHA-256 + Real Data Verification BEFORE clearing cursor
     onProgress({

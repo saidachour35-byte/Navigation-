@@ -522,6 +522,60 @@ export async function getRasterTile(
   return entry ? entry.bytes : null;
 }
 
+const LIVE_RASTER_CACHE_REGION_ID = 'live-raster-cache';
+const MAX_LIVE_RASTER_ENTRIES = 650;
+let liveRasterWritesSincePrune = 0;
+
+export async function saveLiveCachedRasterTile(
+  kind: 'aerial' | 'dem',
+  z: number,
+  x: number,
+  y: number,
+  bytes: ArrayBuffer
+): Promise<void> {
+  if (!bytes || bytes.byteLength < 120) return;
+  await saveRasterTile(kind, z, x, y, LIVE_RASTER_CACHE_REGION_ID, bytes);
+  liveRasterWritesSincePrune += 1;
+  if (liveRasterWritesSincePrune < 40) return;
+  liveRasterWritesSincePrune = 0;
+
+  try {
+    const db = await openOfflineDb();
+    const liveEntries: { key: string; updatedAt: number; regionIds: string[] }[] = [];
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_RASTER_TILES, 'readonly');
+      const req = tx.objectStore(STORE_RASTER_TILES).openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const val = cursor.value as StoredRasterTileEntry;
+        if (val.regionIds.length === 1 && val.regionIds[0] === LIVE_RASTER_CACHE_REGION_ID) {
+          liveEntries.push({ key: val.key, updatedAt: val.updatedAt, regionIds: val.regionIds });
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+
+    if (liveEntries.length > MAX_LIVE_RASTER_ENTRIES) {
+      liveEntries.sort((a, b) => a.updatedAt - b.updatedAt);
+      const toDelete = liveEntries.slice(0, liveEntries.length - Math.floor(MAX_LIVE_RASTER_ENTRIES * 0.8));
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(STORE_RASTER_TILES, 'readwrite');
+        const store = tx.objectStore(STORE_RASTER_TILES);
+        for (const item of toDelete) {
+          store.delete(item.key);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    }
+  } catch {
+    // Non-fatal cache pruning failure
+  }
+}
+
 export async function getDownloadCursor(regionId: string): Promise<DownloadCursor | undefined> {
   return runTx<DownloadCursor | undefined>(STORE_DOWNLOAD_CURSORS, 'readonly', (s) =>
     s.get(regionId)

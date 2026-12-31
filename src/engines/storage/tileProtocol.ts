@@ -6,6 +6,7 @@ import {
   getRasterTile,
   getVectorTile,
   hasAnyRasterTile,
+  saveLiveCachedRasterTile,
 } from './offlineDb';
 import { BBox } from '../../types/navigation';
 import { lonLatToTile } from '../../utils/geo';
@@ -199,8 +200,8 @@ class LruCache<T> {
 }
 
 const memVectorCache = new LruCache<ArrayBuffer>(140);
-const memAerialCache = new LruCache<ArrayBuffer>(100);
-const memDemCache = new LruCache<ArrayBuffer>(60);
+const memAerialCache = new LruCache<ArrayBuffer>(260);
+const memDemCache = new LruCache<ArrayBuffer>(96);
 const memGlyphCache = new LruCache<ArrayBuffer>(80);
 
 // ============================================================================
@@ -784,11 +785,8 @@ export async function refreshOfflineRasterAvailability(): Promise<void> {
       hasAnyRasterTile('aerial'),
       hasAnyRasterTile('dem'),
     ]);
-    if (hasAerial !== cachedDbHasAerial || hasDem !== cachedDbHasDem) {
-      cachedDbHasAerial = hasAerial;
-      cachedDbHasDem = hasDem;
-      notifyRegistryChange();
-    }
+    cachedDbHasAerial = hasAerial;
+    cachedDbHasDem = hasDem;
   } catch {
     // Ignore transient IDB errors
   }
@@ -1020,12 +1018,134 @@ export function registerMapProtocols(): void {
     }
   );
 
+  // Upscale exact sub-quadrant from a locally cached/offline ancestor raster tile
+  // so zooming in during navigation (e.g. Start auto-zoom 17.6–18.0) keeps photorealistic
+  // imagery sharp and seamless without ever dropping to a faded/empty layer.
+  const cropAndUpscaleRasterTile = async (
+    parentBuf: ArrayBuffer,
+    dz: number,
+    dx: number,
+    dy: number,
+    kind: 'aerial' | 'dem',
+    signal?: AbortSignal
+  ): Promise<ArrayBuffer | null> => {
+    if (signal?.aborted) throw makeAbortError();
+    if (typeof createImageBitmap !== 'function') return null;
+
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(new Blob([parentBuf]));
+      if (signal?.aborted) throw makeAbortError();
+
+      const scale = 1 << dz;
+      const sw = bitmap.width / scale;
+      const sh = bitmap.height / scale;
+      const sx = dx * sw;
+      const sy = dy * sh;
+      if (sw <= 0 || sh <= 0) return null;
+
+      const outSize = 256;
+      const mimeType = kind === 'aerial' ? 'image/jpeg' : 'image/png';
+      const quality = kind === 'aerial' ? 0.88 : undefined;
+
+      if (typeof OffscreenCanvas !== 'undefined') {
+        const canvas = new OffscreenCanvas(outSize, outSize);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.imageSmoothingEnabled = kind === 'aerial';
+        if (kind === 'aerial') ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, outSize, outSize);
+        const outBlob = await canvas.convertToBlob({ type: mimeType, quality });
+        return await outBlob.arrayBuffer();
+      }
+
+      if (typeof document !== 'undefined') {
+        const canvas = document.createElement('canvas');
+        canvas.width = outSize;
+        canvas.height = outSize;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.imageSmoothingEnabled = kind === 'aerial';
+        if (kind === 'aerial') ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, outSize, outSize);
+        const outBlob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), mimeType, quality)
+        );
+        return outBlob ? await outBlob.arrayBuffer() : null;
+      }
+      return null;
+    } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw makeAbortError();
+      }
+      return null;
+    } finally {
+      bitmap?.close();
+    }
+  };
+
+  const findLocalRasterTileExact = async (
+    kind: 'aerial' | 'dem',
+    tz: number,
+    tx: number,
+    ty: number,
+    archives: RegisteredLocalPmtiles[],
+    memCache: LruCache<ArrayBuffer>,
+    signal?: AbortSignal
+  ): Promise<ArrayBuffer | null> => {
+    for (const entry of archives) {
+      if (entry.rasterKind !== kind) continue;
+      if (tz < entry.minZoom || tz > entry.maxZoom) continue;
+      if (!tileIntersectsBounds(tz, tx, ty, entry.bounds)) continue;
+      try {
+        const resp = await entry.archive.getZxy(tz, tx, ty, signal);
+        if (signal?.aborted) throw makeAbortError();
+        if (resp && resp.data && resp.data.byteLength > 0) {
+          return normalizeToArrayBuffer(resp.data).slice(0);
+        }
+      } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw makeAbortError();
+        }
+        logFirstProtocolError('raster PMTiles getZxy', {
+          archive: entry.name,
+          kind,
+          z: tz,
+          x: tx,
+          y: ty,
+          tileCompression: entry.tileCompression,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    try {
+      const cached = await getRasterTile(kind, tz, tx, ty);
+      if (signal?.aborted) throw makeAbortError();
+      if (cached && cached.byteLength > 0) {
+        return normalizeToArrayBuffer(cached).slice(0);
+      }
+    } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw makeAbortError();
+      }
+    }
+
+    const memHit = memCache.get(`${tz}/${tx}/${ty}`);
+    if (memHit && memHit.byteLength > 0) {
+      return memHit.slice(0);
+    }
+
+    return null;
+  };
+
   // Unified Local-First Raster Tile Router (Aerial Orthophotos + Terrarium DEM):
   //   1. Imported local raster/DEM `.pmtiles` archives
-  //   2. Downloaded offline raster tiles in IndexedDB (`STORE_RASTER_TILES`)
+  //   2. Downloaded / live-cached offline raster tiles in IndexedDB (`STORE_RASTER_TILES`)
   //   3. Bounded in-memory LRU cache (`memAerialCache` / `memDemCache`)
-  //   4. Opportunistic network fetch (Esri World Imagery / AWS Terrarium DEM) via circuit breaker
-  //   5. Immediate HTTP 404 so missing aerial tiles stay transparent and reveal Achour vector base underneath
+  //   4. Opportunistic network fetch (Esri World Imagery / AWS Terrarium DEM) via circuit breaker (+ persist to IDB)
+  //   5. Local ancestor tile sub-quadrant crop & upscale (keeps offline high-zoom Start navigation photorealistic!)
+  //   6. Immediate HTTP 404 when NO local ancestor exists so missing tiles reveal Achour vector base underneath
   maplibregl.addProtocol(
     'achour-raster',
     async (params: maplibregl.RequestParameters, abortController: AbortController) => {
@@ -1049,51 +1169,11 @@ export function registerMapProtocols(): void {
       await ensureLocalPmtilesHydrated();
       if (signal?.aborted) throw makeAbortError();
 
-      // 1. Check imported raster/DEM PMTiles archives matching requested kind
+      // 1-3. Check local PMTiles archives -> IndexedDB -> in-memory LRU for exact (z, x, y)
       const archives = getSortedArchives();
-      for (const entry of archives) {
-        if (entry.rasterKind !== kind) continue;
-        if (z < entry.minZoom || z > entry.maxZoom) continue;
-        if (!tileIntersectsBounds(z, x, y, entry.bounds)) continue;
-        try {
-          const resp = await entry.archive.getZxy(z, x, y, signal);
-          if (signal?.aborted) throw makeAbortError();
-          if (resp && resp.data && resp.data.byteLength > 0) {
-            return { data: normalizeToArrayBuffer(resp.data).slice(0) };
-          }
-        } catch (err) {
-          if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
-            throw makeAbortError();
-          }
-          logFirstProtocolError('raster PMTiles getZxy', {
-            archive: entry.name,
-            kind,
-            z,
-            x,
-            y,
-            tileCompression: entry.tileCompression,
-            message: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-
-      // 2. Check IndexedDB downloaded raster tiles (`STORE_RASTER_TILES`)
-      try {
-        const cached = await getRasterTile(kind, z, x, y);
-        if (signal?.aborted) throw makeAbortError();
-        if (cached && cached.byteLength > 0) {
-          return { data: normalizeToArrayBuffer(cached).slice(0) };
-        }
-      } catch (err) {
-        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
-          throw makeAbortError();
-        }
-      }
-
-      // 3. Check bounded in-memory LRU cache
-      const memHit = memCache.get(memKey);
-      if (memHit && memHit.byteLength > 0) {
-        return { data: memHit.slice(0) };
+      const localExact = await findLocalRasterTileExact(kind, z, x, y, archives, memCache, signal);
+      if (localExact) {
+        return { data: localExact };
       }
 
       // 4. Opportunistic online fetch via adaptive circuit breaker (NO navigator.onLine check!)
@@ -1109,6 +1189,9 @@ export function registerMapProtocols(): void {
             if (signal?.aborted) throw makeAbortError();
             if (buf.byteLength > 0) {
               memCache.set(memKey, buf);
+              if (kind === 'aerial') cachedDbHasAerial = true;
+              else cachedDbHasDem = true;
+              void saveLiveCachedRasterTile(kind, z, x, y, buf).catch(() => {});
               return { data: buf.slice(0) };
             }
           }
@@ -1119,8 +1202,27 @@ export function registerMapProtocols(): void {
         }
       }
 
-      // 5. Return HTTP 404 immediately so missing aerial tiles stay transparent and reveal
-      //    the full-color Achour vector base underneath without wiping or flashing the map.
+      // 5. Fallback to local/cached ancestor tile cropped & upscaled to exact (z, x, y)
+      const minAncestorZoom = Math.max(kind === 'aerial' ? 10 : 8, z - 6);
+      for (let pz = z - 1; pz >= minAncestorZoom; pz--) {
+        if (signal?.aborted) throw makeAbortError();
+        const dz = z - pz;
+        const scale = 1 << dz;
+        const px = Math.floor(x / scale);
+        const py = Math.floor(y / scale);
+        const parentBuf = await findLocalRasterTileExact(kind, pz, px, py, archives, memCache, signal);
+        if (!parentBuf) continue;
+        const dx = x - px * scale;
+        const dy = y - py * scale;
+        const upscaled = await cropAndUpscaleRasterTile(parentBuf, dz, dx, dy, kind, signal);
+        if (upscaled && upscaled.byteLength > 0) {
+          memCache.set(memKey, upscaled);
+          return { data: upscaled.slice(0) };
+        }
+      }
+
+      // 6. Return HTTP 404 immediately when neither exact nor ancestor exists locally so missing
+      //    aerial tiles stay transparent and reveal the full-color Achour vector base underneath.
       throw makeNotFoundError(`Raster tile unavailable: ${kind}/${z}/${x}/${y}`, params.url);
     }
   );

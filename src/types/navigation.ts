@@ -203,6 +203,7 @@ export interface RouteOption {
 
 export interface RouteRequest {
   origin: GeoPoint;
+  originHeading?: number;
   destination: GeoPoint;
   preferences: RoutingPreferences;
   preferOffline: boolean;

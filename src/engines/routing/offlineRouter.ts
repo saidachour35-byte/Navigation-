@@ -106,7 +106,8 @@ function findSnappedEdgeCandidates(
   prefs: RoutingPreferences,
   role: 'origin' | 'destination',
   maxCandidates = 6,
-  maxSnapDist = 2500
+  maxSnapDist = 2500,
+  originHeading?: number
 ): EdgeSnapCandidate[] {
   const latDegPad = Math.max(0.008, (maxSnapDist / 110574) * 1.35);
   const cosLat = Math.max(0.25, Math.cos((pt.lat * Math.PI) / 180));
@@ -150,7 +151,13 @@ function findSnappedEdgeCandidates(
       // for destination along driven edge (u -> v), arriving at `u` stops directly at the target projection.
       const primaryNodeId = role === 'origin' ? e.to : u;
       const deg = graph.adj[primaryNodeId]?.length ?? 0;
-      const score = proj.dist + (deg >= 2 ? 0 : 8);
+      let headingPenalty = 0;
+      if (role === 'origin' && typeof originHeading === 'number' && Number.isFinite(originHeading)) {
+        const brg = bearingDegrees({ lat: a.lat, lon: a.lon }, { lat: b.lat, lon: b.lon });
+        const hd = Math.abs(angleDelta(originHeading, brg));
+        headingPenalty = hd > 75 ? (hd - 75) * 0.65 : hd * 0.14;
+      }
+      const score = proj.dist + (deg >= 2 ? 0 : 8) + headingPenalty;
 
       raw.push({
         nodeId: primaryNodeId,
@@ -173,7 +180,7 @@ function findSnappedEdgeCandidates(
           snappedPoint: proj.closest,
           dist: proj.dist,
           edgeName: e.name,
-          score: proj.dist + (hasReverse ? 2 : 12),
+          score: proj.dist + (hasReverse ? 2 : 12) + (role === 'origin' ? headingPenalty * 0.75 : 0),
         });
       }
     }
@@ -538,13 +545,22 @@ function solveWithinGraph(
   origin: GeoPoint,
   destination: GeoPoint,
   preferences: RoutingPreferences,
-  maxSnapDist: number
+  maxSnapDist: number,
+  originHeading?: number
 ): {
   routes: RouteOption[];
   startSnapDist: number;
   goalSnapDist: number;
 } | null {
-  const startOpts = findSnappedEdgeCandidates(graph, origin, preferences, 'origin', 6, maxSnapDist);
+  const startOpts = findSnappedEdgeCandidates(
+    graph,
+    origin,
+    preferences,
+    'origin',
+    6,
+    maxSnapDist,
+    originHeading
+  );
   const goalOpts = findSnappedEdgeCandidates(graph, destination, preferences, 'destination', 6, maxSnapDist);
   if (startOpts.length === 0 || goalOpts.length === 0) return null;
 
@@ -698,7 +714,8 @@ async function buildLocalPmtilesCorridorGraph(
 export async function computeOfflineRoutes(
   origin: GeoPoint,
   destination: GeoPoint,
-  preferences: RoutingPreferences
+  preferences: RoutingPreferences,
+  originHeading?: number
 ): Promise<RouteOption[] | null> {
   if (!isValidLonLat(origin.lon, origin.lat) || !isValidLonLat(destination.lon, destination.lat)) {
     return null;
@@ -719,7 +736,7 @@ export async function computeOfflineRoutes(
   for (const g of candidates) {
     const areaDeg2 = Math.abs((g.bbox[2] - g.bbox[0]) * (g.bbox[3] - g.bbox[1]));
     const maxSnapDist = areaDeg2 > 4 ? 6000 : 2500;
-    const solved = solveWithinGraph(g, origin, destination, preferences, maxSnapDist);
+    const solved = solveWithinGraph(g, origin, destination, preferences, maxSnapDist, originHeading);
     if (solved) {
       bestStored = solved;
       break;
@@ -740,7 +757,8 @@ export async function computeOfflineRoutes(
         origin,
         destination,
         preferences,
-        900
+        900,
+        originHeading
       );
       if (corridorSolved) {
         const storedSnapSum = bestStored

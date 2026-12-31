@@ -479,7 +479,8 @@ export class MvtRegionDataBuilder {
   private readonly nameBuckets = new Map<string, RoadNameEntry[]>();
   private readonly places: StoredPlace[] = [];
   private readonly seenPlaceKeys = new Set<string>();
-  private readonly cityCenters: { name: string; lat: number; lon: number }[] = [];
+  private readonly cityCenters: { name: string; cls: string; lat: number; lon: number }[] = [];
+  private readonly deferredCityPlaces: StoredPlace[] = [];
   private readonly highwayShields: TrafficSignItem[] = [];
   private readonly seenShieldKeys = new Set<string>();
 
@@ -621,6 +622,17 @@ export class MvtRegionDataBuilder {
     let bestName = this.regionName;
     let bestDist = Infinity;
     for (const c of this.cityCenters) {
+      if (c.cls !== 'city' && c.cls !== 'town') continue;
+      const dl = (c.lon - lon) * this.cosLat;
+      const dt = c.lat - lat;
+      const d = dl * dl + dt * dt;
+      if (d < bestDist) {
+        bestDist = d;
+        bestName = c.name;
+      }
+    }
+    if (bestDist < Infinity) return bestName;
+    for (const c of this.cityCenters) {
       const dl = (c.lon - lon) * this.cosLat;
       const dt = c.lat - lat;
       const d = dl * dl + dt * dt;
@@ -667,8 +679,8 @@ export class MvtRegionDataBuilder {
         if (this.seenPlaceKeys.has(key)) continue;
         this.seenPlaceKeys.add(key);
 
-        if (cls === 'city' || cls === 'town') {
-          this.cityCenters.push({ name, lat, lon });
+        if (cls === 'city' || cls === 'town' || cls === 'village') {
+          this.cityCenters.push({ name, cls, lat, lon });
         }
         const rank = typeof f.properties.rank === 'number' ? `rank:${f.properties.rank <= 6 ? 1 : 2}` : '';
         this.places.push({
@@ -676,7 +688,7 @@ export class MvtRegionDataBuilder {
           regionId: this.regionId,
           name,
           nameLower: name.toLowerCase(),
-          city: cls === 'city' ? name : undefined,
+          city: cls === 'city' || cls === 'town' ? name : undefined,
           category: 'city',
           lat: Number(lat.toFixed(6)),
           lon: Number(lon.toFixed(6)),
@@ -733,19 +745,19 @@ export class MvtRegionDataBuilder {
           const streetKey = `street:${rawName.toLowerCase()}:${Math.round(midPt.lat * 40)}:${Math.round(midPt.lon * 40)}`;
           if (!this.seenPlaceKeys.has(streetKey)) {
             this.seenPlaceKeys.add(streetKey);
-            const nearCity = this.nearestCityName(midPt.lat, midPt.lon);
-            this.places.push({
+            const stPlace: StoredPlace = {
               id: `${this.regionId}:st:${z}:${x}:${y}:${i}`,
               regionId: this.regionId,
               name: rawName,
               nameLower: rawName.toLowerCase(),
               street: rawName,
-              city: nearCity,
               category: 'street',
               lat: Number(midPt.lat.toFixed(6)),
               lon: Number(midPt.lon.toFixed(6)),
-              searchTokens: `${rawName} ${rawRef || ''} ${nearCity} street`.toLowerCase().trim(),
-            });
+              searchTokens: `${rawName} ${rawRef || ''} street`.toLowerCase().trim(),
+            };
+            this.places.push(stPlace);
+            this.deferredCityPlaces.push(stPlace);
           }
         }
       }
@@ -773,18 +785,18 @@ export class MvtRegionDataBuilder {
         if (this.seenPlaceKeys.has(poiKey)) continue;
         this.seenPlaceKeys.add(poiKey);
 
-        const nearCity = this.nearestCityName(lat, lon);
-        this.places.push({
+        const poiPlace: StoredPlace = {
           id: `${this.regionId}:poi:${z}:${x}:${y}:${i}`,
           regionId: this.regionId,
           name,
           nameLower: name.toLowerCase(),
-          city: nearCity,
           category,
           lat: Number(lat.toFixed(6)),
           lon: Number(lon.toFixed(6)),
-          searchTokens: `${name} ${cls} ${subclass} ${category} ${nearCity}`.toLowerCase().trim(),
-        });
+          searchTokens: `${name} ${cls} ${subclass} ${category}`.toLowerCase().trim(),
+        };
+        this.places.push(poiPlace);
+        this.deferredCityPlaces.push(poiPlace);
       }
     }
 
@@ -814,28 +826,32 @@ export class MvtRegionDataBuilder {
               ? props['addr:street'].trim()
               : '';
         const streetName = propStreet || this.lookupRoadName(lon, lat).name || '';
-        const nearCity =
+        const explicitCity =
           typeof props['addr:city'] === 'string' && props['addr:city'].trim()
             ? props['addr:city'].trim()
-            : this.nearestCityName(lat, lon);
+            : undefined;
         const displayName = streetName ? `${streetName} ${rawNum}` : rawNum;
         const addrKey = `addr:${displayName.toLowerCase()}:${Math.round(lat * 1000)}:${Math.round(lon * 1000)}`;
         if (this.seenPlaceKeys.has(addrKey)) continue;
         this.seenPlaceKeys.add(addrKey);
 
-        this.places.push({
+        const addrPlace: StoredPlace = {
           id: `${this.regionId}:hn:${z}:${x}:${y}:${i}`,
           regionId: this.regionId,
           name: displayName,
           nameLower: displayName.toLowerCase(),
           ...(streetName ? { street: streetName } : {}),
           houseNumber: rawNum,
-          city: nearCity,
+          ...(explicitCity ? { city: explicitCity } : {}),
           category: 'address',
           lat: Number(lat.toFixed(6)),
           lon: Number(lon.toFixed(6)),
-          searchTokens: `${displayName} ${streetName} ${rawNum} ${nearCity} address`.toLowerCase().trim(),
-        });
+          searchTokens: `${displayName} ${streetName} ${rawNum} ${explicitCity || ''} address`.toLowerCase().trim(),
+        };
+        this.places.push(addrPlace);
+        if (!explicitCity) {
+          this.deferredCityPlaces.push(addrPlace);
+        }
       }
     }
 
@@ -967,6 +983,17 @@ export class MvtRegionDataBuilder {
     places: StoredPlace[];
     shields: TrafficSignItem[];
   } {
+    // Resolve nearest city AFTER all zoom levels & tiles were ingested so towns like Dormagen
+    // are always matched before distant earlier cities like Neuss.
+    for (const p of this.deferredCityPlaces) {
+      const city = this.nearestCityName(p.lat, p.lon);
+      p.city = city;
+      const cityLower = city.toLowerCase();
+      if (!p.searchTokens.includes(cityLower)) {
+        p.searchTokens = `${p.searchTokens} ${cityLower}`.trim();
+      }
+    }
+
     const adjRecord: Record<number, GraphEdge[]> = {};
     let edgeCount = 0;
     for (let i = 0; i < this.adj.length; i++) {

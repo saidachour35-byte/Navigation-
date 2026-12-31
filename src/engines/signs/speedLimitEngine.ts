@@ -845,10 +845,11 @@ function findMatchingOfflineGraphEdge(
   pos: GeoPoint,
   heading: number,
   hasReliableHeading: boolean,
-  graphs: StoredRoadGraph[]
-): { speedKmh: number; ref?: string; name?: string } | null {
+  graphs: StoredRoadGraph[],
+  requirePostedMaxspeed = true
+): { speedKmh?: number; speedCar: number; isMotorway: boolean; ref?: string; name?: string } | null {
   let bestDist = 34;
-  let bestMatch: { speedKmh: number; ref?: string; name?: string } | null = null;
+  let bestMatch: { speedKmh?: number; speedCar: number; isMotorway: boolean; ref?: string; name?: string } | null = null;
 
   for (const g of graphs) {
     const [w, s, e, n] = g.bbox;
@@ -862,7 +863,8 @@ function findMatchingOfflineGraphEdge(
       }
       for (const edge of edges) {
         const toNode = g.nodes[edge.to];
-        if (!toNode || !edge.postedMaxspeed) continue;
+        if (!toNode) continue;
+        if (requirePostedMaxspeed && !edge.postedMaxspeed) continue;
         const proj = pointToSegmentDistance(pos, fromNode, toNode);
         if (proj.dist > bestDist) continue;
         const brg = bearingDegrees(fromNode, toNode);
@@ -870,6 +872,8 @@ function findMatchingOfflineGraphEdge(
         bestDist = proj.dist;
         bestMatch = {
           speedKmh: edge.postedMaxspeed,
+          speedCar: edge.speedCar,
+          isMotorway: (edge.flags & 8) !== 0,
           ref: edge.ref,
           name: edge.name,
         };
@@ -880,120 +884,165 @@ function findMatchingOfflineGraphEdge(
   return bestMatch;
 }
 
+function inferSafeStatutoryFallback(
+  highwayClass: string | null | undefined,
+  carSpeedKmh: number
+): { speedKmh: number; rawTag: string } | null {
+  if (!highwayClass) return null;
+  const hw = highwayClass.toLowerCase();
+  if (hw === 'living_street') {
+    return { speedKmh: 7, rawTag: 'statutory:living_street' };
+  }
+  if (hw === 'residential' || hw === 'minor' || hw === 'service') {
+    return { speedKmh: 50, rawTag: 'statutory:urban' };
+  }
+  if ((hw === 'tertiary' || hw === 'tertiary_link' || hw === 'unclassified') && carSpeedKmh <= 62) {
+    return { speedKmh: 50, rawTag: 'statutory:urban' };
+  }
+  // Never guess rural primary/secondary or motorway speeds without explicit OSM/sign data
+  return null;
+}
+
 let loggedPmtilesMaxspeedCapability = false;
 
 /**
- * Reads explicit `maxspeed` / `maxspeed:forward` / `maxspeed:backward` / `zone:maxspeed`
- * attributes from the active local vector PMTiles archive around `pos` when available.
- * Never fabricates limits; returns `[]` cleanly when the vector schema omits `maxspeed`.
+ * Reads road classes and any explicit `maxspeed` / `maxspeed:forward` / `maxspeed:backward` /
+ * `zone:maxspeed` attributes from the active local vector PMTiles / cached MVT tiles around `pos`.
+ * Retains unmapped highway segments (`forward: null, backward: null`) so road-class awareness
+ * works offline for safe statutory fallback without inventing arbitrary highway/motorway limits.
  */
 export async function extractSpeedSegmentsFromLocalPmtilesNear(
   pos: GeoPoint
 ): Promise<SpeedLimitSegment[]> {
   const pmSummary = getLocalPmtilesSummary();
-  if (!pmSummary.hasVectorArchive) return [];
+  const z = Math.min(14, Math.max(11, pmSummary.hasVectorArchive ? pmSummary.maxZoom || 14 : 14));
+  const centerTile = lonLatToTile(pos.lon, pos.lat, z);
 
-  const z = Math.min(14, Math.max(11, pmSummary.maxZoom || 14));
-  const { x, y } = lonLatToTile(pos.lon, pos.lat, z);
-  const bytes = await getLocalDecodedVectorTile(z, x, y);
-  if (!bytes) return [];
-
-  let vt: VectorTile;
-  try {
-    vt = new VectorTile(new PbfReader(new Uint8Array(bytes)));
-  } catch {
-    return [];
-  }
-
-  const trLayer = vt.layers.transportation;
-  if (!trLayer) return [];
+  // Include adjacent neighbor if pos lies near a tile border
+  const tilesToRead: Array<{ z: number; x: number; y: number }> = [
+    { z, x: centerTile.x, y: centerTile.y },
+  ];
+  const n = Math.pow(2, z);
+  const fx = ((pos.lon + 180) / 360) * n - centerTile.x;
+  const latRad = (pos.lat * Math.PI) / 180;
+  const fy =
+    ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n - centerTile.y;
+  const dxNeighbor = fx < 0.2 ? -1 : fx > 0.8 ? 1 : 0;
+  const dyNeighbor = fy < 0.2 ? -1 : fy > 0.8 ? 1 : 0;
+  if (dxNeighbor !== 0) tilesToRead.push({ z, x: centerTile.x + dxNeighbor, y: centerTile.y });
+  if (dyNeighbor !== 0) tilesToRead.push({ z, x: centerTile.x, y: centerTile.y + dyNeighbor });
 
   const segments: SpeedLimitSegment[] = [];
   const now = new Date();
   const ts = now.getTime();
   let sawAnyMaxspeedTag = false;
 
-  for (let i = 0; i < trLayer.length; i++) {
-    const f = trLayer.feature(i);
-    const props = f.properties as Record<string, unknown>;
-    const rawMax =
-      props.maxspeed !== undefined && props.maxspeed !== null ? String(props.maxspeed) : undefined;
-    const rawFwd =
-      props['maxspeed:forward'] !== undefined && props['maxspeed:forward'] !== null
-        ? String(props['maxspeed:forward'])
-        : rawMax;
-    const rawBwd =
-      props['maxspeed:backward'] !== undefined && props['maxspeed:backward'] !== null
-        ? String(props['maxspeed:backward'])
-        : rawMax;
-    const rawZone =
-      typeof props['zone:maxspeed'] === 'string' ? props['zone:maxspeed'] : undefined;
+  for (const tileCoord of tilesToRead) {
+    const bytes = await getLocalDecodedVectorTile(tileCoord.z, tileCoord.x, tileCoord.y);
+    if (!bytes) continue;
 
-    if (!rawFwd && !rawBwd && !rawZone) continue;
-    sawAnyMaxspeedTag = true;
+    let vt: VectorTile;
+    try {
+      vt = new VectorTile(new PbfReader(new Uint8Array(bytes)));
+    } catch {
+      continue;
+    }
 
-    const hw = String(props.class || 'road').toLowerCase();
-    const geom = f.loadGeometry();
-    for (let rIdx = 0; rIdx < geom.length; rIdx++) {
-      const ring = geom[rIdx];
-      if (!ring || ring.length < 2) continue;
-      const coords: [number, number][] = [];
-      let minLon = Infinity;
-      let minLat = Infinity;
-      let maxLon = -Infinity;
-      let maxLat = -Infinity;
-      for (const p of ring) {
-        const { lon, lat } = tileXYToLonLat(z, x, y, p.x, p.y, f.extent);
-        coords.push([lon, lat]);
-        if (lon < minLon) minLon = lon;
-        if (lon > maxLon) maxLon = lon;
-        if (lat < minLat) minLat = lat;
-        if (lat > maxLat) maxLat = lat;
+    const trLayer = vt.layers.transportation ?? vt.layers.roads;
+    if (!trLayer) continue;
+
+    for (let i = 0; i < trLayer.length; i++) {
+      const f = trLayer.feature(i);
+      const props = f.properties as Record<string, unknown>;
+      const rawClass = String(props.class || props.kind_detail || props.kind || '').toLowerCase();
+      if (!rawClass || ['rail', 'ferry', 'path', 'footway', 'steps', 'cycleway'].includes(rawClass)) {
+        continue;
       }
 
-      const onewayVal = props.oneway;
-      const oneway: SpeedLimitSegment['oneway'] =
-        onewayVal === -1 || onewayVal === '-1'
-          ? '-1'
-          : onewayVal === 1 || onewayVal === 'yes' || hw === 'motorway'
-            ? 'yes'
-            : 'no';
+      const rawMax =
+        props.maxspeed !== undefined && props.maxspeed !== null ? String(props.maxspeed) : undefined;
+      const rawFwd =
+        props['maxspeed:forward'] !== undefined && props['maxspeed:forward'] !== null
+          ? String(props['maxspeed:forward'])
+          : rawMax;
+      const rawBwd =
+        props['maxspeed:backward'] !== undefined && props['maxspeed:backward'] !== null
+          ? String(props['maxspeed:backward'])
+          : rawMax;
+      const rawZone =
+        typeof props['zone:maxspeed'] === 'string' ? props['zone:maxspeed'] : undefined;
 
-      const forward = parseSpeedRule({
-        maxspeed: rawFwd,
-        zoneMaxspeed: rawZone,
-        highway: hw,
-        now,
-      });
-      const backward =
-        oneway === 'yes'
-          ? null
-          : parseSpeedRule({
-              maxspeed: rawBwd,
-              zoneMaxspeed: rawZone,
-              highway: hw,
-              now,
-            });
+      if (rawFwd || rawBwd || rawZone) {
+        sawAnyMaxspeedTag = true;
+      }
 
-      if (!forward && !backward) continue;
+      const geom = f.loadGeometry();
+      for (let rIdx = 0; rIdx < geom.length; rIdx++) {
+        const ring = geom[rIdx];
+        if (!ring || ring.length < 2) continue;
+        const coords: [number, number][] = [];
+        let minLon = Infinity;
+        let minLat = Infinity;
+        let maxLon = -Infinity;
+        let maxLat = -Infinity;
+        for (const p of ring) {
+          const { lon, lat } = tileXYToLonLat(
+            tileCoord.z,
+            tileCoord.x,
+            tileCoord.y,
+            p.x,
+            p.y,
+            f.extent
+          );
+          coords.push([lon, lat]);
+          if (lon < minLon) minLon = lon;
+          if (lon > maxLon) maxLon = lon;
+          if (lat < minLat) minLat = lat;
+          if (lat > maxLat) maxLat = lat;
+        }
 
-      segments.push({
-        id: `pmtiles-spd-${z}-${x}-${y}-${i}-${rIdx}`,
-        regionId: 'local-pmtiles',
-        coords,
-        minLon,
-        minLat,
-        maxLon,
-        maxLat,
-        oneway,
-        highway: hw,
-        ref: typeof props.ref === 'string' ? props.ref.split(';')[0].trim() : undefined,
-        name: typeof props.name === 'string' ? props.name.trim() : undefined,
-        forward,
-        backward,
-        source: 'offline-region',
-        updatedAt: ts,
-      });
+        const onewayVal = props.oneway;
+        const oneway: SpeedLimitSegment['oneway'] =
+          onewayVal === -1 || onewayVal === '-1'
+            ? '-1'
+            : onewayVal === 1 || onewayVal === 'yes' || rawClass === 'motorway'
+              ? 'yes'
+              : 'no';
+
+        const forward = parseSpeedRule({
+          maxspeed: rawFwd,
+          zoneMaxspeed: rawZone,
+          highway: rawClass,
+          now,
+        });
+        const backward =
+          oneway === 'yes'
+            ? null
+            : parseSpeedRule({
+                maxspeed: rawBwd,
+                zoneMaxspeed: rawZone,
+                highway: rawClass,
+                now,
+              });
+
+        segments.push({
+          id: `pmtiles-spd-${tileCoord.z}-${tileCoord.x}-${tileCoord.y}-${i}-${rIdx}`,
+          regionId: 'local-pmtiles',
+          coords,
+          minLon,
+          minLat,
+          maxLon,
+          maxLat,
+          oneway,
+          highway: rawClass,
+          ref: typeof props.ref === 'string' ? props.ref.split(';')[0].trim() : undefined,
+          name: typeof props.name === 'string' ? props.name.trim() : undefined,
+          forward,
+          backward,
+          source: 'offline-region',
+          updatedAt: ts,
+        });
+      }
     }
   }
 
@@ -1001,7 +1050,7 @@ export async function extractSpeedSegmentsFromLocalPmtilesNear(
     loggedPmtilesMaxspeedCapability = true;
     console.info('[SpeedLimit:pmtiles] Tile maxspeed check:', {
       zoom: z,
-      tile: `${z}/${x}/${y}`,
+      tile: `${z}/${centerTile.x}/${centerTile.y}`,
       sawAnyMaxspeedTag,
       extractedSegments: segments.length,
     });
@@ -1183,9 +1232,9 @@ export function resolveLiveSpeedLimit(params: {
   }
 
   // Priority B: If matched directly to an unmapped street segment (segMatch exists with rule === null),
-  // AND there is no contradicting routeSpan for that exact wayId, stay honest -> return Unknown instead of leaking a parallel road!
+  // check explicit signs/graph first, then safe urban statutory fallback before returning Unknown.
   if (segMatch && segMatch.rule === null && (!routeSpan || (segMatch.seg.wayId && routeSpan.wayId !== segMatch.seg.wayId))) {
-    // Check explicit roadside DE:274-* sign node before declaring unknown
+    // Check explicit roadside DE:274-* sign node before falling back
     if (nearestSignSpeed && typeof nearestSignSpeed.speedKmh === 'number') {
       return {
         status: 'known',
@@ -1201,6 +1250,49 @@ export function resolveLiveSpeedLimit(params: {
         rawTag: nearestSignSpeed.osmTag ?? 'traffic_sign',
         confidence: 'medium',
         isOfflineData: !isOnline,
+        updatedAt: ts,
+      };
+    }
+
+    const postedGraphMatch =
+      roadGraphs.length > 0
+        ? findMatchingOfflineGraphEdge(carPosition, carHeading, hasReliableHeading, roadGraphs, true)
+        : null;
+    if (postedGraphMatch && typeof postedGraphMatch.speedKmh === 'number') {
+      return {
+        status: 'known',
+        speedValue: postedGraphMatch.speedKmh,
+        unit: 'km/h',
+        category: nearbyRoadworks ? 'temporary' : 'sign',
+        roadName: segMatch.seg.name ?? postedGraphMatch.name ?? null,
+        roadRef: segMatch.seg.ref ?? postedGraphMatch.ref ?? currentRoadRef ?? null,
+        highwayClass: segMatch.seg.highway,
+        conditionalNote: null,
+        isTemporary: nearbyRoadworks,
+        source: 'offline-graph',
+        rawTag: `maxspeed=${postedGraphMatch.speedKmh}`,
+        confidence: 'medium',
+        isOfflineData: !isOnline,
+        updatedAt: ts,
+      };
+    }
+
+    const statutoryB = inferSafeStatutoryFallback(segMatch.seg.highway, carSpeedKmh);
+    if (statutoryB) {
+      return {
+        status: 'known',
+        speedValue: statutoryB.speedKmh,
+        unit: 'km/h',
+        category: nearbyRoadworks ? 'temporary' : 'statutory',
+        roadName: segMatch.seg.name ?? null,
+        roadRef: segMatch.seg.ref ?? currentRoadRef ?? null,
+        highwayClass: segMatch.seg.highway,
+        conditionalNote: nearbyRoadworks ? 'roadworks' : null,
+        isTemporary: nearbyRoadworks,
+        source: segMatch.seg.source === 'offline-region' ? 'offline-region' : 'osm-way-live',
+        rawTag: statutoryB.rawTag,
+        confidence: 'medium',
+        isOfflineData: segMatch.seg.source === 'offline-region' || !isOnline,
         updatedAt: ts,
       };
     }
@@ -1262,6 +1354,25 @@ export function resolveLiveSpeedLimit(params: {
         updatedAt: ts,
       };
     }
+    const statutoryC = inferSafeStatutoryFallback(routeSpan.roadClass, carSpeedKmh);
+    if (statutoryC) {
+      return {
+        status: 'known',
+        speedValue: statutoryC.speedKmh,
+        unit: 'km/h',
+        category: nearbyRoadworks ? 'temporary' : 'statutory',
+        roadName: routeSpan.roadName ?? activeManeuver?.streetName ?? null,
+        roadRef: currentRoadRef ?? null,
+        highwayClass: routeSpan.roadClass ?? null,
+        conditionalNote: nearbyRoadworks ? 'roadworks' : null,
+        isTemporary: nearbyRoadworks,
+        source: 'route-valhalla-osm',
+        rawTag: statutoryC.rawTag,
+        confidence: 'medium',
+        isOfflineData: false,
+        updatedAt: ts,
+      };
+    }
     return {
       status: 'unknown',
       speedValue: null,
@@ -1302,8 +1413,8 @@ export function resolveLiveSpeedLimit(params: {
 
   // Priority E: Offline downloaded road graph edge with explicit postedMaxspeed
   if (roadGraphs.length > 0) {
-    const graphEdge = findMatchingOfflineGraphEdge(carPosition, carHeading, hasReliableHeading, roadGraphs);
-    if (graphEdge) {
+    const graphEdge = findMatchingOfflineGraphEdge(carPosition, carHeading, hasReliableHeading, roadGraphs, true);
+    if (graphEdge && typeof graphEdge.speedKmh === 'number') {
       return {
         status: 'known',
         speedValue: graphEdge.speedKmh,
@@ -1341,6 +1452,35 @@ export function resolveLiveSpeedLimit(params: {
       isOfflineData: !isOnline,
       updatedAt: ts,
     };
+  }
+
+  // Priority G: Safe statutory urban fallback from offline road graph street class (when unmapped in OSM/PMTiles)
+  if (roadGraphs.length > 0) {
+    const anyGraphEdge = findMatchingOfflineGraphEdge(
+      carPosition,
+      carHeading,
+      hasReliableHeading,
+      roadGraphs,
+      false
+    );
+    if (anyGraphEdge && !anyGraphEdge.isMotorway && anyGraphEdge.speedCar <= 45 && carSpeedKmh <= 62) {
+      return {
+        status: 'known',
+        speedValue: 50,
+        unit: 'km/h',
+        category: nearbyRoadworks ? 'temporary' : 'statutory',
+        roadName: anyGraphEdge.name ?? activeManeuver?.streetName ?? null,
+        roadRef: anyGraphEdge.ref ?? currentRoadRef ?? null,
+        highwayClass: null,
+        conditionalNote: null,
+        isTemporary: nearbyRoadworks,
+        source: 'offline-graph',
+        rawTag: 'statutory:urban',
+        confidence: 'medium',
+        isOfflineData: !isOnline,
+        updatedAt: ts,
+      };
+    }
   }
 
   return {

@@ -93,7 +93,10 @@ import {
   repairMissingRegionChunks,
   updateInstalledRegionAtomically,
 } from './engines/storage/regionDownloader';
-import { unregisterLocalPmtilesArchive } from './engines/storage/tileProtocol';
+import {
+  subscribeLocalPmtilesChange,
+  unregisterLocalPmtilesArchive,
+} from './engines/storage/tileProtocol';
 import { computeRoutes } from './engines/routing/routingEngine';
 import { GpsWatchHandle, getSingleGpsFix, startGpsWatch } from './engines/navigation/gpsTracker';
 import {
@@ -252,6 +255,7 @@ export default function App() {
   const lastValhallaFreeDriveAtRef = useRef<number>(0);
   const freeDriveTrailRef = useRef<{ lat: number; lon: number; ts: number }[]>([]);
   const lastPmtilesSpeedTileKeyRef = useRef<string>('');
+  const [localPmtilesTick, setLocalPmtilesTick] = useState(0);
 
   // Real OSM & offline POIs (fuel stations, shops, restaurants, named buildings)
   const [osmPois, setOsmPois] = useState<MapPoiFeature[]>([]);
@@ -480,7 +484,7 @@ export default function App() {
     async (
       dest: PlaceResult,
       explicitOrigin?: GeoPoint,
-      options?: { fitCamera?: boolean; searchQuery?: string }
+      options?: { fitCamera?: boolean; searchQuery?: string; originHeading?: number }
     ): Promise<RouteOption | null> => {
       const reqSeq = ++routeRequestSeqRef.current;
       const shouldFit = options?.fitCamera !== false;
@@ -490,6 +494,12 @@ export default function App() {
 
       const hasRealOrigin = Boolean(explicitOrigin || gps.position);
       let origin = explicitOrigin ?? gps.position;
+      let resolvedHeading =
+        typeof options?.originHeading === 'number' && Number.isFinite(options.originHeading)
+          ? options.originHeading
+          : gps.speedKmh >= 4 && Number.isFinite(gps.heading)
+            ? gps.heading
+            : undefined;
       let resolvedFromRealGps = hasRealOrigin;
       if (!origin) {
         const singleFix = await getSingleGpsFix(5000);
@@ -497,6 +507,9 @@ export default function App() {
         if (singleFix) {
           origin = singleFix.position;
           resolvedFromRealGps = true;
+          if (singleFix.speedKmh >= 4 && Number.isFinite(singleFix.heading)) {
+            resolvedHeading = singleFix.heading;
+          }
           setStandbyPosition(singleFix.position);
         } else if (standbyPosition) {
           origin = standbyPosition;
@@ -527,6 +540,7 @@ export default function App() {
       try {
         const res = await computeRoutes({
           origin,
+          originHeading: resolvedHeading,
           destination: { lat: dest.lat, lon: dest.lon },
           preferences: settings.routing,
           preferOffline: !isOnline,
@@ -577,7 +591,16 @@ export default function App() {
         }
       }
     },
-    [gps.position, standbyPosition, settings.routing, isOnline, t.routeError, t.gpsUnavailable]
+    [
+      gps.position,
+      gps.heading,
+      gps.speedKmh,
+      standbyPosition,
+      settings.routing,
+      isOnline,
+      t.routeError,
+      t.gpsUnavailable,
+    ]
   );
 
   // Progress & voice cue evaluator for both real GPS and route simulation
@@ -924,10 +947,15 @@ export default function App() {
 
       if (!routeOverride) {
         let liveOrigin = gps.position;
+        let liveHeading =
+          gps.speedKmh >= 4 && Number.isFinite(gps.heading) ? gps.heading : undefined;
         if (!liveOrigin) {
           const singleFix = await getSingleGpsFix(3500);
           if (singleFix) {
             liveOrigin = singleFix.position;
+            if (singleFix.speedKmh >= 4 && Number.isFinite(singleFix.heading)) {
+              liveHeading = singleFix.heading;
+            }
             setStandbyPosition(singleFix.position);
           }
         }
@@ -951,7 +979,11 @@ export default function App() {
             match.distanceMeters > 25 ||
             distFromStart > 45)
         ) {
-          const resnapped = await calculateRouteTo(selectedPlace, liveOrigin, { fitCamera: false });
+          const resnapped = await calculateRouteTo(selectedPlace, liveOrigin, {
+            fitCamera: false,
+            searchQuery: lastSelectedQueryRef.current ?? undefined,
+            originHeading: liveHeading,
+          });
           if (resnapped) {
             activeRoute = resnapped;
           }
@@ -1012,6 +1044,8 @@ export default function App() {
       selectedRoute,
       selectedPlace,
       gps.position,
+      gps.heading,
+      gps.speedKmh,
       gps.active,
       calculateRouteTo,
       handleLocateMe,
@@ -1492,7 +1526,6 @@ export default function App() {
     if (lastSpeedFetchKeyRef.current === fetchKey) return;
 
     const timer = window.setTimeout(() => {
-      lastSpeedFetchKeyRef.current = fetchKey;
       speedFetchAbortRef.current?.abort();
       const ctrl = new AbortController();
       speedFetchAbortRef.current = ctrl;
@@ -1501,6 +1534,7 @@ export default function App() {
       fetchOverpassSpeedSegments(bbox, ctrl.signal)
         .then((fresh) => {
           if (ctrl.signal.aborted || fresh.length === 0) return;
+          lastSpeedFetchKeyRef.current = fetchKey;
           setSpeedSegments((prev) => {
             const byId = new Map<string, SpeedLimitSegment>();
             for (const seg of prev) byId.set(seg.id, seg);
@@ -1527,12 +1561,14 @@ export default function App() {
     const cN = selectedRoute.coordinates[selectedRoute.coordinates.length - 1];
     const routeKey = `${selectedRoute.id}:${Math.round(selectedRoute.distanceMeters)}:${c0[0].toFixed(4)},${c0[1].toFixed(4)}->${cN[0].toFixed(4)},${cN[1].toFixed(4)}`;
     if (lastValhallaRouteKeyRef.current === routeKey) return;
-    lastValhallaRouteKeyRef.current = routeKey;
 
     const ctrl = new AbortController();
     fetchValhallaRouteSpeedSpans(selectedRoute, ctrl.signal)
       .then(({ spans, segments }) => {
         if (ctrl.signal.aborted) return;
+        if (spans.length > 0 || segments.length > 0) {
+          lastValhallaRouteKeyRef.current = routeKey;
+        }
         if (spans.length > 0) {
           setRouteSpeedSpansMap((prev) => ({ ...prev, [selectedRoute.id]: spans }));
         }
@@ -1593,18 +1629,26 @@ export default function App() {
     }
   }, [gps.position, gps.active, isOnline, selectedRoute]);
 
-  // Read any maxspeed tags directly from loaded local PMTiles tiles around current vehicle position (offline enhancement)
+  // Re-trigger PMTiles speed-segment extraction when local PMTiles archives register/update
+  useEffect(() => {
+    return subscribeLocalPmtilesChange(() => {
+      setLocalPmtilesTick((n) => n + 1);
+    });
+  }, []);
+
+  // Read any maxspeed tags and local road classifications directly from loaded local PMTiles tiles around current vehicle position
   useEffect(() => {
     if (!activeCarPosition) return;
     const tile = lonLatToTile(activeCarPosition.lon, activeCarPosition.lat, 14);
-    const tileKey = `14/${tile.x}/${tile.y}`;
+    const tileKey = `${localPmtilesTick}:14/${tile.x}/${tile.y}`;
     if (lastPmtilesSpeedTileKeyRef.current === tileKey) return;
-    lastPmtilesSpeedTileKeyRef.current = tileKey;
 
     let cancelled = false;
     extractSpeedSegmentsFromLocalPmtilesNear(activeCarPosition)
       .then((pmSegs) => {
-        if (cancelled || pmSegs.length === 0) return;
+        if (cancelled) return;
+        lastPmtilesSpeedTileKeyRef.current = tileKey;
+        if (pmSegs.length === 0) return;
         setSpeedSegments((prev) => {
           const byId = new Map<string, SpeedLimitSegment>();
           for (const seg of prev) byId.set(seg.id, seg);
@@ -1617,7 +1661,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeCarPosition]);
+  }, [activeCarPosition, localPmtilesTick]);
 
   // Fetch genuine OSM POIs (fuel stations, shops, restaurants, named buildings) near viewport or driving focus
   useEffect(() => {

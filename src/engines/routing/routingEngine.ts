@@ -160,9 +160,8 @@ async function computeOnlineOsrmRoutes(
   }
 
   const coords = `${req.origin.lon.toFixed(6)},${req.origin.lat.toFixed(6)};${req.destination.lon.toFixed(6)},${req.destination.lat.toFixed(6)}`;
-  const urls = buildOsrmMirrorUrls(profile, coords, params.toString());
-  const res = await fetchOsrmWithFallback(urls, signal);
-  const data = (await res.json()) as {
+
+  type OsrmResponsePayload = {
     code: string;
     waypoints?: {
       name?: string;
@@ -205,6 +204,29 @@ async function computeOnlineOsrmRoutes(
       }[];
     }[];
   };
+
+  let data: OsrmResponsePayload | null = null;
+  if (typeof req.originHeading === 'number' && Number.isFinite(req.originHeading)) {
+    const normBearing = Math.round(((req.originHeading % 360) + 360) % 360);
+    const bearingParams = new URLSearchParams(params);
+    bearingParams.set('bearings', `${normBearing},65;`);
+    try {
+      const bearingUrls = buildOsrmMirrorUrls(profile, coords, bearingParams.toString());
+      const bearingRes = await fetchOsrmWithFallback(bearingUrls, signal);
+      const bearingData = (await bearingRes.json()) as OsrmResponsePayload;
+      if (bearingData.code === 'Ok' && bearingData.routes && bearingData.routes.length > 0) {
+        data = bearingData;
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
+  }
+
+  if (!data) {
+    const urls = buildOsrmMirrorUrls(profile, coords, params.toString());
+    const res = await fetchOsrmWithFallback(urls, signal);
+    data = (await res.json()) as OsrmResponsePayload;
+  }
 
   if (data.code !== 'Ok' || !data.routes || data.routes.length === 0) {
     throw new Error('No route found');
@@ -360,7 +382,12 @@ export async function computeRoutes(
   signal?: AbortSignal
 ): Promise<RouteComputeResult> {
   if (req.preferOffline) {
-    const offline = await computeOfflineRoutes(req.origin, req.destination, req.preferences);
+    const offline = await computeOfflineRoutes(
+      req.origin,
+      req.destination,
+      req.preferences,
+      req.originHeading
+    );
     if (offline && offline.length > 0) {
       return { routes: offline, usedOnlineFallback: false };
     }
@@ -382,7 +409,12 @@ export async function computeRoutes(
     console.warn('[Routing:online] OSRM unavailable, falling back to offline graph:', err);
   }
 
-  const offline = await computeOfflineRoutes(req.origin, req.destination, req.preferences);
+  const offline = await computeOfflineRoutes(
+    req.origin,
+    req.destination,
+    req.preferences,
+    req.originHeading
+  );
   if (offline && offline.length > 0) {
     return { routes: offline, usedOnlineFallback: false };
   }

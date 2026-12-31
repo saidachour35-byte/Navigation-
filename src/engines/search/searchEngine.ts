@@ -339,7 +339,9 @@ function buildSearchCandidates(rawQuery: string): SearchCandidate[] {
 function scoreOfflinePlace(
   place: StoredPlace,
   queryNorm: string,
-  near: GeoPoint | null | undefined
+  near: GeoPoint | null | undefined,
+  requiredStreetNorm?: string,
+  requiredCityNorm?: string
 ): number {
   let score = 0;
   if (queryNorm) {
@@ -349,6 +351,22 @@ function scoreOfflinePlace(
     const nameFolded = foldGermanUmlauts(place.nameLower);
     const tokensFolded = foldGermanUmlauts(place.searchTokens);
     const queryFolded = foldGermanUmlauts(queryNorm);
+
+    // When query specifies both a street and a city (e.g. "Kölnstraße 142, Dormagen"),
+    // reject city-only token hits that do not match the requested street stem/name at all.
+    if (requiredStreetNorm && requiredCityNorm && requiredStreetNorm !== requiredCityNorm) {
+      if (place.category === 'city') return -1;
+      const streetTarget = place.street ? normalizeQuery(place.street) : nameNorm;
+      const streetStemScore = matchStreetTokensScore(streetTarget, requiredStreetNorm);
+      const streetParts = foldGermanUmlauts(requiredStreetNorm)
+        .split(' ')
+        .filter((p) => p.length >= 2 && p !== 'strasse' && p !== 'str');
+      const hasStreetToken = streetParts.some((p) => foldGermanUmlauts(streetTarget).includes(p));
+      if (streetStemScore === 0 && !hasStreetToken) {
+        return -1;
+      }
+      score += Math.round(streetStemScore * 0.45);
+    }
 
     if (nameNorm === queryNorm) score += 130;
     else if (nameNorm.startsWith(queryNorm)) score += 95;
@@ -360,7 +378,7 @@ function scoreOfflinePlace(
       const matched = parts.filter(
         (p, idx) => tokensNorm.includes(p) || tokensFolded.includes(foldedParts[idx] ?? p)
       ).length;
-      if (matched === 0 && !nameFolded.includes(queryFolded)) return -1;
+      if (matched === 0 && !nameFolded.includes(queryFolded) && score === 0) return -1;
       score += (matched / Math.max(1, parts.length)) * 38;
       if (houseNorm && parts.includes(houseNorm)) {
         score += 34;
@@ -445,6 +463,7 @@ export async function searchOfflinePlaces(
     ? all.filter((p) => p.category === 'city' && cityMatchesQuery(p.nameLower, requiredCityNorm))
     : [];
 
+  const requiredStreetNorm = parsedQuery?.streetOnly ? normalizeQuery(parsedQuery.streetOnly) : '';
   const scoredMap = new Map<string, { place: StoredPlace; score: number }>();
   if (all.length > 0) {
     const candidates = query.trim() ? buildSearchCandidates(query) : [{ query: '', isStreetFallback: false }];
@@ -469,7 +488,13 @@ export async function searchOfflinePlaces(
           }
         }
 
-        const rawScore = scoreOfflinePlace(place, queryNorm, near);
+        const rawScore = scoreOfflinePlace(
+          place,
+          queryNorm,
+          near,
+          requiredStreetNorm,
+          requiredCityNorm
+        );
         if (rawScore >= 0) {
           const score = rawScore + fallbackPenalty;
           const existing = scoredMap.get(place.id);
@@ -822,13 +847,13 @@ async function searchLocalPmtilesOnDemand(
       }
     }
 
-    // If requested city wasn't in pre-indexed places, probe z9 -> z8 -> z7 place tiles sorted nearest-first
+    // If requested city wasn't in pre-indexed places, probe z10 -> z9 -> z8 -> z7 place tiles sorted nearest-first
     if (anchors.length === 0 && summary.hasVectorArchive) {
       const vecArchive = summary.archives.find((a) => a.tileType === 'mvt' || a.tileType === 'mlt');
       if (vecArchive) {
         const probeZooms = Array.from(
           new Set(
-            [9, 8, 7].map((z) => Math.min(vecArchive.maxZoom, Math.max(vecArchive.minZoom, z)))
+            [10, 9, 8, 7].map((z) => Math.min(vecArchive.maxZoom, Math.max(vecArchive.minZoom, z)))
           )
         );
         for (const probeZ of probeZooms) {
@@ -853,7 +878,7 @@ async function searchLocalPmtilesOnDemand(
           }
           tileList.sort((a, b) => a.d2 - b.d2);
 
-          const maxProbeTiles = probeZ >= 9 ? 64 : 110;
+          const maxProbeTiles = probeZ >= 10 ? 36 : probeZ >= 9 ? 64 : 110;
           for (const { tx, ty } of tileList.slice(0, maxProbeTiles)) {
             const raw = await getLocalDecodedVectorTile(probeZ, tx, ty);
             if (!raw) continue;

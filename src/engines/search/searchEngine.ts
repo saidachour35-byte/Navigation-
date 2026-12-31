@@ -161,6 +161,17 @@ function foldGermanUmlauts(text: string): string {
     .replace(/ü/g, 'u');
 }
 
+function cityMatchesQuery(candidateCity: string | undefined, targetCityNorm: string): boolean {
+  if (!targetCityNorm || !candidateCity) return false;
+  const candFold = foldGermanUmlauts(candidateCity);
+  if (!candFold) return false;
+  return (
+    candFold === targetCityNorm ||
+    candFold.includes(targetCityNorm) ||
+    targetCityNorm.includes(candFold)
+  );
+}
+
 function parseCoordinatePair(text: string): GeoPoint | null {
   const match = text.trim().match(/^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
   if (!match) return null;
@@ -311,8 +322,9 @@ function buildSearchCandidates(rawQuery: string): SearchCandidate[] {
       push(`${parsed.streetOnly}, ${parsed.city}`, true);
       push(`${parsed.streetOnly} ${parsed.city}`, true);
       push(`${parsed.streetOnly.replace(/straße/gi, 'Strasse')}, ${parsed.city}`, true);
+    } else {
+      push(parsed.streetOnly, true);
     }
-    push(parsed.streetOnly, true);
   } else {
     const strippedExpanded = stripHouseNumber(expanded);
     if (strippedExpanded) {
@@ -370,7 +382,11 @@ function scoreOfflinePlace(
   return score;
 }
 
-function searchSavedPlacesOffline(query: string, near?: GeoPoint | null): PlaceResult[] {
+function searchSavedPlacesOffline(
+  query: string,
+  near?: GeoPoint | null,
+  requiredCityNorm?: string
+): PlaceResult[] {
   const queryNorm = normalizeQuery(query);
   if (!queryNorm) return [];
   const saved = getSavedPlaces();
@@ -380,6 +396,9 @@ function searchSavedPlacesOffline(query: string, near?: GeoPoint | null): PlaceR
   const hits: { item: PlaceResult; score: number }[] = [];
   for (const sp of saved) {
     const hay = normalizeQuery(`${sp.name} ${sp.address ?? ''} ${sp.type}`);
+    if (requiredCityNorm && !foldGermanUmlauts(hay).includes(requiredCityNorm)) {
+      continue;
+    }
     let score = 0;
     if (normalizeQuery(sp.name) === queryNorm) score = 150;
     else if (hay.includes(queryNorm)) score = 100;
@@ -416,8 +435,15 @@ export async function searchOfflinePlaces(
   preloaded?: StoredPlace[]
 ): Promise<PlaceResult[]> {
   const { query, category = 'all', near, limit = 20 } = options;
-  const savedHits = category === 'all' ? searchSavedPlacesOffline(query, near) : [];
+  const parsedQuery = query.trim() ? parseStreetAndHouseNumber(query) : null;
+  const requiredCityNorm = parsedQuery?.city ? foldGermanUmlauts(parsedQuery.city) : '';
+
+  const savedHits = category === 'all' ? searchSavedPlacesOffline(query, near, requiredCityNorm) : [];
   const all = preloaded ?? (await getAllStoredPlaces());
+
+  const requiredCityAnchors = requiredCityNorm
+    ? all.filter((p) => p.category === 'city' && cityMatchesQuery(p.nameLower, requiredCityNorm))
+    : [];
 
   const scoredMap = new Map<string, { place: StoredPlace; score: number }>();
   if (all.length > 0) {
@@ -427,6 +453,22 @@ export async function searchOfflinePlaces(
       const fallbackPenalty = cand.isStreetFallback ? -10 : 0;
       for (const place of all) {
         if (category !== 'all' && place.category !== category) continue;
+
+        if (requiredCityNorm) {
+          if (place.category === 'city') {
+            if (!cityMatchesQuery(place.nameLower, requiredCityNorm)) continue;
+          } else if (place.city) {
+            if (!cityMatchesQuery(place.city, requiredCityNorm)) continue;
+          } else {
+            const tokensFolded = foldGermanUmlauts(place.searchTokens);
+            const hasToken = tokensFolded.includes(requiredCityNorm);
+            const nearRequestedCity = requiredCityAnchors.some(
+              (c) => haversineMeters({ lat: c.lat, lon: c.lon }, { lat: place.lat, lon: place.lon }) <= 12_000
+            );
+            if (!hasToken && !nearRequestedCity) continue;
+          }
+        }
+
         const rawScore = scoreOfflinePlace(place, queryNorm, near);
         if (rawScore >= 0) {
           const score = rawScore + fallbackPenalty;
@@ -720,11 +762,18 @@ function matchStreetTokensScore(candidateName: string, streetNorm: string): numb
   if (cNorm.startsWith(streetNorm) || cFold.startsWith(sFold)) return 110;
   if (cNorm.includes(streetNorm) || cFold.includes(sFold)) return 90;
   const parts = sFold.split(' ').filter((p) => p.length >= 2);
-  if (parts.length === 0) return 0;
-  const hits = parts.filter((p) => cFold.includes(p)).length;
-  if (hits === parts.length) return 80;
-  if (parts.length > 1 && hits >= parts.length - 1 && parts[0].length >= 4 && cFold.includes(parts[0])) {
-    return 55;
+  if (parts.length > 0) {
+    const hits = parts.filter((p) => cFold.includes(p)).length;
+    if (hits === parts.length) return 80;
+    if (parts.length > 1 && hits >= parts.length - 1 && parts[0].length >= 4 && cFold.includes(parts[0])) {
+      return 55;
+    }
+  }
+  // German street adjective/noun stem match within a resolved city (e.g. "Kölnstraße" <-> "Kölner Straße")
+  const sBase = sFold.replace(/\s*(?:strasse|str)$/, '').trim();
+  const cBase = cFold.replace(/\s*(?:strasse|str)$/, '').trim();
+  if (sBase.length >= 4 && cBase.length >= 4 && (cBase.startsWith(sBase) || sBase.startsWith(cBase))) {
+    return 44;
   }
   return 0;
 }
@@ -752,63 +801,105 @@ async function searchLocalPmtilesOnDemand(
     };
   }
 
-  const anchors: { pt: GeoPoint; cityName?: string }[] = [];
+  const anchors: { pt: GeoPoint; cityName?: string; exact: boolean }[] = [];
   const cityNorm = parsed.city ? foldGermanUmlauts(parsed.city) : '';
 
   if (cityNorm) {
-    for (const p of allLocal) {
-      if (p.category !== 'city') continue;
+    const localCities = allLocal.filter((p) => p.category === 'city');
+    for (const p of localCities) {
       const pFold = foldGermanUmlauts(p.nameLower);
-      if (pFold === cityNorm || pFold.includes(cityNorm)) {
-        anchors.push({ pt: { lat: p.lat, lon: p.lon }, cityName: p.name });
-        if (anchors.length >= 2) break;
+      if (pFold === cityNorm) {
+        anchors.push({ pt: { lat: p.lat, lon: p.lon }, cityName: p.name, exact: true });
       }
     }
-    // If city wasn't in pre-indexed places, scan low-zoom place tiles of imported PMTiles archive
-    if (anchors.length === 0 && summary.hasVectorArchive) {
-      const vecArchive = summary.archives.find((a) => a.tileType === 'mvt' || a.tileType === 'mlt');
-      if (vecArchive) {
-        const probeZ = Math.min(vecArchive.maxZoom, Math.max(vecArchive.minZoom, 7));
-        const nw = lonLatToTile(vecArchive.bounds[0], vecArchive.bounds[3], probeZ);
-        const se = lonLatToTile(vecArchive.bounds[2], vecArchive.bounds[1], probeZ);
-        let checked = 0;
-        for (let tx = Math.min(nw.x, se.x); tx <= Math.max(nw.x, se.x) && checked < 24; tx++) {
-          for (let ty = Math.min(nw.y, se.y); ty <= Math.max(nw.y, se.y) && checked < 24; ty++) {
-            checked++;
-            const raw = await getLocalDecodedVectorTile(probeZ, tx, ty);
-            if (!raw) continue;
-            try {
-              const vt = new VectorTile(new PbfReader(new Uint8Array(raw)));
-              const pl = vt.layers.place;
-              if (!pl) continue;
-              for (let i = 0; i < pl.length; i++) {
-                const f = pl.feature(i);
-                const name = extractMvtFeatureName(f.properties as Record<string, unknown>);
-                if (!name) continue;
-                const fFold = foldGermanUmlauts(name);
-                if (fFold === cityNorm || fFold.includes(cityNorm)) {
-                  const pt = f.loadGeometry()[0]?.[0];
-                  if (pt) {
-                    const geo = tileXYToLonLat(probeZ, tx, ty, pt.x, pt.y, f.extent);
-                    anchors.push({ pt: { lat: geo.lat, lon: geo.lon }, cityName: name });
-                    break;
-                  }
-                }
-              }
-            } catch {
-              // Ignore malformed tile
-            }
-            if (anchors.length >= 2) break;
-          }
+    if (anchors.length === 0) {
+      for (const p of localCities) {
+        const pFold = foldGermanUmlauts(p.nameLower);
+        if (pFold.includes(cityNorm) || cityNorm.includes(pFold)) {
+          anchors.push({ pt: { lat: p.lat, lon: p.lon }, cityName: p.name, exact: false });
           if (anchors.length >= 2) break;
         }
       }
     }
+
+    // If requested city wasn't in pre-indexed places, probe z9 -> z8 -> z7 place tiles sorted nearest-first
+    if (anchors.length === 0 && summary.hasVectorArchive) {
+      const vecArchive = summary.archives.find((a) => a.tileType === 'mvt' || a.tileType === 'mlt');
+      if (vecArchive) {
+        const probeZooms = Array.from(
+          new Set(
+            [9, 8, 7].map((z) => Math.min(vecArchive.maxZoom, Math.max(vecArchive.minZoom, z)))
+          )
+        );
+        for (const probeZ of probeZooms) {
+          const nw = lonLatToTile(vecArchive.bounds[0], vecArchive.bounds[3], probeZ);
+          const se = lonLatToTile(vecArchive.bounds[2], vecArchive.bounds[1], probeZ);
+          const refPt = near ?? {
+            lat: (vecArchive.bounds[1] + vecArchive.bounds[3]) / 2,
+            lon: (vecArchive.bounds[0] + vecArchive.bounds[2]) / 2,
+          };
+          const refTile = lonLatToTile(refPt.lon, refPt.lat, probeZ);
+          const tileList: { tx: number; ty: number; d2: number }[] = [];
+          const xMin = Math.min(nw.x, se.x);
+          const xMax = Math.max(nw.x, se.x);
+          const yMin = Math.min(nw.y, se.y);
+          const yMax = Math.max(nw.y, se.y);
+          for (let tx = xMin; tx <= xMax; tx++) {
+            for (let ty = yMin; ty <= yMax; ty++) {
+              const dx = tx - refTile.x;
+              const dy = ty - refTile.y;
+              tileList.push({ tx, ty, d2: dx * dx + dy * dy });
+            }
+          }
+          tileList.sort((a, b) => a.d2 - b.d2);
+
+          const maxProbeTiles = probeZ >= 9 ? 64 : 110;
+          for (const { tx, ty } of tileList.slice(0, maxProbeTiles)) {
+            const raw = await getLocalDecodedVectorTile(probeZ, tx, ty);
+            if (!raw) continue;
+            try {
+              const vt = new VectorTile(new PbfReader(new Uint8Array(raw)));
+              const pl = vt.layers.place ?? vt.layers.places;
+              if (!pl) continue;
+              for (let i = 0; i < pl.length; i++) {
+                const f = pl.feature(i);
+                const props = f.properties as Record<string, unknown>;
+                const name = extractMvtFeatureName(props);
+                if (!name) continue;
+                const fFold = foldGermanUmlauts(name);
+                const isExact = fFold === cityNorm;
+                const isPartial = isExact || fFold.includes(cityNorm);
+                if (!isPartial) continue;
+                const pt = f.loadGeometry()[0]?.[0];
+                if (!pt) continue;
+                const geo = tileXYToLonLat(probeZ, tx, ty, pt.x, pt.y, f.extent);
+                anchors.push({ pt: { lat: geo.lat, lon: geo.lon }, cityName: name, exact: isExact });
+                if (isExact) break;
+              }
+            } catch {
+              // Ignore malformed tile
+            }
+            if (anchors.some((a) => a.exact) || anchors.length >= 2) break;
+          }
+          if (anchors.some((a) => a.exact) || anchors.length > 0) break;
+        }
+      }
+    }
+
+    // Never substitute `near` (e.g. Neuss) as `parsed.city` (e.g. Dormagen) when the requested city is unresolved
+    if (anchors.length === 0) {
+      return {
+        results: [],
+        tileHasHouseNumberLayer: false,
+        tileHouseNumbersSeen: 0,
+        matchedExactHouseNumber: false,
+        usedStreetFallback: false,
+      };
+    }
+  } else if (near) {
+    anchors.push({ pt: near, exact: true });
   }
 
-  if (near) {
-    anchors.push({ pt: near, cityName: parsed.city });
-  }
   if (anchors.length === 0) {
     return {
       results: [],
@@ -818,6 +909,8 @@ async function searchLocalPmtilesOnDemand(
       usedStreetFallback: false,
     };
   }
+
+  anchors.sort((a, b) => Number(b.exact) - Number(a.exact));
 
   const streetNorm = normalizeQuery(parsed.streetOnly);
   const queryHouseNorm = parsed.houseNumber ? parsed.houseNumber.toLowerCase().trim() : '';
@@ -838,9 +931,9 @@ async function searchLocalPmtilesOnDemand(
   const houseCandidates: Array<{ num: string; lat: number; lon: number; street?: string }> = [];
   const seenTiles = new Set<string>();
 
-  for (const anchor of anchors.slice(0, 2)) {
+  for (const anchor of anchors.slice(0, 1)) {
     const centerTile = lonLatToTile(anchor.pt.lon, anchor.pt.lat, detailZ);
-    const radius = detailZ >= 14 ? 1 : 0; // 3x3 at z14 covers ~4.5km x 4.5km around city/car
+    const radius = detailZ >= 14 ? 2 : 1; // 5x5 at z14 covers ~7.5km x 7.5km across resolved city districts
     for (let dx = -radius; dx <= radius; dx++) {
       for (let dy = -radius; dy <= radius; dy++) {
         const key = `${detailZ}/${centerTile.x + dx}/${centerTile.y + dy}`;
@@ -857,7 +950,7 @@ async function searchLocalPmtilesOnDemand(
           continue;
         }
 
-        const trName = vt.layers.transportation_name;
+        const trName = vt.layers.transportation_name ?? vt.layers.roads;
         if (trName) {
           for (let i = 0; i < trName.length; i++) {
             const f = trName.feature(i);

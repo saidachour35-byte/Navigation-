@@ -49,7 +49,7 @@ interface SearchDrawerProps {
   near: GeoPoint | null;
   isOnline?: boolean;
   externalQuery?: string;
-  onSelectPlace: (place: PlaceResult) => void;
+  onSelectPlace: (place: PlaceResult, rawQuery?: string) => void;
   onStartVoiceSearch?: () => void;
   voiceListening?: boolean;
 }
@@ -695,7 +695,7 @@ export function SearchDrawer({
                           type="button"
                           onClick={() => {
                             addRecentDestination(place);
-                            onSelectPlace(place);
+                            onSelectPlace(place, query.trim() || undefined);
                             onClose();
                           }}
                           className="flex-1 min-w-0 text-start p-3 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-3 group"

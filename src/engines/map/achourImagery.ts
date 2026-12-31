@@ -220,6 +220,7 @@ export interface AchourStyleOptions {
   offlineVectorMinZoom?: number;
   offlineVectorMaxZoom?: number;
   offlineVectorSchema?: 'openmaptiles' | 'protomaps' | 'unknown';
+  hasOfflineVector?: boolean;
   hasOfflineAerial?: boolean;
   hasOfflineDem?: boolean;
   tileCacheBust?: number | string;
@@ -244,7 +245,12 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const useTerrain = opts.show3DTerrain && opts.qualityTier !== 'lite';
   const useProtomaps = opts.offlineVectorSchema === 'protomaps';
   const maxAerialZoom = opts.qualityTier === 'lite' ? 18 : 19;
-  const maxVectorZoom = Math.max(14, opts.offlineVectorMaxZoom ?? 14);
+  const maxVectorZoom =
+    opts.hasOfflineVector &&
+    typeof opts.offlineVectorMaxZoom === 'number' &&
+    Number.isFinite(opts.offlineVectorMaxZoom)
+      ? Math.max(8, Math.min(16, opts.offlineVectorMaxZoom))
+      : Math.max(14, opts.offlineVectorMaxZoom ?? 14);
   const bustQuery = opts.tileCacheBust !== undefined ? `?v=${encodeURIComponent(String(opts.tileCacheBust))}` : '';
 
   // Clean high-contrast base canvas revealed seamlessly wherever aerial tiles are absent
@@ -329,7 +335,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       filter: useProtomaps
         ? ['in', ['get', 'kind'], ['literal', ['residential', 'commercial', 'industrial', 'retail']]]
         : ['in', ['get', 'class'], ['literal', ['residential', 'commercial', 'industrial', 'retail', 'suburb']]],
-      minzoom: 11.5,
+      minzoom: 10.5,
       paint: {
         'fill-color': isNight
           ? [
@@ -347,14 +353,14 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
               'match',
               ['get', useProtomaps ? 'kind' : 'class'],
               'industrial',
-              '#d4d8dd',
+              '#cfd4da',
               'commercial',
-              '#e0dcd6',
+              '#dcd8d0',
               'retail',
-              '#e5ddd5',
-              '#dde0dd',
+              '#e3dad1',
+              '#d7dbd6',
             ],
-        'fill-opacity': 0.72,
+        'fill-opacity': 0.78,
       },
     },
     {
@@ -522,8 +528,12 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const isBridgeExpr: maplibregl.ExpressionSpecification = useProtomaps
     ? ['==', ['get', 'is_bridge'], true]
     : ['==', ['get', 'brunnel'], 'bridge'];
-  const minorClasses = useProtomaps ? ['minor_road', 'path', 'other'] : ['minor', 'service', 'track'];
-  const majorClasses = useProtomaps ? ['major_road'] : ['primary', 'secondary', 'tertiary', 'trunk'];
+  const minorClasses = useProtomaps
+    ? ['minor_road', 'path', 'other']
+    : ['minor', 'service', 'track', 'street', 'residential', 'living_street', 'pedestrian'];
+  const majorClasses = useProtomaps
+    ? ['major_road']
+    : ['primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link', 'trunk', 'trunk_link'];
   const motorwayClasses = useProtomaps ? ['highway'] : ['motorway', 'motorway_link'];
 
   // Clean casing-free Achour vector roads aligned strictly to GPS/aerial (Online & Offline)

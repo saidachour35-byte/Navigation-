@@ -254,7 +254,7 @@ function ensure3DBuildingsLayer(
               [
                 'interpolate',
                 ['linear'],
-                ['coalesce', ['get', 'render_height'], 8],
+                ['coalesce', ['get', 'render_height'], ['get', 'height'], 8],
                 0,
                 '#304769',
                 12,
@@ -272,7 +272,7 @@ function ensure3DBuildingsLayer(
               [
                 'interpolate',
                 ['linear'],
-                ['coalesce', ['get', 'render_height'], 8],
+                ['coalesce', ['get', 'render_height'], ['get', 'height'], 8],
                 0,
                 '#e0cfb7',
                 12,
@@ -1197,6 +1197,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
     const detailedBuildingsActiveRef = useRef<boolean>(false);
     const styleKeyRef = useRef<string>('');
     const lastPmtilesVersionRef = useRef<number>(-1);
+    const pendingPmtilesReloadRef = useRef<boolean>(false);
     const [pmtilesTick, setPmtilesTick] = useState(0);
     const manualZoomRef = useRef<number | null>(null);
     const isUserZoomingRef = useRef<boolean>(false);
@@ -1435,12 +1436,14 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         offlineVectorMinZoom: pmtilesSummary.minZoom,
         offlineVectorMaxZoom: pmtilesSummary.maxZoom,
         offlineVectorSchema: pmtilesSummary.vectorSchema,
+        hasOfflineVector: pmtilesSummary.hasVectorArchive,
         hasOfflineAerial: pmtilesSummary.hasRasterAerial,
         hasOfflineDem: pmtilesSummary.hasRasterDem,
         tileCacheBust: pmtilesSummary.version,
       });
       styleKeyRef.current = makeStyleKey(effectiveTheme, mapPrefs, qualityTier, pmtilesSummary);
       lastPmtilesVersionRef.current = pmtilesSummary.version;
+      pendingPmtilesReloadRef.current = false;
       const registeredProtocols = getRegisteredProtocolNames();
       console.info('[LOG 1] Protocols registered BEFORE MapLibre Map:', {
         achourOffline: registeredProtocols.includes('achour-offline'),
@@ -1571,6 +1574,34 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
             // Style may not yet be ready
           }
         }
+        const pmNow = getLocalPmtilesSummary();
+        if (pendingPmtilesReloadRef.current || lastPmtilesVersionRef.current !== pmNow.version) {
+          lastPmtilesVersionRef.current = pmNow.version;
+          pendingPmtilesReloadRef.current = false;
+          const bust = `?v=${pmNow.version}`;
+          try {
+            const vecSrc = map.getSource('achour_vec') as
+              | (maplibregl.VectorTileSource & { minzoom?: number; maxzoom?: number })
+              | undefined;
+            if (vecSrc && typeof vecSrc.setTiles === 'function') {
+              vecSrc.minzoom = 0;
+              vecSrc.maxzoom = pmNow.hasVectorArchive
+                ? Math.max(8, Math.min(16, pmNow.maxZoom))
+                : Math.max(14, pmNow.maxZoom);
+              vecSrc.setTiles([`achour-offline://{z}/{x}/{y}.pbf${bust}`]);
+            }
+            const aerialSrc = map.getSource('aerial_primary') as maplibregl.RasterTileSource | undefined;
+            if (aerialSrc && typeof aerialSrc.setTiles === 'function') {
+              aerialSrc.setTiles([`achour-raster://aerial/{z}/{x}/{y}.jpg${bust}`]);
+            }
+            const demSrc = map.getSource('achour_dem') as maplibregl.RasterDEMTileSource | undefined;
+            if (demSrc && typeof demSrc.setTiles === 'function') {
+              demSrc.setTiles([`achour-raster://dem/{z}/{x}/{y}.png${bust}`]);
+            }
+          } catch {
+            // Keep existing style active without forcing full reload
+          }
+        }
         const activeRoute = r.find((item) => item.id === sId) ?? r[0] ?? null;
         worldLayerRef.current?.updateState({
           carPosition: cp,
@@ -1580,6 +1611,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
           isDark,
           visualStyle: mp.visualStyle,
           isOnline: isOnNow,
+          hasOfflineAerial: pmNow.hasRasterAerial,
           qualityTier: qt,
           show3DBuildings: mp.show3DBuildings,
           showEnvironment3D: mp.showEnvironment3D,
@@ -1743,13 +1775,24 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       const pmtilesChanged = lastPmtilesVersionRef.current !== pm.version;
 
       if (styleKeyRef.current === nextKey) {
-        if (pmtilesChanged && isStyleReady(map)) {
+        if (pmtilesChanged) {
+          if (!isStyleReady(map)) {
+            pendingPmtilesReloadRef.current = true;
+            return;
+          }
           lastPmtilesVersionRef.current = pm.version;
+          pendingPmtilesReloadRef.current = false;
           const bust = `?v=${pm.version}`;
           let reloadedInPlace = false;
           try {
-            const vecSrc = map.getSource('achour_vec') as maplibregl.VectorTileSource | undefined;
+            const vecSrc = map.getSource('achour_vec') as
+              | (maplibregl.VectorTileSource & { minzoom?: number; maxzoom?: number })
+              | undefined;
             if (vecSrc && typeof vecSrc.setTiles === 'function') {
+              vecSrc.minzoom = 0;
+              vecSrc.maxzoom = pm.hasVectorArchive
+                ? Math.max(8, Math.min(16, pm.maxZoom))
+                : Math.max(14, pm.maxZoom);
               vecSrc.setTiles([`achour-offline://{z}/{x}/{y}.pbf${bust}`]);
               reloadedInPlace = true;
             }
@@ -1764,7 +1807,10 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
           } catch {
             reloadedInPlace = false;
           }
-          if (reloadedInPlace) return;
+          if (reloadedInPlace) {
+            map.triggerRepaint();
+            return;
+          }
         } else {
           return;
         }
@@ -1772,6 +1818,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
 
       styleKeyRef.current = nextKey;
       lastPmtilesVersionRef.current = pm.version;
+      pendingPmtilesReloadRef.current = false;
 
       const nextStyle = buildAchourMapStyle({
         visualStyle: mapPrefs.visualStyle,
@@ -1782,6 +1829,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         offlineVectorMinZoom: pm.minZoom,
         offlineVectorMaxZoom: pm.maxZoom,
         offlineVectorSchema: pm.vectorSchema,
+        hasOfflineVector: pm.hasVectorArchive,
         hasOfflineAerial: pm.hasRasterAerial,
         hasOfflineDem: pm.hasRasterDem,
         tileCacheBust: pm.version,
@@ -1958,6 +2006,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         isDark,
         visualStyle: mapPrefs.visualStyle,
         isOnline,
+        hasOfflineAerial: getLocalPmtilesSummary().hasRasterAerial,
         qualityTier,
         show3DBuildings: mapPrefs.show3DBuildings,
         showEnvironment3D: mapPrefs.showEnvironment3D,
@@ -1975,6 +2024,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       effectiveTheme,
       mapPrefs.visualStyle,
       isOnline,
+      pmtilesTick,
       mapPrefs.show3DBuildings,
       mapPrefs.showEnvironment3D,
       mapPrefs.showAmbientTraffic,

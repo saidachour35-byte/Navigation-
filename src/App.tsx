@@ -222,6 +222,8 @@ export default function App() {
   const announcedStepRef = useRef<Map<string, Set<number>>>(new Map());
   const lastRerouteRef = useRef<number>(0);
   const routeOriginWasFallbackRef = useRef<boolean>(false);
+  const routeRequestSeqRef = useRef<number>(0);
+  const lastSelectedQueryRef = useRef<string | null>(null);
 
   // Voice Search state & refs
   const [voicePhase, setVoicePhase] = useState<VoiceSearchPhase>('idle');
@@ -478,8 +480,9 @@ export default function App() {
     async (
       dest: PlaceResult,
       explicitOrigin?: GeoPoint,
-      options?: { fitCamera?: boolean }
+      options?: { fitCamera?: boolean; searchQuery?: string }
     ): Promise<RouteOption | null> => {
+      const reqSeq = ++routeRequestSeqRef.current;
       const shouldFit = options?.fitCamera !== false;
       setRouteLoading(true);
       setRouteError(null);
@@ -490,6 +493,7 @@ export default function App() {
       let resolvedFromRealGps = hasRealOrigin;
       if (!origin) {
         const singleFix = await getSingleGpsFix(5000);
+        if (reqSeq !== routeRequestSeqRef.current) return null;
         if (singleFix) {
           origin = singleFix.position;
           resolvedFromRealGps = true;
@@ -499,15 +503,26 @@ export default function App() {
         }
       }
       if (!origin) {
-        setRouteLoading(false);
-        setRouteError(t.gpsUnavailable);
-        setGps((prev) => ({
-          ...prev,
-          permissionError: t.gpsUnavailable,
-        }));
+        if (reqSeq === routeRequestSeqRef.current) {
+          setRouteLoading(false);
+          setRouteError(t.gpsUnavailable);
+          setGps((prev) => ({
+            ...prev,
+            permissionError: t.gpsUnavailable,
+          }));
+        }
         return null;
       }
       routeOriginWasFallbackRef.current = !resolvedFromRealGps;
+
+      if (import.meta.env.DEV) {
+        console.info('[Routing] Dispatching destination:', {
+          query: options?.searchQuery ?? lastSelectedQueryRef.current ?? dest.name,
+          matchedName: dest.name,
+          city: dest.city ?? null,
+          coords: [dest.lon, dest.lat],
+        });
+      }
 
       try {
         const res = await computeRoutes({
@@ -516,6 +531,7 @@ export default function App() {
           preferences: settings.routing,
           preferOffline: !isOnline,
         });
+        if (reqSeq !== routeRequestSeqRef.current) return null;
         setRoutes(res.routes);
         setSelectedRouteId(res.routes[0]?.id ?? null);
         setLiveRouteSegmentIndex(0);
@@ -550,12 +566,15 @@ export default function App() {
         }
         return null;
       } catch {
+        if (reqSeq !== routeRequestSeqRef.current) return null;
         setRoutes([]);
         setSelectedRouteId(null);
         setRouteError(t.routeError);
         return null;
       } finally {
-        setRouteLoading(false);
+        if (reqSeq === routeRequestSeqRef.current) {
+          setRouteLoading(false);
+        }
       }
     },
     [gps.position, standbyPosition, settings.routing, isOnline, t.routeError, t.gpsUnavailable]
@@ -837,15 +856,19 @@ export default function App() {
   ]);
 
   const handleSelectPlace = useCallback(
-    (place: PlaceResult) => {
+    (place: PlaceResult, rawQuery?: string) => {
       unlockAudioPlayback();
+      const trimmedQuery = rawQuery?.trim() || null;
+      lastSelectedQueryRef.current = trimmedQuery;
+      setRoutes([]);
+      setSelectedRouteId(null);
       setSelectedPlace(place);
       setFollowCar(false);
       setIsNavigating(false);
       setHasArrived(false);
       mapRef.current?.flyTo([place.lon, place.lat], 16.0, settings.map.defaultPitch);
       if (gps.position) {
-        void calculateRouteTo(place);
+        void calculateRouteTo(place, undefined, { searchQuery: trimmedQuery ?? undefined });
       } else {
         void handleLocateMe();
         setRouteError(t.gpsLocating);
@@ -883,6 +906,9 @@ export default function App() {
         lon: pt.lon,
         source: isOnline ? 'online' : 'offline',
       };
+      lastSelectedQueryRef.current = null;
+      setRoutes([]);
+      setSelectedRouteId(null);
       setSelectedPlace(dropped);
       setHasArrived(false);
       void calculateRouteTo(dropped);
@@ -1091,6 +1117,8 @@ export default function App() {
   ]);
 
   const stopNavigation = useCallback(() => {
+    routeRequestSeqRef.current += 1;
+    lastSelectedQueryRef.current = null;
     setIsNavigating(false);
     setFollowCar(false);
     setHasArrived(false);

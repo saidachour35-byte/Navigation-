@@ -63,6 +63,7 @@ export interface World3DLayerState {
   isDark: boolean;
   visualStyle: MapVisualStyleId;
   isOnline: boolean;
+  hasOfflineAerial: boolean;
   qualityTier: ResolvedQualityTier;
   show3DBuildings: boolean;
   showEnvironment3D: boolean;
@@ -286,6 +287,7 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
     isDark: false,
     visualStyle: 'photorealistic',
     isOnline: true,
+    hasOfflineAerial: false,
     qualityTier: 'balanced',
     show3DBuildings: true,
     showEnvironment3D: true,
@@ -322,6 +324,7 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
       next.isDark !== prev.isDark ||
       next.visualStyle !== prev.visualStyle ||
       next.isOnline !== prev.isOnline ||
+      next.hasOfflineAerial !== prev.hasOfflineAerial ||
       next.qualityTier !== prev.qualityTier ||
       next.show3DBuildings !== prev.show3DBuildings;
     const buildingsChanged = next.osmBuildings !== prev.osmBuildings;
@@ -808,10 +811,12 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
     show3DBuildings: boolean,
     nowMs: number
   ): void {
+    const hasAerialImagery = this.state.isOnline || this.state.hasOfflineAerial;
     const isPhotorealisticAerial =
-      this.state.visualStyle === 'photorealistic' || this.state.visualStyle === 'night-vision';
+      hasAerialImagery &&
+      (this.state.visualStyle === 'photorealistic' || this.state.visualStyle === 'night-vision');
 
-    // At close street/house zoom in photorealistic aerial mode, keep real aerial roofs completely unobstructed
+    // At close street/house zoom in photorealistic aerial mode (when aerial tiles actually exist), keep roofs unobstructed
     if (isPhotorealisticAerial && zoom >= 16.4) {
       if (this.buildingsGpuMesh) {
         this.disposeMesh(gl, this.buildingsGpuMesh);
@@ -1029,10 +1034,12 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
       );
     }
 
-    // 0b. Detailed Architectural OSM 3D Buildings (smoothly fades out before close aerial house zoom)
+    // 0b. Detailed Architectural OSM 3D Buildings (fades out at close zoom only when aerial imagery is present)
     if (this.buildingsGpuMesh && this.buildingsBatch) {
+      const hasAerialImagery = this.state.isOnline || this.state.hasOfflineAerial;
       const isPhotorealisticAerial =
-        this.state.visualStyle === 'photorealistic' || this.state.visualStyle === 'night-vision';
+        hasAerialImagery &&
+        (this.state.visualStyle === 'photorealistic' || this.state.visualStyle === 'night-vision');
       const buildingAlpha = isPhotorealisticAerial
         ? zoom <= 15.6
           ? 0.88

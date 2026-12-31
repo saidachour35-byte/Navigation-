@@ -428,7 +428,10 @@ export function extractVectorTileBuildings(
 ): OsmBuildingFeature[] {
   try {
     if (!map.getSource('achour_vec')) return [];
-    const features = map.querySourceFeatures('achour_vec', { sourceLayer: 'building' });
+    let features = map.querySourceFeatures('achour_vec', { sourceLayer: 'building' });
+    if (features.length === 0) {
+      features = map.querySourceFeatures('achour_vec', { sourceLayer: 'buildings' });
+    }
     const out: OsmBuildingFeature[] = [];
     const seenCoords = new Set<string>();
 
@@ -468,8 +471,18 @@ export function extractVectorTileBuildings(
 
       const props = (f.properties ?? {}) as Record<string, unknown>;
       if (props.hide_3d === 'yes' || props.hide_3d === true) continue;
-      const rawH = typeof props.render_height === 'number' ? props.render_height : null;
-      const rawMinH = typeof props.render_min_height === 'number' ? props.render_min_height : 0;
+      const rawH =
+        typeof props.render_height === 'number'
+          ? props.render_height
+          : typeof props.height === 'number'
+            ? props.height
+            : null;
+      const rawMinH =
+        typeof props.render_min_height === 'number'
+          ? props.render_min_height
+          : typeof props.min_height === 'number'
+            ? props.min_height
+            : 0;
       // Never spawn detached floating upper sub-parts hovering above rooftops
       if (rawMinH > 0.5) continue;
       const hasTileH = rawH !== null && rawH > 0;

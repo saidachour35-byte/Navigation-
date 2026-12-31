@@ -216,6 +216,11 @@ export interface AchourStyleOptions {
   qualityTier: ResolvedQualityTier;
   show3DBuildings: boolean;
   show3DTerrain: boolean;
+  offlineVectorMinZoom?: number;
+  offlineVectorMaxZoom?: number;
+  offlineVectorSchema?: 'openmaptiles' | 'protomaps' | 'unknown';
+  hasOfflineAerial?: boolean;
+  hasOfflineDem?: boolean;
 }
 
 /**
@@ -235,12 +240,16 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const showAerial =
     opts.visualStyle === 'photorealistic' || opts.visualStyle === 'hybrid-3d' || opts.visualStyle === 'night-vision';
   const isHybrid = opts.visualStyle === 'hybrid-3d';
-  const useTerrain = opts.show3DTerrain && opts.qualityTier !== 'lite';
+  const isOffline = !opts.isOnline;
+  const hasOfflineAerial = opts.isOnline || opts.hasOfflineAerial === true;
+  const hasOfflineDem = opts.isOnline || opts.hasOfflineDem === true;
+  const useOfflineAerial = showAerial && isOffline && hasOfflineAerial;
+  const useTerrain = opts.show3DTerrain && opts.qualityTier !== 'lite' && hasOfflineDem;
+  const useProtomaps = isOffline && opts.offlineVectorSchema === 'protomaps';
   const maxAerialZoom = opts.qualityTier === 'lite' ? 18 : 19;
 
   // Crisp navigation styling: when offline without aerial orthophotos, provide a clean,
   // high-contrast palette (warm daylight terrain + bright white streets / amber Autobahns; deep navy cockpit at night)
-  const isOffline = !opts.isOnline;
   const bg = isNight
     ? '#0f172a'
     : isOffline
@@ -298,8 +307,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
     : {
         type: 'vector',
         tiles: ['achour-offline://{z}/{x}/{y}.pbf'],
-        minzoom: 5,
-        maxzoom: 14,
+        minzoom: opts.offlineVectorMinZoom ?? 5,
+        maxzoom: opts.offlineVectorMaxZoom ?? 14,
         sparse: true,
       };
 
@@ -329,7 +338,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         maxzoom: Math.min(primaryOnlineAerial.maxzoom, maxAerialZoom),
         attribution: primaryOnlineAerial.attribution,
       };
-    } else {
+    } else if (useOfflineAerial) {
       sources.aerial_offline = {
         type: 'raster',
         tiles: ['achour-raster://aerial/{z}/{x}/{y}.jpg'],
@@ -366,23 +375,13 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
           'raster-resampling': 'linear',
         },
       });
-    } else {
+    } else if (useOfflineAerial) {
       layers.push({
         id: 'achour-aerial-offline',
         type: 'raster',
         source: 'aerial_offline',
         paint: {
-          'raster-opacity': [
-            'interpolate',
-            ['linear'],
-            ['zoom'],
-            15.0,
-            aerialOpacity,
-            16.8,
-            aerialOpacity * 0.5,
-            18.2,
-            0.0,
-          ],
+          'raster-opacity': aerialOpacity,
           'raster-saturation': aerialSaturation,
           'raster-contrast': aerialContrast,
           'raster-brightness-min': aerialBrightnessMin,
@@ -426,12 +425,34 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         type: 'fill',
         source: 'achour_vec',
         'source-layer': 'landuse',
-        filter: ['in', ['get', 'class'], ['literal', ['residential', 'commercial', 'industrial', 'retail', 'suburb']]],
+        filter: useProtomaps
+          ? ['in', ['get', 'kind'], ['literal', ['residential', 'commercial', 'industrial', 'retail']]]
+          : ['in', ['get', 'class'], ['literal', ['residential', 'commercial', 'industrial', 'retail', 'suburb']]],
         minzoom: 12,
         paint: {
           'fill-color': isNight
-            ? ['match', ['get', 'class'], 'industrial', '#182438', 'commercial', '#1c2b42', 'retail', '#212d45', '#152236']
-            : ['match', ['get', 'class'], 'industrial', '#d4d8dd', 'commercial', '#e0dcd6', 'retail', '#e5ddd5', '#dde0dd'],
+            ? [
+                'match',
+                ['get', useProtomaps ? 'kind' : 'class'],
+                'industrial',
+                '#182438',
+                'commercial',
+                '#1c2b42',
+                'retail',
+                '#212d45',
+                '#152236',
+              ]
+            : [
+                'match',
+                ['get', useProtomaps ? 'kind' : 'class'],
+                'industrial',
+                '#d4d8dd',
+                'commercial',
+                '#e0dcd6',
+                'retail',
+                '#e5ddd5',
+                '#dde0dd',
+              ],
           'fill-opacity': opts.isOnline ? 0.56 : 0.72,
         },
       },
@@ -439,7 +460,16 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         id: 'achour-landcover-park',
         type: 'fill',
         source: 'achour_vec',
-        'source-layer': 'park',
+        'source-layer': useProtomaps ? 'landuse' : 'park',
+        ...(useProtomaps
+          ? {
+              filter: [
+                'in',
+                ['get', 'kind'],
+                ['literal', ['park', 'nature_reserve', 'national_park', 'garden', 'golf_course']],
+              ] as maplibregl.FilterSpecification,
+            }
+          : {}),
         paint: {
           'fill-color': isNight ? '#1b4b3b' : '#3f7d4b',
           'fill-opacity': opts.isOnline ? 0.42 : 0.56,
@@ -449,8 +479,10 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         id: 'achour-landcover-wood',
         type: 'fill',
         source: 'achour_vec',
-        'source-layer': 'landcover',
-        filter: ['in', ['get', 'class'], ['literal', ['wood', 'forest', 'grass']]],
+        'source-layer': useProtomaps ? 'landuse' : 'landcover',
+        filter: useProtomaps
+          ? ['in', ['get', 'kind'], ['literal', ['forest', 'wood', 'grass', 'meadow', 'farmland']]]
+          : ['in', ['get', 'class'], ['literal', ['wood', 'forest', 'grass']]],
         paint: {
           'fill-color': isNight ? '#174032' : '#366f42',
           'fill-opacity': opts.isOnline ? 0.36 : 0.5,
@@ -467,6 +499,11 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       type: 'fill',
       source: 'achour_vec',
       'source-layer': 'water',
+      ...(useProtomaps
+        ? {
+            filter: ['in', ['geometry-type'], ['literal', ['Polygon', 'MultiPolygon']]] as maplibregl.FilterSpecification,
+          }
+        : {}),
       paint: {
         'fill-color': isNight ? '#0e2842' : '#1b4f6e',
         'fill-opacity': !opts.isOnline
@@ -482,7 +519,12 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-waterway-line',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'waterway',
+      'source-layer': useProtomaps ? 'water' : 'waterway',
+      ...(useProtomaps
+        ? {
+            filter: ['in', ['geometry-type'], ['literal', ['LineString', 'MultiLineString']]] as maplibregl.FilterSpecification,
+          }
+        : {}),
       minzoom: 10,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
@@ -492,11 +534,11 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
           ['linear'],
           ['zoom'],
           10,
-          ['match', ['get', 'class'], 'river', 1.8, 'canal', 1.2, 0.7],
+          ['match', ['get', useProtomaps ? 'kind' : 'class'], 'river', 1.8, 'canal', 1.2, 0.7],
           15,
-          ['match', ['get', 'class'], 'river', 6.0, 'canal', 3.8, 1.8],
+          ['match', ['get', useProtomaps ? 'kind' : 'class'], 'river', 6.0, 'canal', 3.8, 1.8],
           19,
-          ['match', ['get', 'class'], 'river', 11.5, 'canal', 7.0, 3.2],
+          ['match', ['get', useProtomaps ? 'kind' : 'class'], 'river', 11.5, 'canal', 7.0, 3.2],
         ],
         'line-opacity': !opts.isOnline ? 0.78 : isHybrid ? 0.6 : isNight ? 0.4 : 0.28,
       },
@@ -508,6 +550,11 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       type: 'line',
       source: 'achour_vec',
       'source-layer': 'water',
+      ...(useProtomaps
+        ? {
+            filter: ['in', ['geometry-type'], ['literal', ['Polygon', 'MultiPolygon']]] as maplibregl.FilterSpecification,
+          }
+        : {}),
       minzoom: 10,
       paint: {
         'line-color': isNight ? '#1f4f78' : '#2e6c91',
@@ -530,17 +577,33 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   }
 
   // Crisp vector roads, casings, lane centerlines, bridges & tunnels aligned strictly to GPS/aerial
+  const roadSourceLayer = useProtomaps ? 'roads' : 'transportation';
+  const roadNameSourceLayer = useProtomaps ? 'roads' : 'transportation_name';
+  const roadClassExpr: maplibregl.ExpressionSpecification = ['get', useProtomaps ? 'kind' : 'class'];
+  const notTunnelExpr: maplibregl.ExpressionSpecification = useProtomaps
+    ? ['!=', ['get', 'is_tunnel'], true]
+    : ['!=', ['get', 'brunnel'], 'tunnel'];
+  const isTunnelExpr: maplibregl.ExpressionSpecification = useProtomaps
+    ? ['==', ['get', 'is_tunnel'], true]
+    : ['==', ['get', 'brunnel'], 'tunnel'];
+  const isBridgeExpr: maplibregl.ExpressionSpecification = useProtomaps
+    ? ['==', ['get', 'is_bridge'], true]
+    : ['==', ['get', 'brunnel'], 'bridge'];
+  const minorClasses = useProtomaps ? ['minor_road', 'path', 'other'] : ['minor', 'service', 'track'];
+  const majorClasses = useProtomaps ? ['major_road'] : ['primary', 'secondary', 'tertiary', 'trunk'];
+  const motorwayClasses = useProtomaps ? ['highway'] : ['motorway', 'motorway_link'];
+
   layers.push(
     {
       id: 'achour-road-minor-casing',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['all', ['!=', ['get', 'brunnel'], 'tunnel'], ['in', ['get', 'class'], ['literal', ['minor', 'service', 'track']]]],
+      'source-layer': roadSourceLayer,
+      filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', minorClasses]]],
       minzoom: opts.isOnline ? 13 : 11.5,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
-        'line-color': isNight ? '#475569' : '#94a3b8',
+        'line-color': roadMinorCasing,
         'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 1.2, 13, 1.8, 16, 7, 18, 14, 19.6, 20],
         'line-opacity': !opts.isOnline || isHybrid
           ? 0.72
@@ -551,8 +614,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-road-minor',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['all', ['!=', ['get', 'brunnel'], 'tunnel'], ['in', ['get', 'class'], ['literal', ['minor', 'service', 'track']]]],
+      'source-layer': roadSourceLayer,
+      filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', minorClasses]]],
       minzoom: opts.isOnline ? 13 : 11.5,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
@@ -567,12 +630,12 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-road-major-casing',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['all', ['!=', ['get', 'brunnel'], 'tunnel'], ['in', ['get', 'class'], ['literal', ['primary', 'secondary', 'tertiary', 'trunk']]]],
+      'source-layer': roadSourceLayer,
+      filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', majorClasses]]],
       minzoom: 9,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
-        'line-color': isNight ? '#64748b' : '#e2e8f0',
+        'line-color': roadMajorCasing,
         'line-width': ['interpolate', ['linear'], ['zoom'], 9, 2.2, 14, 7.5, 16, 13, 18, 24, 19.6, 33],
         'line-opacity': !opts.isOnline || isHybrid
           ? 0.88
@@ -583,8 +646,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-road-major',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['all', ['!=', ['get', 'brunnel'], 'tunnel'], ['in', ['get', 'class'], ['literal', ['primary', 'secondary', 'tertiary', 'trunk']]]],
+      'source-layer': roadSourceLayer,
+      filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', majorClasses]]],
       minzoom: 9,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
@@ -599,8 +662,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-motorway-casing',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['all', ['!=', ['get', 'brunnel'], 'tunnel'], ['in', ['get', 'class'], ['literal', ['motorway', 'motorway_link']]]],
+      'source-layer': roadSourceLayer,
+      filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', motorwayClasses]]],
       minzoom: 5,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
@@ -613,8 +676,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-motorway-core',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['all', ['!=', ['get', 'brunnel'], 'tunnel'], ['in', ['get', 'class'], ['literal', ['motorway', 'motorway_link']]]],
+      'source-layer': roadSourceLayer,
+      filter: ['all', notTunnelExpr, ['in', roadClassExpr, ['literal', motorwayClasses]]],
       minzoom: 5,
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
@@ -628,8 +691,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-tunnel-casing',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['==', ['get', 'brunnel'], 'tunnel'],
+      'source-layer': roadSourceLayer,
+      filter: isTunnelExpr,
       minzoom: 11.5,
       layout: { 'line-join': 'round', 'line-cap': 'butt' },
       paint: {
@@ -643,8 +706,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-tunnel-core',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['==', ['get', 'brunnel'], 'tunnel'],
+      'source-layer': roadSourceLayer,
+      filter: isTunnelExpr,
       minzoom: 11.5,
       layout: { 'line-join': 'round', 'line-cap': 'butt' },
       paint: {
@@ -658,8 +721,10 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-motorway-lanes',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['==', ['get', 'class'], 'motorway'],
+      'source-layer': roadSourceLayer,
+      filter: useProtomaps
+        ? ['==', ['get', 'kind'], 'highway']
+        : ['==', ['get', 'class'], 'motorway'],
       minzoom: 14.5,
       layout: { 'line-join': 'round', 'line-cap': 'butt' },
       paint: {
@@ -674,8 +739,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-bridge-casing',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['==', ['get', 'brunnel'], 'bridge'],
+      'source-layer': roadSourceLayer,
+      filter: isBridgeExpr,
       minzoom: 12,
       layout: { 'line-join': 'round', 'line-cap': 'butt' },
       paint: {
@@ -688,8 +753,8 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-bridge-deck',
       type: 'line',
       source: 'achour_vec',
-      'source-layer': 'transportation',
-      filter: ['==', ['get', 'brunnel'], 'bridge'],
+      'source-layer': roadSourceLayer,
+      filter: isBridgeExpr,
       minzoom: 12,
       layout: { 'line-join': 'round', 'line-cap': 'butt' },
       paint: {
@@ -701,11 +766,19 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   );
 
   // Crisp architectural building footprints + height-graded 3D extrusions
+  const buildingSourceLayer = useProtomaps ? 'buildings' : 'building';
+  const buildingHeightExpr: maplibregl.ExpressionSpecification = useProtomaps
+    ? ['coalesce', ['get', 'render_height'], ['get', 'height'], 8]
+    : ['coalesce', ['get', 'render_height'], 8];
+  const buildingBaseExpr: maplibregl.ExpressionSpecification = useProtomaps
+    ? ['coalesce', ['get', 'render_min_height'], ['get', 'min_height'], 0]
+    : ['coalesce', ['get', 'render_min_height'], 0];
+
   layers.push({
     id: 'achour-buildings-outline',
     type: 'line',
     source: 'achour_vec',
-    'source-layer': 'building',
+    'source-layer': buildingSourceLayer,
     minzoom: 14.5,
     paint: {
       'line-color': isNight ? '#64748b' : '#475569',
@@ -720,7 +793,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-3d-buildings',
       type: 'fill-extrusion',
       source: 'achour_vec',
-      'source-layer': 'building',
+      'source-layer': buildingSourceLayer,
       minzoom: 13.4,
       paint: {
         'fill-extrusion-color': [
@@ -730,7 +803,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
           [
             'interpolate',
             ['linear'],
-            ['coalesce', ['get', 'render_height'], 8],
+            buildingHeightExpr,
             0,
             isNight ? buildingColorNight : buildingColorDay,
             12,
@@ -748,9 +821,9 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
           13.4,
           0,
           14.0,
-          ['coalesce', ['get', 'render_height'], 8],
+          buildingHeightExpr,
         ],
-        'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+        'fill-extrusion-base': buildingBaseExpr,
         'fill-extrusion-opacity': photorealisticAerial
           ? [
               'interpolate',
@@ -772,7 +845,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-buildings-flat',
       type: 'fill',
       source: 'achour_vec',
-      'source-layer': 'building',
+      'source-layer': buildingSourceLayer,
       minzoom: 14,
       paint: {
         'fill-color': isNight ? '#1e2f45' : '#cbd5e1',
@@ -782,27 +855,33 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   }
 
   // Crisp street, motorway ref & city labels (real OSM names) with verified glyphs & strong halos
-  layers.push(
-    {
-      id: 'achour-road-labels',
-      type: 'symbol',
-      source: 'achour_vec',
-      'source-layer': 'transportation_name',
-      minzoom: 12.5,
-      layout: {
-        'symbol-placement': 'line',
-        'text-font': ['Noto Sans Regular'],
-        'text-field': ['coalesce', ['get', 'name:latin'], ['get', 'name']],
-        'text-size': ['interpolate', ['linear'], ['zoom'], 12.5, 10.5, 16, 13, 19.6, 15],
-        'text-max-angle': 32,
-      },
-      paint: {
-        'text-color': isNight ? '#f8fafc' : '#0f172a',
-        'text-halo-color': isNight ? 'rgba(9, 17, 30, 0.92)' : 'rgba(255, 255, 255, 0.94)',
-        'text-halo-width': 2.1,
-      },
+  const poiSourceLayer = useProtomaps ? 'pois' : 'poi';
+  const poiClassExpr: maplibregl.ExpressionSpecification = ['get', useProtomaps ? 'kind' : 'class'];
+  const placeSourceLayer = useProtomaps ? 'places' : 'place';
+  const placeClassExpr: maplibregl.ExpressionSpecification = ['get', useProtomaps ? 'kind' : 'class'];
+
+  layers.push({
+    id: 'achour-road-labels',
+    type: 'symbol',
+    source: 'achour_vec',
+    'source-layer': roadNameSourceLayer,
+    minzoom: 12.5,
+    layout: {
+      'symbol-placement': 'line',
+      'text-font': ['Noto Sans Regular'],
+      'text-field': ['coalesce', ['get', 'name:latin'], ['get', 'name']],
+      'text-size': ['interpolate', ['linear'], ['zoom'], 12.5, 10.5, 16, 13, 19.6, 15],
+      'text-max-angle': 32,
     },
-    {
+    paint: {
+      'text-color': isNight ? '#f8fafc' : '#0f172a',
+      'text-halo-color': isNight ? 'rgba(9, 17, 30, 0.92)' : 'rgba(255, 255, 255, 0.94)',
+      'text-halo-width': 2.1,
+    },
+  });
+
+  if (!useProtomaps) {
+    layers.push({
       id: 'achour-housenumbers',
       type: 'symbol',
       source: 'achour_vec',
@@ -822,13 +901,18 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
           (!opts.isOnline || isHybrid) && !isNight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(15, 23, 42, 0.9)',
         'text-halo-width': 1.8,
       },
-    },
+    });
+  }
+
+  layers.push(
     {
       id: 'achour-motorway-shields',
       type: 'symbol',
       source: 'achour_vec',
-      'source-layer': 'transportation_name',
-      filter: ['all', ['has', 'ref'], ['in', ['get', 'class'], ['literal', ['motorway', 'trunk', 'primary']]]],
+      'source-layer': roadNameSourceLayer,
+      filter: useProtomaps
+        ? ['all', ['has', 'ref'], ['in', ['get', 'kind'], ['literal', ['highway', 'major_road']]]]
+        : ['all', ['has', 'ref'], ['in', ['get', 'class'], ['literal', ['motorway', 'trunk', 'primary']]]],
       minzoom: 7,
       layout: {
         'symbol-placement': 'line',
@@ -848,14 +932,14 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-vec-pois-layer',
       type: 'symbol',
       source: 'achour_vec',
-      'source-layer': 'poi',
+      'source-layer': poiSourceLayer,
       minzoom: 12.6,
       filter: [
         'all',
         ['has', 'name'],
         [
           'in',
-          ['get', 'class'],
+          poiClassExpr,
           [
             'literal',
             [
@@ -889,7 +973,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
           ['zoom'],
           [
             'match',
-            ['get', 'class'],
+            poiClassExpr,
             'fuel',
             12.6,
             'hospital',
@@ -929,7 +1013,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         'text-padding': 6,
         'symbol-sort-key': [
           'match',
-          ['get', 'class'],
+          poiClassExpr,
           'fuel',
           1,
           'hospital',
@@ -957,7 +1041,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       id: 'achour-place-labels',
       type: 'symbol',
       source: 'achour_vec',
-      'source-layer': 'place',
+      'source-layer': placeSourceLayer,
       minzoom: 4,
       layout: {
         'text-font': ['Noto Sans Regular'],
@@ -967,9 +1051,9 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
           ['linear'],
           ['zoom'],
           5,
-          ['match', ['get', 'class'], 'city', 13, 10],
+          ['match', placeClassExpr, 'city', 13, 'locality', 11, 10],
           12,
-          ['match', ['get', 'class'], 'city', 18, 'town', 14, 12],
+          ['match', placeClassExpr, 'city', 18, 'town', 14, 'locality', 15, 12],
           16,
           15,
         ],
@@ -986,7 +1070,9 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const style: maplibregl.StyleSpecification = {
     version: 8,
     name: `Achour Navigation ${opts.visualStyle} (${isNight ? 'Night' : 'Day'})`,
-    glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+    ...(opts.isOnline
+      ? { glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf' }
+      : {}),
     sources,
     layers,
     light: {

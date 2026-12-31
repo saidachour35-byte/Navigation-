@@ -602,6 +602,25 @@ export async function getPmtilesFile(id: string): Promise<StoredPmtilesFile | un
   return runTx<StoredPmtilesFile | undefined>(STORE_PMTILES, 'readonly', (s) => s.get(id));
 }
 
+export async function getAllPmtilesFiles(): Promise<StoredPmtilesFile[]> {
+  return runTx<StoredPmtilesFile[]>(STORE_PMTILES, 'readonly', (s) => s.getAll());
+}
+
+export async function hasAnyRasterTile(kind: 'aerial' | 'dem'): Promise<boolean> {
+  const db = await openOfflineDb();
+  return new Promise<boolean>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_RASTER_TILES, 'readonly');
+      const index = tx.objectStore(STORE_RASTER_TILES).index('kind');
+      const req = index.count(IDBKeyRange.only(kind));
+      req.onsuccess = () => resolve((req.result || 0) > 0);
+      req.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
 export async function deleteRegionComplete(regionId: string): Promise<void> {
   const db = await openOfflineDb();
   await clearPlacesForRegion(regionId);

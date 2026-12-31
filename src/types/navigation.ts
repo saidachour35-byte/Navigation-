@@ -291,6 +291,11 @@ export interface DownloadedRegionRecord {
   storageTarget?: StorageTarget;
   aerialSourceName?: string;
   sourceType: 'osm-bundle' | 'custom-area' | 'pmtiles-file';
+  /** Metadata extracted from imported PMTiles archives (persisted across restarts) */
+  pmtilesTileType?: 'mvt' | 'mlt' | 'png' | 'jpeg' | 'webp' | 'avif' | 'unknown';
+  pmtilesSchema?: 'openmaptiles' | 'protomaps' | 'unknown';
+  pmtilesZoomRange?: [number, number];
+  pmtilesLayers?: string[];
 }
 
 export interface RegionProgress {

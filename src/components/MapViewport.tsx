@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useRef, forwardRef } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, forwardRef } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import {
   BBox,
@@ -12,7 +12,13 @@ import {
   TrafficSignItem,
   VehicleIconId,
 } from '../types/navigation';
-import { registerMapProtocols } from '../engines/storage/tileProtocol';
+import {
+  getLocalPmtilesSummary,
+  getRegisteredProtocolNames,
+  refreshOfflineRasterAvailability,
+  registerMapProtocols,
+  subscribeLocalPmtilesChange,
+} from '../engines/storage/tileProtocol';
 import { buildAchourMapStyle } from '../engines/map/achourImagery';
 import { OsmBuildingFeature } from '../engines/map/buildings3D';
 import { buildVehicleSvgMarkup } from './VehicleIcons';
@@ -54,9 +60,12 @@ const VEC_POI_CLASS_BY_CATEGORY: Array<{ category: PoiCategory; classes: string[
 
 function syncVectorPoiCategoryFilter(
   map: maplibregl.Map,
-  visible?: Partial<Record<PoiCategory, boolean>>
+  visible?: Partial<Record<PoiCategory, boolean>>,
+  isOnline = true
 ): void {
   if (!map.getLayer('achour-vec-pois-layer')) return;
+  const useProtomaps = !isOnline && getLocalPmtilesSummary().vectorSchema === 'protomaps';
+  const poiClassExpr: maplibregl.ExpressionSpecification = ['get', useProtomaps ? 'kind' : 'class'];
   const allowedClasses: string[] = [];
   for (const entry of VEC_POI_CLASS_BY_CATEGORY) {
     if (!visible || visible[entry.category] !== false) {
@@ -67,13 +76,13 @@ function syncVectorPoiCategoryFilter(
     map.setFilter('achour-vec-pois-layer', [
       'all',
       ['has', 'name'],
-      ['in', ['get', 'class'], ['literal', allowedClasses]],
+      ['in', poiClassExpr, ['literal', allowedClasses]],
       [
         '>=',
         ['zoom'],
         [
           'match',
-          ['get', 'class'],
+          poiClassExpr,
           'fuel',
           12.6,
           'hospital',
@@ -1186,6 +1195,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
     const worldLayerRef = useRef<World3DLayer | null>(null);
     const detailedBuildingsActiveRef = useRef<boolean>(false);
     const styleKeyRef = useRef<string>('');
+    const [pmtilesTick, setPmtilesTick] = useState(0);
     const manualZoomRef = useRef<number | null>(null);
     const isUserZoomingRef = useRef<boolean>(false);
     const userZoomCooldownUntilRef = useRef<number>(0);
@@ -1405,8 +1415,17 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       if (!containerRef.current || mapRef.current) return;
       registerMapProtocols();
 
-      const makeStyleKey = (online: boolean, theme: 'day' | 'night', mp: MapPreferences, qt: ResolvedQualityTier) =>
-        `${online ? 'on' : 'off'}-${theme}-${mp.visualStyle}-${qt}-${mp.show3DBuildings ? 1 : 0}-${mp.show3DTerrain ? 1 : 0}`;
+      const pmtilesSummary = getLocalPmtilesSummary();
+      const makeStyleKey = (
+        online: boolean,
+        theme: 'day' | 'night',
+        mp: MapPreferences,
+        qt: ResolvedQualityTier,
+        pm: typeof pmtilesSummary
+      ) =>
+        online
+          ? `on-${theme}-${mp.visualStyle}-${qt}-${mp.show3DBuildings ? 1 : 0}-${mp.show3DTerrain ? 1 : 0}`
+          : `off-${theme}-${mp.visualStyle}-${qt}-${mp.show3DBuildings ? 1 : 0}-${mp.show3DTerrain ? 1 : 0}-${pm.hasVectorArchive ? 1 : 0}-${pm.minZoom}-${pm.maxZoom}-${pm.vectorSchema}-${pm.hasRasterAerial ? 1 : 0}-${pm.hasRasterDem ? 1 : 0}`;
 
       const initialStyle = buildAchourMapStyle({
         visualStyle: mapPrefs.visualStyle,
@@ -1415,8 +1434,20 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         qualityTier,
         show3DBuildings: mapPrefs.show3DBuildings,
         show3DTerrain: mapPrefs.show3DTerrain,
+        offlineVectorMinZoom: pmtilesSummary.minZoom,
+        offlineVectorMaxZoom: pmtilesSummary.maxZoom,
+        offlineVectorSchema: pmtilesSummary.vectorSchema,
+        hasOfflineAerial: pmtilesSummary.hasRasterAerial,
+        hasOfflineDem: pmtilesSummary.hasRasterDem,
       });
-      styleKeyRef.current = makeStyleKey(isOnline, effectiveTheme, mapPrefs, qualityTier);
+      styleKeyRef.current = makeStyleKey(isOnline, effectiveTheme, mapPrefs, qualityTier, pmtilesSummary);
+      const registeredProtocols = getRegisteredProtocolNames();
+      console.info('[LOG 1] Protocols registered BEFORE MapLibre Map:', {
+        achourOffline: registeredProtocols.includes('achour-offline'),
+        achourRaster: registeredProtocols.includes('achour-raster'),
+        pmtiles: registeredProtocols.includes('pmtiles'),
+        all: registeredProtocols,
+      });
 
       const dpr =
         qualityTier === 'lite'
@@ -1494,7 +1525,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         }
         try {
           syncPoiLayers(map, mpPois, isDark);
-          syncVectorPoiCategoryFilter(map, mp.visiblePoiCategories);
+          syncVectorPoiCategoryFilter(map, mp.visiblePoiCategories, isOnNow);
         } catch {
           // Ignore POI layer errors so route & 3D layers stay intact
         }
@@ -1651,10 +1682,22 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         onMapLongPressOrClick({ lat: e.lngLat.lat, lon: e.lngLat.lng });
       });
 
-      // Handle map errors silently without triggering conflicting style reloads
+      // Log first error from map.on('error') (ignoring AbortError)
+      let loggedFirstMapError = false;
       map.on('error', (e) => {
-        // Suppress benign network tile errors when offline
-        if (e && (e as { error?: { status?: number } }).error?.status === 404) return;
+        const raw = (e as { error?: unknown; sourceId?: string } | null);
+        const err = raw?.error as { status?: number; name?: string; message?: string } | string | undefined;
+        if (!err) return;
+        if (typeof err === 'object' && err.name === 'AbortError') return;
+        if (!loggedFirstMapError) {
+          loggedFirstMapError = true;
+          console.error('[LOG 3] First map.on(error):', {
+            message: typeof err === 'string' ? err : err.message,
+            name: typeof err === 'object' ? err.name : undefined,
+            status: typeof err === 'object' ? err.status : undefined,
+            sourceId: raw?.sourceId,
+          });
+        }
       });
 
       const ro = new ResizeObserver(() => {
@@ -1678,24 +1721,47 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    // Switch Achour visual style, Day/Night, Online/Offline, Quality Tier, Terrain, or 3D Buildings
+    // Re-render style cleanly when local PMTiles archives hydrate, import, or get removed
+    useEffect(() => {
+      const unsubscribe = subscribeLocalPmtilesChange(() => {
+        setPmtilesTick((n) => n + 1);
+      });
+      void refreshOfflineRasterAvailability();
+      return unsubscribe;
+    }, []);
+
+    useEffect(() => {
+      void refreshOfflineRasterAvailability();
+    }, [isOnline]);
+
+    // Switch Achour visual style, Day/Night, Online/Offline, Quality Tier, Terrain, 3D Buildings, or PMTiles source
     useEffect(() => {
       const map = mapRef.current;
       if (!map) return;
-      const nextKey = `${isOnline ? 'on' : 'off'}-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${mapPrefs.show3DBuildings ? 1 : 0}-${mapPrefs.show3DTerrain ? 1 : 0}`;
+      const pm = getLocalPmtilesSummary();
+      const nextKey = isOnline
+        ? `on-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${mapPrefs.show3DBuildings ? 1 : 0}-${mapPrefs.show3DTerrain ? 1 : 0}`
+        : `off-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${mapPrefs.show3DBuildings ? 1 : 0}-${mapPrefs.show3DTerrain ? 1 : 0}-${pm.hasVectorArchive ? 1 : 0}-${pm.minZoom}-${pm.maxZoom}-${pm.vectorSchema}-${pm.hasRasterAerial ? 1 : 0}-${pm.hasRasterDem ? 1 : 0}`;
       if (styleKeyRef.current === nextKey) return;
       styleKeyRef.current = nextKey;
 
-      map.setStyle(
-        buildAchourMapStyle({
-          visualStyle: mapPrefs.visualStyle,
-          effectiveTheme,
-          isOnline,
-          qualityTier,
-          show3DBuildings: mapPrefs.show3DBuildings,
-          show3DTerrain: mapPrefs.show3DTerrain,
-        })
-      );
+      const nextStyle = buildAchourMapStyle({
+        visualStyle: mapPrefs.visualStyle,
+        effectiveTheme,
+        isOnline,
+        qualityTier,
+        show3DBuildings: mapPrefs.show3DBuildings,
+        show3DTerrain: mapPrefs.show3DTerrain,
+        offlineVectorMinZoom: pm.minZoom,
+        offlineVectorMaxZoom: pm.maxZoom,
+        offlineVectorSchema: pm.vectorSchema,
+        hasOfflineAerial: pm.hasRasterAerial,
+        hasOfflineDem: pm.hasRasterDem,
+      });
+
+      // Use diff: false so MapLibre completely drops remote network sources/glyphs when going offline
+      // while preserving camera position, zoom, pitch, and bearing.
+      map.setStyle(nextStyle, { diff: false });
     }, [
       effectiveTheme,
       isOnline,
@@ -1703,6 +1769,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       mapPrefs.show3DBuildings,
       mapPrefs.show3DTerrain,
       qualityTier,
+      pmtilesTick,
     ]);
 
     // Update 3D buildings toggle without reloading full style
@@ -1835,8 +1902,8 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       if (!map) return;
       const isDark = effectiveTheme === 'night' || mapPrefs.visualStyle === 'night-vision';
       syncPoiLayers(map, mapPois, isDark);
-      syncVectorPoiCategoryFilter(map, mapPrefs.visiblePoiCategories);
-    }, [mapPois, effectiveTheme, mapPrefs.visualStyle, mapPrefs.visiblePoiCategories]);
+      syncVectorPoiCategoryFilter(map, mapPrefs.visiblePoiCategories, isOnline);
+    }, [mapPois, effectiveTheme, mapPrefs.visualStyle, mapPrefs.visiblePoiCategories, isOnline, pmtilesTick]);
 
     // Sync real 3D traffic signs inside the MapLibre WebGL scene
     useEffect(() => {

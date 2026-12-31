@@ -80,6 +80,7 @@ import {
   repairMissingRegionChunks,
   updateInstalledRegionAtomically,
 } from './engines/storage/regionDownloader';
+import { unregisterLocalPmtilesArchive } from './engines/storage/tileProtocol';
 import { computeRoutes } from './engines/routing/routingEngine';
 import { GpsWatchHandle, startGpsWatch } from './engines/navigation/gpsTracker';
 import {
@@ -296,6 +297,7 @@ export default function App() {
 
   // Transient offline toast notification state (shows for ~2 seconds then auto-hides)
   const [offlineToastVisible, setOfflineToastVisible] = useState(false);
+  const [pmtilesErrorToast, setPmtilesErrorToast] = useState<string | null>(null);
   const prevIsOnlineRef = useRef(isOnline);
 
   // Network online/offline tracking with 2-second transient toast
@@ -1143,6 +1145,7 @@ export default function App() {
       clearPartialDownloadCache(regionId);
       downloadMetaRef.current.delete(regionId);
       await deleteRegionComplete(regionId);
+      unregisterLocalPmtilesArchive(regionId);
       setProgressMap((prev) => {
         const next = { ...prev };
         delete next[regionId];
@@ -1168,8 +1171,29 @@ export default function App() {
 
   const handleImportPmtiles = useCallback(
     async (file: File) => {
-      await importLocalPmtilesFile(file);
-      await refreshRegions();
+      try {
+        setPmtilesErrorToast(null);
+        const record = await importLocalPmtilesFile(file);
+        await refreshRegions();
+        const isWorldBounds =
+          record.bbox[0] <= -179 &&
+          record.bbox[1] <= -84 &&
+          record.bbox[2] >= 179 &&
+          record.bbox[3] >= 84;
+        if (!isWorldBounds) {
+          setFollowCar(false);
+          mapRef.current?.fitBounds(record.bbox, 48);
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Invalid or unreadable PMTiles file.';
+        setPmtilesErrorToast(msg);
+        window.setTimeout(() => {
+          setPmtilesErrorToast((cur) => (cur === msg ? null : cur));
+        }, 4500);
+      }
     },
     [refreshRegions]
   );
@@ -2243,6 +2267,11 @@ export default function App() {
         units={settings.map.units}
         t={t}
       />
+      {pmtilesErrorToast && (
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[120] max-w-[90vw] px-4 py-2.5 rounded-xl bg-red-600 text-white text-sm font-medium shadow-lg border border-red-400/40">
+          {pmtilesErrorToast}
+        </div>
+      )}
     </div>
   );
 }

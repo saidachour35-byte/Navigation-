@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import {
   ArrowUp,
@@ -19,7 +19,11 @@ import {
 } from '../types/navigation';
 import { Translations } from '../i18n/translations';
 import { buildAchourMapStyle } from '../engines/map/achourImagery';
-import { registerMapProtocols } from '../engines/storage/tileProtocol';
+import {
+  getLocalPmtilesSummary,
+  registerMapProtocols,
+  subscribeLocalPmtilesChange,
+} from '../engines/storage/tileProtocol';
 import { TrafficSigns3DLayer } from './TrafficSigns3DLayer';
 import { bearingDegrees, formatDistance, haversineMeters } from '../utils/geo';
 import { ManeuverIcon } from './ManeuverIcon';
@@ -399,11 +403,20 @@ export function AutobahnExitSplitPanel({
     });
   };
 
+  const [pmtilesTick, setPmtilesTick] = useState(0);
+
+  useEffect(() => {
+    return subscribeLocalPmtilesChange(() => {
+      setPmtilesTick((n) => n + 1);
+    });
+  }, []);
+
   // Mount dedicated 3D Exit MapLibre viewport
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
     registerMapProtocols();
 
+    const pm = getLocalPmtilesSummary();
     const style = buildAchourMapStyle({
       visualStyle: mapPrefs.visualStyle,
       effectiveTheme,
@@ -411,8 +424,13 @@ export function AutobahnExitSplitPanel({
       qualityTier: qualityTier === 'ultra' ? 'balanced' : qualityTier,
       show3DBuildings: mapPrefs.show3DBuildings,
       show3DTerrain: mapPrefs.show3DTerrain,
+      offlineVectorMinZoom: pm.minZoom,
+      offlineVectorMaxZoom: pm.maxZoom,
+      offlineVectorSchema: pm.vectorSchema,
+      hasOfflineAerial: pm.hasRasterAerial,
+      hasOfflineDem: pm.hasRasterDem,
     });
-    styleKeyRef.current = `${isOnline ? 'on' : 'off'}-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}`;
+    styleKeyRef.current = `${isOnline ? 'on' : 'off'}-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${pm.hasVectorArchive ? 1 : 0}-${pm.minZoom}-${pm.maxZoom}-${pm.vectorSchema}-${pm.hasRasterAerial ? 1 : 0}-${pm.hasRasterDem ? 1 : 0}`;
 
     const miniMap = new maplibregl.Map({
       container: containerRef.current,
@@ -431,6 +449,11 @@ export function AutobahnExitSplitPanel({
     const onReady = () => applyExitOverlays(miniMap);
     miniMap.on('style.load', onReady);
     miniMap.on('load', onReady);
+    miniMap.on('error', (e) => {
+      const err = (e as { error?: { status?: number; name?: string } } | null)?.error;
+      if (!err) return;
+      if (err.name === 'AbortError' || err.status === 404) return;
+    });
 
     const ro = new ResizeObserver(() => {
       miniMap.resize();
@@ -446,11 +469,14 @@ export function AutobahnExitSplitPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Refresh style only if theme/online mode changes while open
+  // Refresh style only if theme/online/PMTiles mode changes while open
   useEffect(() => {
     const miniMap = mapRef.current;
     if (!miniMap) return;
-    const nextKey = `${isOnline ? 'on' : 'off'}-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}`;
+    const pm = getLocalPmtilesSummary();
+    const nextKey = isOnline
+      ? `on-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}`
+      : `off-${effectiveTheme}-${mapPrefs.visualStyle}-${qualityTier}-${pm.hasVectorArchive ? 1 : 0}-${pm.minZoom}-${pm.maxZoom}-${pm.vectorSchema}-${pm.hasRasterAerial ? 1 : 0}-${pm.hasRasterDem ? 1 : 0}`;
     if (styleKeyRef.current === nextKey) return;
     styleKeyRef.current = nextKey;
     miniMap.setStyle(
@@ -461,9 +487,15 @@ export function AutobahnExitSplitPanel({
         qualityTier: qualityTier === 'ultra' ? 'balanced' : qualityTier,
         show3DBuildings: mapPrefs.show3DBuildings,
         show3DTerrain: mapPrefs.show3DTerrain,
-      })
+        offlineVectorMinZoom: pm.minZoom,
+        offlineVectorMaxZoom: pm.maxZoom,
+        offlineVectorSchema: pm.vectorSchema,
+        hasOfflineAerial: pm.hasRasterAerial,
+        hasOfflineDem: pm.hasRasterDem,
+      }),
+      { diff: false }
     );
-  }, [effectiveTheme, isOnline, mapPrefs.visualStyle, mapPrefs.show3DBuildings, mapPrefs.show3DTerrain, qualityTier]);
+  }, [effectiveTheme, isOnline, mapPrefs.visualStyle, mapPrefs.show3DBuildings, mapPrefs.show3DTerrain, qualityTier, pmtilesTick]);
 
   // Reframe cleanly onto the actual exit maneuver when approaching a new exit
   useEffect(() => {

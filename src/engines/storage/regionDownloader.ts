@@ -16,6 +16,8 @@ import {
   abortableDelay,
 } from './osmHttpClient';
 import {
+  countTilesAtZoom,
+  enumerateTiles,
   MvtRegionDataBuilder,
   parseTileKey,
   planBaseRegionCoverage,
@@ -23,6 +25,10 @@ import {
   TileCoord,
   tileKey,
 } from './mvtExtractor';
+import {
+  inspectPmtilesBlob,
+  registerLocalPmtilesArchive,
+} from './tileProtocol';
 import {
   clearDownloadChunksForRegion,
   clearDownloadCursor,
@@ -965,32 +971,120 @@ export async function downloadOfflineRegionBundle(params: {
 
 export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegionRecord> {
   const id = `pmtiles-${Date.now()}`;
+  const installedAt = Date.now();
+  const displayName = file.name.replace(/\.pmtiles$/i, '');
+
+  // Validate real PMTiles header & metadata before persisting
+  const inspected = await inspectPmtilesBlob(id, file.name, file, installedAt);
+  let addressedTileCount = 1;
+  try {
+    const header = await inspected.archive.getHeader();
+    if (Number.isFinite(header.numAddressedTiles) && header.numAddressedTiles > 0) {
+      addressedTileCount = header.numAddressedTiles;
+    } else if (Number.isFinite(header.numTileEntries) && header.numTileEntries > 0) {
+      addressedTileCount = header.numTileEntries;
+    }
+  } catch {
+    // Keep safe default if header count is unavailable
+  }
+
   const headBuf = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
   const sha256 = await computeSha256(headBuf);
 
-  await savePmtilesFile({
+  const storedEntry = {
     id,
     name: file.name,
     sizeBytes: file.size,
     blob: file,
-    installedAt: Date.now(),
-  });
+    installedAt,
+  };
+  await savePmtilesFile(storedEntry);
+
+  // Register live so Achour's map renders immediately from this PMTiles archive without reload
+  const registered = await registerLocalPmtilesArchive(storedEntry);
+
+  let poiCount = 0;
+  let roadNodeCount = 0;
+  let roadEdgeCount = 0;
+
+  // Best-effort offline search/routing indexing for OpenMapTiles vector PMTiles
+  if (registered.tileType === 'mvt' && registered.schema !== 'protomaps') {
+    try {
+      const zMin = Math.max(0, registered.minZoom);
+      const zMax = Math.max(zMin, registered.maxZoom);
+      let chosenZoom = zMin;
+      for (let z = zMax; z >= zMin; z--) {
+        if (countTilesAtZoom(registered.bounds, z) <= 180) {
+          chosenZoom = z;
+          break;
+        }
+      }
+      const coords = enumerateTiles(registered.bounds, chosenZoom, chosenZoom, 120);
+      if (coords.length > 0) {
+        const builder = new MvtRegionDataBuilder({
+          regionId: id,
+          regionName: displayName,
+          bbox: registered.bounds,
+          graphZoom: chosenZoom,
+          regionTier: 'custom',
+          isPriorityState: false,
+        });
+        let ingested = 0;
+        for (const coord of coords) {
+          try {
+            const tile = await registered.archive.getZxy(coord.z, coord.x, coord.y);
+            if (tile?.data && tile.data.byteLength > 0) {
+              builder.ingestTile(coord, tile.data);
+              ingested++;
+            }
+          } catch {
+            // Skip unreadable tile without failing import
+          }
+        }
+        if (ingested > 0) {
+          const { graph, edgeCount, places, shields } = builder.finalize();
+          if (edgeCount > 0 && graph.nodes.length > 0) {
+            await saveRoadGraph(graph);
+            roadNodeCount = graph.nodes.length;
+            roadEdgeCount = edgeCount;
+          }
+          if (places.length > 0) {
+            await savePlacesBatch(id, places);
+            poiCount = places.length;
+          }
+          if (shields.length > 0 || roadEdgeCount > 0) {
+            const graphSigns = roadEdgeCount > 0 ? extractSpeedSignsFromRoadGraph(graph) : [];
+            const combinedSigns = [...shields, ...graphSigns];
+            if (combinedSigns.length > 0) {
+              await saveTrafficSignsForRegion(id, combinedSigns);
+            }
+          }
+        }
+      }
+    } catch {
+      // Never block importing a valid PMTiles map file for display if indexing fails
+    }
+  }
 
   const record: DownloadedRegionRecord = {
     id,
-    name: file.name.replace(/\.pmtiles$/i, ''),
-    bbox: [-180, -85, 180, 85],
-    center: [6.957, 50.938],
+    name: displayName,
+    bbox: registered.bounds,
+    center: registered.center,
     version: 'local',
-    installedAt: Date.now(),
+    installedAt,
     sizeBytes: file.size,
-    tileCount: 1,
-    poiCount: 0,
-    roadNodeCount: 0,
-    roadEdgeCount: 0,
+    tileCount: addressedTileCount,
+    poiCount,
+    roadNodeCount,
+    roadEdgeCount,
     sha256,
     verified: true,
     sourceType: 'pmtiles-file',
+    pmtilesTileType: registered.tileType,
+    pmtilesSchema: registered.schema,
+    pmtilesZoomRange: [registered.minZoom, registered.maxZoom],
+    pmtilesLayers: registered.vectorLayers,
   };
 
   await saveRegionRecord(record);

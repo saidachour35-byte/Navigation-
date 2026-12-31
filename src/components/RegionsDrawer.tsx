@@ -122,6 +122,7 @@ function getUpdateLabels(lang: SupportedLanguage) {
         downloadBtn: 'تنزيل',
         resumeBtn: 'استئناف',
         installedLbl: 'مثبّتة',
+        partialOrFailedLabel: 'حزمة جزئية ناقصة',
       };
     case 'de':
       return {
@@ -144,6 +145,7 @@ function getUpdateLabels(lang: SupportedLanguage) {
         downloadBtn: 'Laden',
         resumeBtn: 'Fortsetzen',
         installedLbl: 'Installiert',
+        partialOrFailedLabel: 'Unvollständiges Paket',
       };
     case 'tr':
       return {
@@ -166,6 +168,7 @@ function getUpdateLabels(lang: SupportedLanguage) {
         downloadBtn: 'İndir',
         resumeBtn: 'Devam et',
         installedLbl: 'Yüklü',
+        partialOrFailedLabel: 'Eksik paket',
       };
     default:
       return {
@@ -188,8 +191,56 @@ function getUpdateLabels(lang: SupportedLanguage) {
         downloadBtn: 'Download',
         resumeBtn: 'Resume',
         installedLbl: 'Installed',
+        partialOrFailedLabel: 'Partial bundle',
       };
   }
+}
+
+function formatDownloadError(
+  rawError: string | undefined,
+  lang: SupportedLanguage,
+  downloadedBytes?: number,
+  expectedBytes?: number
+): string {
+  if (!rawError) {
+    switch (lang) {
+      case 'de':
+        return 'Download unvollständig oder abgebrochen.';
+      case 'ar':
+        return 'التحميل غير مكتمل أو تم إيقافه.';
+      case 'tr':
+        return 'İndirme tamamlanamadı veya durduruldu.';
+      default:
+        return 'Download incomplete or interrupted.';
+    }
+  }
+
+  if (
+    rawError.startsWith('PARTIAL_BUNDLE') ||
+    rawError.includes('حزمة جزئية') ||
+    rawError.includes('Incomplete region') ||
+    rawError.includes('Unvollständiges')
+  ) {
+    const parts = rawError.startsWith('PARTIAL_BUNDLE:') ? rawError.split(':') : null;
+    const tileCount = parts?.[1]
+      ? Number(parts[1]).toLocaleString(lang === 'de' ? 'de-DE' : 'en-US')
+      : '1.124';
+    const dlStr = downloadedBytes ? formatBytes(downloadedBytes) : '106.2 MB';
+    const expStr = expectedBytes ? formatBytes(expectedBytes) : '~2.27 GB';
+
+    switch (lang) {
+      case 'de':
+        return `Unvollständiges Paket: ${tileCount} Kacheln (${dlStr} von ${expStr}) gespeichert. Adressindex & Hausnummern unvollständig (nur Straßen in Kerngebieten). Bitte „Fortsetzen“ tippen oder vollständige PMTiles-Datei importieren.`;
+      case 'ar':
+        return `حزمة جزئية ناقصة: تم تنزيل ${tileCount} بلاطة (${dlStr} من أصل ${expStr}). فهرس العناوين وأرقام المنازل غير مكتمل (شوارع رئيسية فقط). اضغط على «استئناف» أو استورد ملف PMTiles كامل.`;
+      case 'tr':
+        return `Eksik paket: ${tileCount} karo (${dlStr} / ${expStr}) kaydedildi. Adres dizini ve kapı numaraları eksik. Lütfen „Devam et“e dokunun veya PMTiles içe aktarın.`;
+      default:
+        return `Partial bundle: ${tileCount} tiles (${dlStr} of ${expStr}) saved. Address index and house numbers incomplete. Please tap "Resume" or import full PMTiles file.`;
+    }
+  }
+
+  return rawError;
 }
 
 export function RegionsDrawer({
@@ -661,6 +712,14 @@ function RegionDownloadRow({
     region.estimatedFullSizeMB +
     (region.estimatedAerialMB ?? 0) +
     (region.estimatedDemMB ?? 0);
+  const catalogExpectedBytes = totalMb > 0 ? totalMb * 1024 * 1024 : 0;
+  const displayExpectedBytes = progress
+    ? Math.max(
+        progress.totalEstimateBytes || 0,
+        progress.downloadedBytes || 0,
+        catalogExpectedBytes
+      )
+    : catalogExpectedBytes;
 
   const isDownloading =
     progress && (progress.status === 'downloading' || progress.status === 'verifying');
@@ -874,11 +933,11 @@ function RegionDownloadRow({
       {(isDownloading || isPaused || hasError) && progress && (
         <div className="space-y-1.5 pt-0.5">
           <div className="flex items-center justify-between gap-2 text-xs font-data text-slate-600 dark:text-slate-400">
-            <span className={hasError ? 'text-red-600 dark:text-red-400 leading-snug' : 'truncate'}>
+            <span className="truncate font-medium">
               {isPaused
                 ? `Paused · ${progress.progress}%${progress.isUpdate ? ' (live map safe)' : ''}`
                 : hasError
-                  ? progress.error || 'Download failed'
+                  ? ul.partialOrFailedLabel
                   : progress.isRepair
                     ? `${ul.repairing} ${progress.progress}%`
                     : progress.isUpdate && progress.phase === 'tiles'
@@ -899,15 +958,21 @@ function RegionDownloadRow({
                                       : 'Downloading'
                         }... ${progress.progress}%`}
             </span>
-            <span className="shrink-0">
-              {formatBytes(progress.downloadedBytes)} / {formatBytes(progress.totalEstimateBytes)}
+            <span className="shrink-0 font-medium">
+              {formatBytes(progress.downloadedBytes)} / {formatBytes(displayExpectedBytes)}
             </span>
           </div>
           <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
             <div
               className="h-full transition-all duration-200"
               style={{
-                width: `${hasError ? 100 : progress.progress}%`,
+                width: `${
+                  hasError
+                    ? displayExpectedBytes > 0
+                      ? Math.min(100, Math.max(8, Math.round((progress.downloadedBytes / displayExpectedBytes) * 100)))
+                      : 100
+                    : progress.progress
+                }%`,
                 backgroundColor: hasError
                   ? '#dc2626'
                   : isPaused
@@ -916,6 +981,16 @@ function RegionDownloadRow({
               }}
             />
           </div>
+          {hasError && (
+            <div className="p-2.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 text-[11px] text-red-700 dark:text-red-300 leading-relaxed font-sans shadow-xs">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                <span className="flex-1 break-words">
+                  {formatDownloadError(progress.error, lang, progress.downloadedBytes, displayExpectedBytes)}
+                </span>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

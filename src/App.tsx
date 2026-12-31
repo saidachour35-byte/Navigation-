@@ -310,13 +310,18 @@ export default function App() {
               (plannedLen > 0
                 ? Math.min(92, Math.round((c.completedTileKeys.length / plannedLen) * 88))
                 : 0);
+            const catReg = getCatalogRegionById(uiRegionId);
+            const catExpectedMb = catReg
+              ? catReg.estimatedFullSizeMB + (catReg.estimatedAerialMB ?? 0) + (catReg.estimatedDemMB ?? 0)
+              : 0;
+            const catExpectedBytes = catExpectedMb > 0 ? catExpectedMb * 1024 * 1024 : 0;
             next[uiRegionId] = {
               regionId: uiRegionId,
               status: c.status === 'error' ? 'error' : 'paused',
               phase: c.phase ?? 'tiles',
               progress: pct,
               downloadedBytes: c.downloadedBytes,
-              totalEstimateBytes: Math.max(c.downloadedBytes, plannedLen * 65_000, 2_500_000),
+              totalEstimateBytes: Math.max(c.downloadedBytes, catExpectedBytes, plannedLen * 65_000, 2_500_000),
               tileDone: c.completedTileKeys.length,
               tileTotal: plannedLen,
               isUpdate: Boolean(c.isUpdate),

@@ -82,6 +82,7 @@ import {
 } from '../signs/trafficSignEngine';
 import { extractSpeedSegmentsFromOverpassElements } from '../signs/speedLimitEngine';
 import { lonLatToTile } from '../../utils/geo';
+import { getCatalogRegionById } from './regionsCatalog';
 
 const SNAPSHOT_CACHE_TTL_MS = 10 * 60 * 1000;
 let cachedSnapshot: { data: RemoteMapSnapshot; fetchedAt: number } | null = null;
@@ -411,7 +412,17 @@ export async function downloadOfflineRegionBundle(params: {
   let totalBytes = existingCursor?.downloadedBytes ?? 0;
   let lastProgress = existingCursor?.progress ?? 0;
   let lastPhase: RegionProgress['phase'] = existingCursor?.phase ?? 'tiles';
-  let totalEstimateBytes = Math.max(2_500_000, plannedTiles.length * 65_000);
+  const catReg = getCatalogRegionById(regionId);
+  const catExpectedMb = catReg
+    ? catReg.estimatedFullSizeMB + (catReg.estimatedAerialMB ?? 0) + (catReg.estimatedDemMB ?? 0)
+    : 0;
+  const catExpectedBytes = catExpectedMb > 0 ? catExpectedMb * 1024 * 1024 : 0;
+  let totalEstimateBytes = Math.max(
+    catExpectedBytes,
+    totalBytes,
+    plannedTiles.length * 65_000,
+    2_500_000
+  );
   let snapshotVersion = existingCursor?.targetSnapshotVersion;
   let releaseDate = existingCursor?.targetReleaseDate;
 
@@ -892,7 +903,7 @@ export async function downloadOfflineRegionBundle(params: {
     if (actualTileCount < minAcceptableTiles || isPartialBundle) {
       throw new OsmRequestError(
         'network',
-        'حزمة جزئية / ناقصة: عدد البلاطات أو فهرس العناوين غير كافٍ لـ NRW. يرجى استئناف التحميل (Resume).'
+        `PARTIAL_BUNDLE:${actualTileCount}:${expectedNonEmpty}:${savedPlaces.length}:${totalBytes}`
       );
     }
 

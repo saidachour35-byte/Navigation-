@@ -312,7 +312,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       tiles: [`achour-raster://aerial/{z}/{x}/{y}.jpg${bustQuery}`],
       tileSize: 256,
       minzoom: 0,
-      maxzoom: maxAerialZoom,
+      maxzoom: 21,
       attribution: 'Tiles © Esri / Offline Orthophotos (CC0 / dl-de)',
     };
   }

@@ -1562,7 +1562,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       };
 
       map.on('style.load', reapplyLayers);
-      
+      map.on('load', reapplyLayers);
       map.on('styledata', () => {
         const p = latestPropsRef.current;
         if (
@@ -1651,7 +1651,11 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         onMapLongPressOrClick({ lat: e.lngLat.lat, lon: e.lngLat.lng });
       });
 
-      
+      // Handle map errors silently without triggering conflicting style reloads
+      map.on('error', (e) => {
+        // Suppress benign network tile errors when offline
+        if (e && (e as { error?: { status?: number } }).error?.status === 404) return;
+      });
 
       const ro = new ResizeObserver(() => {
         map.resize();

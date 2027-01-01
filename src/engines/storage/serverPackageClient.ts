@@ -2,6 +2,7 @@ import type { DownloadedRegionRecord, RegionProgress } from '../../types/navigat
 import { saveRegionRecord } from './offlineDb';
 import { importLocalSqliteFromResumable } from './localSqliteClient';
 import { registerLocalPmtilesArchive } from './tileProtocol';
+import { computeBlobSha256 } from './sha256';
 
 export type ServerPackageKind = 'pmtiles' | 'sqlite';
 
@@ -331,6 +332,19 @@ export async function downloadServerPackageResumable(params: {
   const fileOrBlob = useOpfs
     ? await (await getOpfsFileHandle(fileName, false)).getFile()
     : await idbAssembleBlobView(key, state.chunkCount);
+
+  const expectedSha = params.expectedSha256 || state.expectedSha256;
+  if (expectedSha) {
+    const actualSha = await computeBlobSha256(fileOrBlob);
+    if (actualSha.toLowerCase() !== expectedSha.toLowerCase()) {
+      state.status = 'error';
+      state.error = `SHA-256 mismatch for ${fileName}: expected ${expectedSha}, got ${actualSha}`;
+      state.updatedAt = Date.now();
+      await idbPutMeta(state);
+      params.onProgress?.({ ...state });
+      throw new Error(state.error);
+    }
+  }
 
   return { state, fileOrBlob };
 }

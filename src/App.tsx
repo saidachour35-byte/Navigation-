@@ -1317,48 +1317,33 @@ export default function App() {
     }) => {
       const id = regionDef.id;
       const name = regionDef.name[settings.language] || regionDef.name.en;
-      const regionTier: 'country' | 'state' =
-        regionDef.tier === 'country' ? 'country' : 'state';
-      const meta = {
-        name,
-        bbox: regionDef.bbox,
-        center: regionDef.center,
-        version: regionDef.version,
-        zoomRange: regionDef.pmtilesTileZoomRange ?? ([6, 14] as [number, number]),
-        sourceType: 'osm-bundle' as const,
-        regionTier,
-      };
-      downloadMetaRef.current.set(id, meta);
-
-      // Prefer the extracted regional PMTiles + SQLite package when available on backend
       const serverPkg = await findReadyServerPackage(id);
-      if (serverPkg) {
-        const controller = new AbortController();
-        serverDownloadAbortRef.current.set(id, controller);
-        try {
-          await downloadAndActivateRegionalPackage({
-            pkg: serverPkg,
-            displayName: name,
-            version: regionDef.version,
-            signal: controller.signal,
-            onProgress: (p) => {
-              setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
-            },
-          });
-          downloadMetaRef.current.delete(id);
-          await refreshRegions();
-        } catch (err) {
-          if (err instanceof Error && err.message === 'paused') return;
-        } finally {
-          serverDownloadAbortRef.current.delete(id);
-        }
+      if (!serverPkg) {
+        setProgressMap((prev) => ({
+          ...prev,
+          [id]: {
+            regionId: id,
+            status: 'error',
+            phase: 'tiles',
+            progress: 0,
+            downloadedBytes: 0,
+            totalEstimateBytes: 0,
+            tileDone: 0,
+            tileTotal: 0,
+            error: 'Full regional package (PMTiles + SQLite) not ready on server.',
+          },
+        }));
         return;
       }
 
+      const controller = new AbortController();
+      serverDownloadAbortRef.current.set(id, controller);
       try {
-        await downloadOfflineRegionBundle({
-          regionId: id,
-          ...meta,
+        await downloadAndActivateRegionalPackage({
+          pkg: serverPkg,
+          displayName: name,
+          version: regionDef.version,
+          signal: controller.signal,
           onProgress: (p) => {
             setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
           },
@@ -1367,6 +1352,8 @@ export default function App() {
         await refreshRegions();
       } catch (err) {
         if (err instanceof Error && err.message === 'paused') return;
+      } finally {
+        serverDownloadAbortRef.current.delete(id);
       }
     },
     [refreshRegions, settings.language]
@@ -1374,9 +1361,36 @@ export default function App() {
 
   const handleUpdateRegion = useCallback(
     async (regionId: string, info: RegionUpdateInfo) => {
+      const serverPkg = await findReadyServerPackage(regionId);
+      if (!serverPkg) {
+        setProgressMap((prev) => ({
+          ...prev,
+          [regionId]: {
+            regionId,
+            status: 'error',
+            phase: 'verify',
+            progress: 0,
+            downloadedBytes: 0,
+            totalEstimateBytes: 0,
+            tileDone: 0,
+            tileTotal: 0,
+            error: 'Update package not available on server.',
+          },
+        }));
+        return;
+      }
+      const cat = getCatalogRegionById(regionId);
+      const controller = new AbortController();
+      serverDownloadAbortRef.current.set(regionId, controller);
       try {
-        await updateInstalledRegionAtomically(regionId, info, (p) => {
-          setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
+        await downloadAndActivateRegionalPackage({
+          pkg: serverPkg,
+          displayName: cat ? cat.name[settings.language] || cat.name.en : serverPkg.regionName,
+          version: info.availableVersion,
+          signal: controller.signal,
+          onProgress: (p) => {
+            setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
+          },
         });
         setUpdatesMap((prev) => {
           const next = { ...prev };
@@ -1391,9 +1405,11 @@ export default function App() {
         await refreshRegions();
       } catch (err) {
         if (err instanceof Error && err.message === 'paused') return;
+      } finally {
+        serverDownloadAbortRef.current.delete(regionId);
       }
     },
-    [refreshRegions]
+    [refreshRegions, settings.language]
   );
 
   const handleRepairRegion = useCallback(

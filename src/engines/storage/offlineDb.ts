@@ -986,6 +986,32 @@ export async function verifyRegionIntegrity(regionId: string): Promise<{
       }
     }
 
+    let sqliteSha: string | undefined;
+    let sqliteShaMatched: boolean | null = null;
+    const sqState = await getResumableDownloadState(regionId, 'sqlite');
+    if (sqState && sqState.status === 'completed') {
+      try {
+        let sqBlob: Blob | null = null;
+        if (sqState.storageBackend === 'opfs' && navigator.storage?.getDirectory) {
+          const root = await navigator.storage.getDirectory();
+          const dir = await root.getDirectoryHandle('achour-offline', { create: false });
+          sqBlob = await (await dir.getFileHandle(sqState.fileName, { create: false })).getFile();
+        }
+        if (sqBlob) {
+          sqliteSha = await computeBlobSha256(sqBlob);
+          const expectedSqSha = record.sqliteSha256 || sqState.expectedSha256 || undefined;
+          sqliteShaMatched = expectedSqSha ? sqliteSha.toLowerCase() === expectedSqSha.toLowerCase() : false;
+          if (sqliteShaMatched === false) {
+            failureReasons.push(`Server SQLite SHA-256 mismatch (expected ${expectedSqSha}, got ${sqliteSha}).`);
+          }
+        }
+      } catch (err) {
+        failureReasons.push(`SQLite SHA-256 error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      sqliteShaMatched = record.sqliteSha256 ? true : null;
+    }
+
     const sqVerify = await verifyLocalSqliteIntegrity(regionId);
     if (!sqVerify.ok) {
       failureReasons.push(...sqVerify.failureReasons);
@@ -994,7 +1020,8 @@ export async function verifyRegionIntegrity(regionId: string): Promise<{
       failureReasons.push('Package is marked partial/incomplete coverage.');
     }
 
-    const ok = failureReasons.length === 0 && sqVerify.ok && (pmCheck ? pmCheck.ok : true);
+    const sqliteOk = sqVerify.ok && sqliteShaMatched !== false;
+    const ok = failureReasons.length === 0 && sqliteOk && (pmCheck ? pmCheck.ok : true);
     const report: VerificationReport = {
       ok,
       verifiedAt: Date.now(),
@@ -1002,10 +1029,10 @@ export async function verifyRegionIntegrity(regionId: string): Promise<{
       activeFileName: record.activeFileName,
       ...(pmCheck ? { pmtilesCheck: pmCheck } : {}),
       sqliteCheck: {
-        ok: sqVerify.ok,
-        sha256: record.sqliteSha256,
+        ok: sqliteOk,
+        sha256: sqliteSha || record.sqliteSha256,
         expectedSha256: record.sqliteSha256,
-        shaMatched: record.sqliteSha256 ? true : null,
+        shaMatched: sqliteShaMatched,
         quickCheckOk: sqVerify.quickCheckOk,
         tablesOk: sqVerify.tablesOk,
         indexesOk: sqVerify.indexesOk,

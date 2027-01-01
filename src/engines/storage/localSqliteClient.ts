@@ -98,7 +98,7 @@ export async function importLocalSqliteFromResumable(params: {
       pkgKey: params.pkgKey,
       chunkCount: params.chunkCount,
       totalBytes: params.totalBytes,
-      deleteStagingAfter: params.deleteStagingAfter ?? true,
+      deleteStagingAfter: params.deleteStagingAfter ?? false,
     },
     params.onProgress ? (p) => params.onProgress?.(p.writtenBytes, p.totalBytes) : undefined
   );

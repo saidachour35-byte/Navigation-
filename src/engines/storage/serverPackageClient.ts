@@ -537,8 +537,8 @@ export async function downloadAndActivateRegionalPackage(params: {
       pkgKey: sqliteDl.state.key,
       chunkCount: sqliteDl.state.chunkCount,
       totalBytes: sqliteDl.state.totalBytes,
-      // Delete duplicate raw staging copy in OPFS after verified import to halve device storage
-      deleteStagingAfter: sqliteDl.state.storageBackend === 'opfs',
+      // Keep raw OPFS file intact so SHA-256 integrity verification can read and verify it
+      deleteStagingAfter: false,
       onProgress: (written, total) => {
         const importPct = total > 0 ? 92 + Math.round((written / total) * 5) : 95;
         emitProgress('verifying', 'verify', Math.min(97, importPct));

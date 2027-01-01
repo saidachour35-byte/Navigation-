@@ -961,15 +961,15 @@ export async function verifyRegionIntegrity(regionId: string): Promise<{
         if (pmBlob) {
           const pmSha = await computeBlobSha256(pmBlob);
           const expectedPmSha = record.pmtilesSha256 || pmState.expectedSha256 || undefined;
-          const shaMatched = expectedPmSha ? pmSha === expectedPmSha : null;
+          const shaMatched = expectedPmSha ? pmSha.toLowerCase() === expectedPmSha.toLowerCase() : false;
           if (shaMatched === false) {
-            failureReasons.push('Server PMTiles SHA-256 mismatch.');
+            failureReasons.push(`Server PMTiles SHA-256 mismatch (expected ${expectedPmSha}, got ${pmSha}).`);
           }
           const reg = await inspectPmtilesBlob(`server-pkg-${regionId}`, pmState.fileName, pmBlob, pmState.updatedAt);
           const pmVerify = await verifyRegisteredPmtiles(reg);
           failureReasons.push(...pmVerify.failureReasons);
           pmCheck = {
-            ok: pmVerify.ok && shaMatched !== false,
+            ok: pmVerify.ok && shaMatched === true,
             sha256: pmSha,
             expectedSha256: expectedPmSha,
             shaMatched,
@@ -980,10 +980,16 @@ export async function verifyRegionIntegrity(regionId: string): Promise<{
             sampleTileOk: pmVerify.sampleTileOk,
             sampleZoom: pmVerify.sampleZoom,
           };
+        } else {
+          failureReasons.push(`PMTiles file "${pmState.fileName}" could not be accessed or read from storage.`);
         }
       } catch (err) {
         failureReasons.push(`PMTiles verification error: ${err instanceof Error ? err.message : String(err)}`);
       }
+    } else if (!pmState) {
+      failureReasons.push(`PMTiles download state record not found for region ${regionId}.`);
+    } else {
+      failureReasons.push(`PMTiles download is incomplete (current status: ${pmState.status}).`);
     }
 
     let sqliteSha: string | undefined;
@@ -1000,16 +1006,29 @@ export async function verifyRegionIntegrity(regionId: string): Promise<{
         if (sqBlob) {
           sqliteSha = await computeBlobSha256(sqBlob);
           const expectedSqSha = record.sqliteSha256 || sqState.expectedSha256 || undefined;
-          sqliteShaMatched = expectedSqSha ? sqliteSha.toLowerCase() === expectedSqSha.toLowerCase() : false;
-          if (sqliteShaMatched === false) {
-            failureReasons.push(`Server SQLite SHA-256 mismatch (expected ${expectedSqSha}, got ${sqliteSha}).`);
+          if (expectedSqSha) {
+            sqliteShaMatched = sqliteSha.toLowerCase() === expectedSqSha.toLowerCase();
+            if (!sqliteShaMatched) {
+              failureReasons.push(`Server SQLite SHA-256 mismatch (expected ${expectedSqSha}, got ${sqliteSha}).`);
+            }
+          } else {
+            sqliteShaMatched = false;
+            failureReasons.push('Expected SQLite SHA-256 fingerprint is missing from metadata.');
           }
+        } else {
+          sqliteShaMatched = false;
+          failureReasons.push(`SQLite file "${sqState.fileName}" could not be accessed or read from storage.`);
         }
       } catch (err) {
+        sqliteShaMatched = false;
         failureReasons.push(`SQLite SHA-256 error: ${err instanceof Error ? err.message : String(err)}`);
       }
+    } else if (!sqState) {
+      sqliteShaMatched = null;
+      failureReasons.push(`SQLite download state record not found for region ${regionId}.`);
     } else {
-      sqliteShaMatched = record.sqliteSha256 ? true : null;
+      sqliteShaMatched = false;
+      failureReasons.push(`SQLite download is incomplete (current status: ${sqState.status}, downloaded ${sqState.downloadedBytes} of ${sqState.totalBytes} bytes).`);
     }
 
     const sqVerify = await verifyLocalSqliteIntegrity(regionId);
@@ -1020,8 +1039,8 @@ export async function verifyRegionIntegrity(regionId: string): Promise<{
       failureReasons.push('Package is marked partial/incomplete coverage.');
     }
 
-    const sqliteOk = sqVerify.ok && sqliteShaMatched !== false;
-    const ok = failureReasons.length === 0 && sqliteOk && (pmCheck ? pmCheck.ok : true);
+    const sqliteOk = sqVerify.ok && sqliteShaMatched === true;
+    const ok = failureReasons.length === 0 && sqliteOk && Boolean(pmCheck?.ok);
     const report: VerificationReport = {
       ok,
       verifiedAt: Date.now(),

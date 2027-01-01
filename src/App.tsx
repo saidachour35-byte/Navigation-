@@ -110,13 +110,17 @@ import { GpsWatchHandle, getSingleGpsFix, startGpsWatch } from './engines/naviga
 import {
   announceManeuver,
   announceReroute,
+  speakTextWithStatus,
   stopSpeaking,
   unlockAudioPlayback,
 } from './engines/voice/voiceSystem';
 import {
+  parseYesNoResponse,
+  speakAndWait,
   startVoiceListening,
   VoiceListenHandle,
 } from './engines/voice/voiceSearch';
+import { searchPlaces } from './engines/search/searchEngine';
 import {
   closestPointOnRoute,
   distanceAlongRouteMeters,
@@ -243,6 +247,7 @@ export default function App() {
   const [voiceTranscript, setVoiceTranscript] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [voiceInjectedQuery, setVoiceInjectedQuery] = useState<{ text: string; seq: number } | null>(null);
+  const [voiceTargetPlace, setVoiceTargetPlace] = useState<PlaceResult | null>(null);
   const voiceListenRef = useRef<VoiceListenHandle | null>(null);
   const voiceSessionRef = useRef<number>(0);
 
@@ -320,18 +325,13 @@ export default function App() {
               (plannedLen > 0
                 ? Math.min(92, Math.round((c.completedTileKeys.length / plannedLen) * 88))
                 : 0);
-            const catReg = getCatalogRegionById(uiRegionId);
-            const catExpectedMb = catReg
-              ? catReg.estimatedFullSizeMB + (catReg.estimatedAerialMB ?? 0) + (catReg.estimatedDemMB ?? 0)
-              : 0;
-            const catExpectedBytes = catExpectedMb > 0 ? catExpectedMb * 1024 * 1024 : 0;
             next[uiRegionId] = {
               regionId: uiRegionId,
               status: c.status === 'error' ? 'error' : 'paused',
               phase: c.phase ?? 'tiles',
               progress: pct,
               downloadedBytes: c.downloadedBytes,
-              totalEstimateBytes: Math.max(c.downloadedBytes, catExpectedBytes, plannedLen * 65_000, 2_500_000),
+              totalEstimateBytes: c.downloadedBytes,
               tileDone: c.completedTileKeys.length,
               tileTotal: plannedLen,
               isUpdate: Boolean(c.isUpdate),
@@ -1162,24 +1162,83 @@ export default function App() {
     ]
   );
 
-  const cancelVoiceSearch = useCallback(() => {
-    voiceSessionRef.current += 1;
-    voiceListenRef.current?.stop(false);
-    voiceListenRef.current = null;
-    stopSpeaking();
-    setVoicePhase('idle');
-    setVoiceTranscript('');
-    setVoiceError(null);
-  }, []);
+  const cancelVoiceSearch = useCallback(
+    (speakCancelNotice = false) => {
+      voiceSessionRef.current += 1;
+      voiceListenRef.current?.stop(false);
+      voiceListenRef.current = null;
+      stopSpeaking();
+      setVoicePhase('idle');
+      setVoiceTranscript('');
+      setVoiceError(null);
+      setVoiceTargetPlace(null);
+
+      if (speakCancelNotice && settings.voice.enabled) {
+        const cancelMsg =
+          settings.language === 'ar'
+            ? 'تم إلغاء الملاحة.'
+            : settings.language === 'de'
+              ? 'Navigation abgebrochen.'
+              : settings.language === 'tr'
+                ? 'Navigasyon iptal edildi.'
+                : 'Navigation cancelled.';
+        void speakTextWithStatus(
+          cancelMsg,
+          settings.voice.language,
+          settings.voice.volume,
+          settings.voice.voiceName
+        );
+      }
+    },
+    [settings.language, settings.voice]
+  );
 
   const handleStopVoiceListening = useCallback(() => {
-    if (voicePhase !== 'listening-query') return;
+    if (voicePhase !== 'listening-query' && voicePhase !== 'listening-confirm') return;
     if (voiceTranscript.trim()) {
       voiceListenRef.current?.stop(true);
     } else {
-      cancelVoiceSearch();
+      cancelVoiceSearch(false);
     }
   }, [cancelVoiceSearch, voicePhase, voiceTranscript]);
+
+  const handleConfirmVoiceNavigation = useCallback(
+    async (placeOverride?: PlaceResult) => {
+      const place = placeOverride ?? voiceTargetPlace;
+      if (!place) {
+        cancelVoiceSearch(false);
+        return;
+      }
+      voiceSessionRef.current += 1;
+      voiceListenRef.current?.stop(false);
+      voiceListenRef.current = null;
+      stopSpeaking();
+      setVoicePhase('idle');
+      setVoiceTranscript('');
+      setVoiceError(null);
+      setVoiceTargetPlace(null);
+      setDrawer('none');
+
+      if (settings.voice.enabled) {
+        void speakTextWithStatus(
+          t.voiceStartingNav,
+          settings.voice.language,
+          settings.voice.volume,
+          settings.voice.voiceName
+        );
+      }
+
+      await startNavigation();
+    },
+    [
+      cancelVoiceSearch,
+      settings.language,
+      settings.voice,
+      startNavigation,
+      t.voiceStartingNav,
+      voiceTargetPlace,
+    ]
+  );
 
   const handleStartVoiceSearch = useCallback(() => {
     if (voicePhase === 'listening-query' || voicePhase === 'listening-confirm') {
@@ -1193,6 +1252,7 @@ export default function App() {
     stopSpeaking();
     setVoiceTranscript('');
     setVoiceError(null);
+    setVoiceTargetPlace(null);
     setVoicePhase('listening-query');
 
     const mapVoiceError = (code: string) => {
@@ -1214,11 +1274,13 @@ export default function App() {
     };
 
     const handle = startVoiceListening(settings.language, {
+      mode: 'query',
+      silenceTimeoutMs: 2800,
       onInterim: (text) => {
         if (voiceSessionRef.current !== sessionId) return;
         setVoiceTranscript(text);
       },
-      onResult: (spokenText) => {
+      onResult: async (spokenText) => {
         if (voiceSessionRef.current !== sessionId) return;
         voiceListenRef.current = null;
         const cleanText = spokenText.trim();
@@ -1227,12 +1289,115 @@ export default function App() {
           setVoicePhase('error');
           return;
         }
-        // Populate the search box directly and run automatic search to display results
-        setVoicePhase('idle');
-        setVoiceTranscript('');
-        setVoiceError(null);
-        setVoiceInjectedQuery({ text: cleanText, seq: Date.now() });
-        setDrawer('search');
+
+        setVoiceTranscript(cleanText);
+        setVoicePhase('searching');
+
+        try {
+          const searchRes = await searchPlaces({
+            query: cleanText,
+            near: gps.position ?? standbyPosition,
+            limit: 5,
+            offlineOnly: isOnline === false,
+            lang: settings.language,
+          });
+
+          if (voiceSessionRef.current !== sessionId) return;
+
+          if (!searchRes.results || searchRes.results.length === 0) {
+            setVoicePhase('not-found');
+            if (settings.voice.enabled) {
+              await speakAndWait(
+                t.voiceNotFound,
+                settings.voice.language,
+                settings.voice.volume,
+                settings.voice.voiceName
+              );
+            }
+            return;
+          }
+
+          const bestPlace = searchRes.results[0];
+          setVoiceTargetPlace(bestPlace);
+          setSelectedPlace(bestPlace);
+          setFollowCar(false);
+          setIsNavigating(false);
+          setHasArrived(false);
+          mapRef.current?.flyTo([bestPlace.lon, bestPlace.lat], 16.0, settings.map.defaultPitch);
+
+          // Calculate route preview immediately so it's ready when user confirms
+          void calculateRouteTo(bestPlace, undefined, { searchQuery: cleanText });
+
+          setVoicePhase('confirming');
+
+          // Confirmation dialogue in user's language
+          const placeDisplayName = bestPlace.name || cleanText;
+          const confirmPrompt =
+            settings.language === 'ar'
+              ? `وجدت ${placeDisplayName}. هل تريد الانطلاق؟`
+              : settings.language === 'de'
+                ? `Ich habe ${placeDisplayName} gefunden. Möchtest du die Navigation starten?`
+                : settings.language === 'tr'
+                  ? `${placeDisplayName} bulundu. Navigasyonu başlatmak istiyor musunuz?`
+                  : `Found ${placeDisplayName}. Would you like to start navigation?`;
+
+          if (settings.voice.enabled) {
+            await speakAndWait(
+              confirmPrompt,
+              settings.voice.language,
+              settings.voice.volume,
+              settings.voice.voiceName
+            );
+          }
+
+          if (voiceSessionRef.current !== sessionId) return;
+
+          // Transition to listening for confirmation
+          setVoicePhase('listening-confirm');
+
+          const confirmHandle = startVoiceListening(settings.language, {
+            mode: 'confirm',
+            silenceTimeoutMs: 2200,
+            onInterim: (interimText) => {
+              if (voiceSessionRef.current !== sessionId) return;
+              setVoiceTranscript(interimText);
+              const verdict = parseYesNoResponse(interimText);
+              if (verdict === 'yes') {
+                confirmHandle?.stop(false);
+                void handleConfirmVoiceNavigation(bestPlace);
+              } else if (verdict === 'no') {
+                confirmHandle?.stop(false);
+                cancelVoiceSearch(true);
+              }
+            },
+            onResult: (finalText) => {
+              if (voiceSessionRef.current !== sessionId) return;
+              voiceListenRef.current = null;
+              const verdict = parseYesNoResponse(finalText);
+              if (verdict === 'yes') {
+                void handleConfirmVoiceNavigation(bestPlace);
+              } else if (verdict === 'no') {
+                cancelVoiceSearch(true);
+              } else {
+                setVoicePhase('confirming');
+              }
+            },
+            onError: () => {
+              if (voiceSessionRef.current !== sessionId) return;
+              voiceListenRef.current = null;
+              setVoicePhase('confirming');
+            },
+          });
+
+          if (voiceSessionRef.current === sessionId) {
+            voiceListenRef.current = confirmHandle;
+          } else {
+            confirmHandle?.stop(false);
+          }
+        } catch {
+          if (voiceSessionRef.current !== sessionId) return;
+          setVoicePhase('not-found');
+        }
       },
       onError: (code) => {
         if (voiceSessionRef.current !== sessionId) return;
@@ -1248,11 +1413,20 @@ export default function App() {
       handle?.stop(false);
     }
   }, [
+    calculateRouteTo,
+    cancelVoiceSearch,
+    gps.position,
+    handleConfirmVoiceNavigation,
     handleStopVoiceListening,
+    isOnline,
     settings.language,
+    settings.map.defaultPitch,
+    settings.voice,
+    standbyPosition,
     t.voiceNetworkError,
     t.voiceNoMicrophone,
     t.voiceNoSpeech,
+    t.voiceNotFound,
     t.voicePermissionDenied,
     t.voiceServiceUnavailable,
     t.voiceUnavailable,
@@ -1497,18 +1671,45 @@ export default function App() {
       }
 
       if (!meta) return;
-      try {
-        await downloadOfflineRegionBundle({
-          regionId,
-          ...meta,
-          onProgress: (p) => {
-            setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
+      const isCatalog = Boolean(getCatalogRegionById(regionId));
+      if (isCatalog) {
+        setProgressMap((prev) => ({
+          ...prev,
+          [regionId]: {
+            regionId,
+            status: 'error',
+            phase: 'verify',
+            progress: 0,
+            downloadedBytes: 0,
+            totalEstimateBytes: 0,
+            tileDone: 0,
+            tileTotal: 0,
+            error:
+              settings.language === 'ar'
+                ? 'الحزمة الإقليمية المعتمدة (PMTiles + SQLite) غير متوفرة على الخادم بعد'
+                : settings.language === 'de'
+                  ? 'Verifiziertes Regionalpaket (PMTiles + SQLite) auf dem Server noch nicht verfügbar'
+                  : 'Verified regional package (PMTiles + SQLite) not available on server yet',
           },
-        });
-        downloadMetaRef.current.delete(regionId);
-        await refreshRegions();
-      } catch (err) {
-        if (err instanceof Error && err.message === 'paused') return;
+        }));
+        return;
+      }
+
+      // Only custom user bounding boxes use tile bundle downloader
+      if (meta.sourceType === 'custom-area') {
+        try {
+          await downloadOfflineRegionBundle({
+            regionId,
+            ...meta,
+            onProgress: (p) => {
+              setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
+            },
+          });
+          downloadMetaRef.current.delete(regionId);
+          await refreshRegions();
+        } catch (err) {
+          if (err instanceof Error && err.message === 'paused') return;
+        }
       }
     },
     [handleUpdateRegion, refreshRegions, settings.language]
@@ -2252,12 +2453,12 @@ export default function App() {
           <VoiceSearchCard
             phase={voicePhase}
             transcript={voiceTranscript}
-            matchedName={null}
+            matchedName={voiceTargetPlace ? voiceTargetPlace.name : null}
             errorMessage={voiceError}
-            onConfirmStart={cancelVoiceSearch}
+            onConfirmStart={() => void handleConfirmVoiceNavigation()}
             onStopListening={handleStopVoiceListening}
             onRetry={handleStartVoiceSearch}
-            onCancel={cancelVoiceSearch}
+            onCancel={() => cancelVoiceSearch(voicePhase === 'confirming' || voicePhase === 'listening-confirm')}
             t={t}
           />
         )}

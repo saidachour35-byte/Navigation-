@@ -132,7 +132,7 @@ function getUpdateLabels(lang: SupportedLanguage) {
         partialOrFailedLabel: 'حزمة جزئية ناقصة',
         partialBadge: 'حزمة جزئية (معاينة)',
         importFullPmtilesBtn: 'استيراد PMTiles كامل',
-        finalizePreviewBtn: 'تفعيل كمعاينة (106 MB)',
+        finalizePreviewBtn: 'تفعيل كمعاينة جزئية',
       };
     case 'de':
       return {
@@ -158,7 +158,7 @@ function getUpdateLabels(lang: SupportedLanguage) {
         partialOrFailedLabel: 'Unvollständiges Paket',
         partialBadge: 'Teilweises Paket (Vorschau)',
         importFullPmtilesBtn: 'PMTiles importieren',
-        finalizePreviewBtn: 'Vorschau aktivieren (106 MB)',
+        finalizePreviewBtn: 'Vorschau aktivieren',
       };
     case 'tr':
       return {
@@ -184,7 +184,7 @@ function getUpdateLabels(lang: SupportedLanguage) {
         partialOrFailedLabel: 'Eksik paket',
         partialBadge: 'Kısmi paket (Önizleme)',
         importFullPmtilesBtn: 'PMTiles içe aktar',
-        finalizePreviewBtn: 'Önizlemeyi etkinleştir (106 MB)',
+        finalizePreviewBtn: 'Önizlemeyi etkinleştir',
       };
     default:
       return {
@@ -210,7 +210,7 @@ function getUpdateLabels(lang: SupportedLanguage) {
         partialOrFailedLabel: 'Partial bundle',
         partialBadge: 'Partial bundle (Preview)',
         importFullPmtilesBtn: 'Import PMTiles',
-        finalizePreviewBtn: 'Activate preview (106 MB)',
+        finalizePreviewBtn: 'Activate preview',
       };
   }
 }
@@ -243,19 +243,20 @@ function formatDownloadError(
     const parts = rawError.startsWith('PARTIAL_BUNDLE:') ? rawError.split(':') : null;
     const tileCount = parts?.[1]
       ? Number(parts[1]).toLocaleString(lang === 'de' ? 'de-DE' : 'en-US')
-      : '1.124';
-    const dlStr = downloadedBytes ? formatBytes(downloadedBytes) : '106.2 MB';
-    const expStr = expectedBytes ? formatBytes(expectedBytes) : '~2.27 GB';
+      : '';
+    const dlStr = downloadedBytes ? formatBytes(downloadedBytes) : getUnknownSizeLabel(lang);
+    const expStr = expectedBytes ? formatBytes(expectedBytes) : getUnknownSizeLabel(lang);
+    const tilePrefix = tileCount ? `${tileCount} ` : '';
 
     switch (lang) {
       case 'de':
-        return `Unvollständiges Paket: ${tileCount} Kacheln (${dlStr} von ${expStr}) gespeichert. Adressindex & Hausnummern unvollständig (nur Straßen in Kerngebieten). Bitte „PMTiles importieren“ für lückenlose Hausnummern nutzen.`;
+        return `Unvollständiges Paket: ${tilePrefix}(${dlStr} von ${expStr}) gespeichert. Adressindex & Hausnummern unvollständig. Bitte „PMTiles importieren“ für vollständige Daten nutzen.`;
       case 'ar':
-        return `حزمة جزئية ناقصة: تم تنزيل ${tileCount} بلاطة (${dlStr} من أصل ${expStr}). فهرس العناوين وأرقام المنازل غير مكتمل (شوارع رئيسية فقط). يرجى استيراد ملف PMTiles للحصول على كافة العناوين.`;
+        return `حزمة جزئية غير مكتملة: تم تنزيل ${tilePrefix}(${dlStr} من أصل ${expStr}). فهرس العناوين وأرقام المنازل غير مكتمل. يرجى استيراد ملف PMTiles كامل للحصول على البيانات الشاملة.`;
       case 'tr':
-        return `Eksik paket: ${tileCount} karo (${dlStr} / ${expStr}) kaydedildi. Adres dizini ve kapı numaraları eksik. Tüm kapı numaraları için lütfen „PMTiles içe aktar“ı kullanın.`;
+        return `Eksik paket: ${tilePrefix}(${dlStr} / ${expStr}) kaydedildi. Adres dizini ve kapı numaraları eksik. Eksiksiz veri için lütfen „PMTiles içe aktar“ı kullanın.`;
       default:
-        return `Partial bundle: ${tileCount} tiles (${dlStr} of ${expStr}) saved. Address index and house numbers incomplete. Please use "Import PMTiles" for complete house numbers.`;
+        return `Partial bundle: ${tilePrefix}(${dlStr} of ${expStr}) saved. Address index and house numbers incomplete. Please use "Import PMTiles" for complete data.`;
     }
   }
 
@@ -271,16 +272,16 @@ function NrwDiagnosticCard({
   onImportPmtiles,
 }: {
   lang: SupportedLanguage;
-  tileDone: number;
-  tileTotal: number;
+  tileDone?: number;
+  tileTotal?: number;
   downloadedBytes?: number;
   expectedBytes?: number;
   onImportPmtiles?: () => void;
 }) {
-  const dlStr = formatBytes(downloadedBytes || 111364210);
-  const expStr = formatBytes(expectedBytes || 2439127040);
-  const formattedDone = (tileDone || 1124).toLocaleString(lang === 'de' ? 'de-DE' : 'en-US');
-  const formattedTotal = (tileTotal || 1124).toLocaleString(lang === 'de' ? 'de-DE' : 'en-US');
+  const dlStr = downloadedBytes ? formatBytes(downloadedBytes) : getUnknownSizeLabel(lang);
+  const expStr = expectedBytes ? formatBytes(expectedBytes) : getUnknownSizeLabel(lang);
+  const formattedDone = (tileDone ?? 0).toLocaleString(lang === 'de' ? 'de-DE' : 'en-US');
+  const formattedTotal = (tileTotal ?? 0).toLocaleString(lang === 'de' ? 'de-DE' : 'en-US');
 
   const content = (() => {
     switch (lang) {
@@ -288,52 +289,52 @@ function NrwDiagnosticCard({
         return {
           title: 'Diagnosebericht zur NRW-Abdeckung',
           tilesLabel: 'Kacheln (Tiles)',
-          tilesDesc: `${formattedDone} / ${formattedTotal} Kacheln geladen (100% des Online-Ausschnitts; Vollpaket erfordert ~35.000 Kacheln / ~2,27 GB).`,
+          tilesDesc: `${formattedDone} / ${formattedTotal} Kacheln geladen. Vollpaket erfordert die offizielle regionale PMTiles-Datei.`,
           addrLabel: 'Adress- & Hausnummern-Index',
-          addrDesc: 'Straßennetzwerk & Ballungsräume verfügbar. Exakte Hausnummern und Wohnstraßen fehlen im Online-Tile-Dienst und sind nur im PMTiles-Paket enthalten.',
+          addrDesc: 'Straßennetzwerk & Ballungsräume verfügbar. Exakte Hausnummern und Wohnstraßen fehlen im Online-Tile-Dienst und sind im PMTiles-Paket enthalten.',
           storageLabel: 'Speicher & HTTP-Status',
           storageDesc: `${dlStr} erfolgreich in IndexedDB gespeichert · 0 Übertragungsfehler (Verbindung stabil).`,
           guidanceLabel: 'Empfohlene Lösung',
-          guidanceDesc: 'Der Online-Kacheldienst bietet kein 2,27 GB Gesamtpaket im Browser. Für lückenlose Offline-Navigation nutzen Sie „PMTiles importieren“.',
+          guidanceDesc: 'Für lückenlose Offline-Navigation nutzen Sie „PMTiles importieren“.',
           importBtn: 'PMTiles importieren',
         };
       case 'ar':
         return {
           title: 'تقرير تشخيص تغطية ولاية NRW',
           tilesLabel: 'البلاطات (Tiles)',
-          tilesDesc: `${formattedDone} / ${formattedTotal} بلاطة مكتملة (100% من خطة المتصفح؛ التغطية الشاملة تتطلب ~35,000 بلاطة / ~2.27 GB).`,
+          tilesDesc: `${formattedDone} / ${formattedTotal} بلاطة مكتملة. التغطية الشاملة تتطلب حزمة PMTiles الإقليمية الرسمية.`,
           addrLabel: 'فهرس العناوين وأرقام المنازل',
-          addrDesc: 'شبكة الطرق الرئيسية ومراكز المدن متوفرة. أرقام المنازل والشوارع الفرعية غير متوفرة في خدمة البلاطات المباشرة وموجودة فقط في حزمة PMTiles.',
+          addrDesc: 'شبكة الطرق ومراكز المدن متوفرة. أرقام المنازل الدقيقة متوفرة في حزمة PMTiles وقاعدة SQLite.',
           storageLabel: 'حالة التخزين والشبكة (HTTP)',
-          storageDesc: `تم حفظ ${dlStr} بنجاح في IndexedDB · لا توجد أي أخطاء في الشبكة أو التخزين.`,
+          storageDesc: `تم حفظ ${dlStr} بنجاح في IndexedDB · لا توجد أخطاء في الشبكة أو التخزين.`,
           guidanceLabel: 'الحل الموصى به',
-          guidanceDesc: 'خادم البلاطات المباشر لا يوفر حزمة 2.27 GB عبر المتصفح. للحصول على ملاحة أوفلاين شاملة مع أرقام المنازل استورد ملف PMTiles كامل.',
+          guidanceDesc: 'للحصول على ملاحة أوفلاين شاملة مع كافة أرقام المنازل، استورد ملف PMTiles كامل.',
           importBtn: 'استيراد ملف PMTiles كامل',
         };
       case 'tr':
         return {
           title: 'NRW Kapsama Teşhis Raporu',
           tilesLabel: 'Karolar (Tiles)',
-          tilesDesc: `${formattedDone} / ${formattedTotal} karo yüklendi (Tarayıcı planının %100'ü; Tam paket ~35.000 karo / ~2,27 GB gerektirir).`,
+          tilesDesc: `${formattedDone} / ${formattedTotal} karo yüklendi. Tam paket resmi bölgesel PMTiles dosyasını gerektirir.`,
           addrLabel: 'Adres & Kapı Numarası Dizini',
-          addrDesc: 'Yol ağı ve ana merkezler mevcut. Kapı numaraları ve ara sokaklar çevrimiçi karo servisinde bulunmaz, yalnızca PMTiles paketindedir.',
+          addrDesc: 'Yol ağı ve ana merkezler mevcut. Kapı numaraları PMTiles ve SQLite paketindedir.',
           storageLabel: 'Depolama & HTTP Durumu',
-          storageDesc: `${dlStr} başarıyla IndexedDB'ye kaydedildi · Ağ veya aktarım hatası yok.`,
+          storageDesc: `${dlStr} başarıyla IndexedDB'ye kaydedildi · Aktarım hatası yok.`,
           guidanceLabel: 'Önerilen Çözüm',
-          guidanceDesc: 'Çevrimiçi servis tarayıcıda 2,27 GB tam paket sağlamaz. Eksiksiz çevrimdışı navigasyon için „PMTiles içe aktar“ı kullanın.',
+          guidanceDesc: 'Eksiksiz çevrimdışı navigasyon için „PMTiles içe aktar“ı kullanın.',
           importBtn: 'PMTiles dosyasını içe aktar',
         };
       default:
         return {
           title: 'NRW Coverage Diagnostic Report',
           tilesLabel: 'Tiles Coverage',
-          tilesDesc: `${formattedDone} / ${formattedTotal} tiles loaded (100% of browser plan; full NRW requires ~35,000 tiles / ~2.27 GB).`,
+          tilesDesc: `${formattedDone} / ${formattedTotal} tiles loaded. Full coverage requires the official regional PMTiles archive.`,
           addrLabel: 'Address & House Numbers Index',
-          addrDesc: 'Road network and major city hubs available. House numbers and residential streets are omitted by the online tile service and only provided via PMTiles.',
+          addrDesc: 'Road network and major city hubs available. Exact house numbers are provided via PMTiles and SQLite.',
           storageLabel: 'Storage & HTTP Status',
           storageDesc: `${dlStr} successfully saved to IndexedDB · 0 network or storage errors.`,
           guidanceLabel: 'Recommended Solution',
-          guidanceDesc: 'The online tile server does not offer a 2.27 GB browser stream. For complete offline navigation with all house numbers, use "Import PMTiles".',
+          guidanceDesc: 'For complete offline navigation with all house numbers, use "Import PMTiles".',
           importBtn: 'Import PMTiles File',
         };
     }
@@ -1010,20 +1011,7 @@ function RegionDownloadRow({
   const [showDiagnostic, setShowDiagnostic] = useState(false);
   const ul = getUpdateLabels(lang);
   const effectiveRecord = activePmtilesReplacement ?? installedRecord;
-  const totalMb =
-    region.estimatedFullSizeMB +
-    (region.estimatedAerialMB ?? 0) +
-    (region.estimatedDemMB ?? 0);
-  const catalogExpectedBytes = totalMb > 0 ? totalMb * 1024 * 1024 : 0;
-  const displayExpectedBytes = progress
-    ? progress.activeEndpoint === 'server-package' && progress.totalEstimateBytes > 0
-      ? Math.max(progress.totalEstimateBytes, progress.downloadedBytes || 0)
-      : Math.max(
-          progress.totalEstimateBytes || 0,
-          progress.downloadedBytes || 0,
-          catalogExpectedBytes
-        )
-    : catalogExpectedBytes;
+  const displayExpectedBytes = progress?.totalEstimateBytes || effectiveRecord?.sizeBytes || 0;
 
   const isDownloading =
     progress && (progress.status === 'downloading' || progress.status === 'verifying');
@@ -1212,9 +1200,9 @@ function RegionDownloadRow({
                       <NrwDiagnosticCard
                         lang={lang}
                         tileDone={installedRecord.tileCount}
-                        tileTotal={1124}
+                        tileTotal={installedRecord.tileCount}
                         downloadedBytes={installedRecord.sizeBytes}
-                        expectedBytes={catalogExpectedBytes}
+                        expectedBytes={installedRecord.sizeBytes}
                         onImportPmtiles={onImportPmtilesClick}
                       />
                     </div>
@@ -1436,10 +1424,10 @@ function RegionDownloadRow({
             <div className="pt-1">
               <NrwDiagnosticCard
                 lang={lang}
-                tileDone={progress.tileDone ?? 1124}
-                tileTotal={progress.tileTotal ?? 1124}
+                tileDone={progress.tileDone ?? 0}
+                tileTotal={progress.tileTotal ?? 0}
                 downloadedBytes={progress.downloadedBytes}
-                expectedBytes={catalogExpectedBytes}
+                expectedBytes={progress.totalEstimateBytes}
                 onImportPmtiles={onImportPmtilesClick}
               />
             </div>

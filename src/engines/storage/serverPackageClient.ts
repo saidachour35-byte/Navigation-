@@ -305,11 +305,6 @@ export async function downloadServerPackageResumable(params: {
         await opfsWritable.close();
         opfsWritable = null;
       }
-
-      state.status = 'completed';
-      state.updatedAt = Date.now();
-      await idbPutMeta(state);
-      params.onProgress?.({ ...state });
     } catch (err) {
       if (opfsWritable) {
         try {
@@ -345,6 +340,13 @@ export async function downloadServerPackageResumable(params: {
       throw new Error(state.error);
     }
   }
+
+  // Set and persist 'completed' ONLY after successful SHA-256 verification
+  state.status = 'completed';
+  state.error = undefined;
+  state.updatedAt = Date.now();
+  await idbPutMeta(state);
+  params.onProgress?.({ ...state });
 
   return { state, fileOrBlob };
 }

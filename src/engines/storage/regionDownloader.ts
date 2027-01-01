@@ -417,17 +417,7 @@ export async function downloadOfflineRegionBundle(params: {
   let totalBytes = existingCursor?.downloadedBytes ?? 0;
   let lastProgress = existingCursor?.progress ?? 0;
   let lastPhase: RegionProgress['phase'] = existingCursor?.phase ?? 'tiles';
-  const catReg = getCatalogRegionById(regionId);
-  const catExpectedMb = catReg
-    ? catReg.estimatedFullSizeMB + (catReg.estimatedAerialMB ?? 0) + (catReg.estimatedDemMB ?? 0)
-    : 0;
-  const catExpectedBytes = catExpectedMb > 0 ? catExpectedMb * 1024 * 1024 : 0;
-  let totalEstimateBytes = Math.max(
-    catExpectedBytes,
-    totalBytes,
-    plannedTiles.length * 65_000,
-    2_500_000
-  );
+  let totalEstimateBytes = totalBytes;
   let snapshotVersion = existingCursor?.targetSnapshotVersion;
   let releaseDate = existingCursor?.targetReleaseDate;
 
@@ -636,7 +626,6 @@ export async function downloadOfflineRegionBundle(params: {
     );
     if (discoveredHubTiles.length > 0) {
       plannedTiles.push(...discoveredHubTiles);
-      totalEstimateBytes = Math.max(totalEstimateBytes, plannedTiles.length * 65_000);
       await downloadTileBatch(discoveredHubTiles, template, 46, 16);
 
       // Ingest newly fetched hub detail tiles into Places + Shields + secondary/tertiary/minor edges
@@ -1661,7 +1650,7 @@ export async function updateInstalledRegionAtomically(
   let totalBytes = activeCursor?.downloadedBytes ?? 0;
   let lastProgress = activeCursor?.progress ?? 0;
   let lastPhase: RegionProgress['phase'] = activeCursor?.phase ?? 'tiles';
-  let totalEstimateBytes = Math.max(existing.sizeBytes, plannedTiles.length * 65_000);
+  let totalEstimateBytes = existing.sizeBytes || totalBytes;
 
   const persistCursor = async (
     status: DownloadCursor['status'],
@@ -1878,7 +1867,7 @@ export async function updateInstalledRegionAtomically(
     );
     if (hubTiles.length > 0) {
       plannedTiles.push(...hubTiles);
-      totalEstimateBytes = Math.max(totalEstimateBytes, plannedTiles.length * 65_000);
+      totalEstimateBytes = Math.max(totalEstimateBytes, totalBytes);
       await downloadStagedBatch(hubTiles, 58, 22);
       for (const coord of hubTiles) {
         if (signal.aborted) throw new OsmRequestError('paused', 'paused');

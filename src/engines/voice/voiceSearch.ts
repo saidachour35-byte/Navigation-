@@ -82,22 +82,45 @@ async function ensureBrowserMicPermission(): Promise<'granted' | 'denied' | 'una
   }
 }
 
+export interface VoiceListeningOptions {
+  mode?: 'query' | 'confirm';
+  silenceTimeoutMs?: number;
+  maxSessionMs?: number;
+  onInterim?: (text: string) => void;
+  onResult: (finalText: string) => void;
+  onError: (code: string) => void;
+  onEnd?: () => void;
+}
+
 function startCapacitorNativeVoiceListening(
   lang: SupportedLanguage,
-  callbacks: {
-    onInterim?: (text: string) => void;
-    onResult: (finalText: string) => void;
-    onError: (code: string) => void;
-    onEnd?: () => void;
-  }
+  options: VoiceListeningOptions
 ): VoiceListenHandle {
+  const mode = options.mode ?? 'query';
+  const silenceTimeoutMs = options.silenceTimeoutMs ?? (mode === 'confirm' ? 2000 : 2800);
+  const maxSessionMs = options.maxSessionMs ?? (mode === 'confirm' ? 10000 : 25000);
+
   let cancelled = false;
   let delivered = false;
   let latestPartial = '';
+  let silenceTimer: number | null = null;
+  let sessionTimer: number | null = null;
   let removePartial: (() => Promise<void>) | null = null;
   let removeState: (() => Promise<void>) | null = null;
 
+  const clearTimers = () => {
+    if (silenceTimer !== null) {
+      window.clearTimeout(silenceTimer);
+      silenceTimer = null;
+    }
+    if (sessionTimer !== null) {
+      window.clearTimeout(sessionTimer);
+      sessionTimer = null;
+    }
+  };
+
   const cleanup = async () => {
+    clearTimers();
     try {
       await removePartial?.();
     } catch {
@@ -117,12 +140,25 @@ function startCapacitorNativeVoiceListening(
     if (delivered || cancelled) return;
     delivered = true;
     void cleanup();
+    void SpeechRecognition.stop().catch(() => {});
     if (clean) {
-      callbacks.onResult(clean);
+      options.onResult(clean);
     } else {
-      callbacks.onError('no-speech');
+      options.onError('no-speech');
     }
-    callbacks.onEnd?.();
+    options.onEnd?.();
+  };
+
+  const resetSilenceTimer = (currentText: string) => {
+    if (silenceTimer !== null) {
+      window.clearTimeout(silenceTimer);
+      silenceTimer = null;
+    }
+    if (currentText.trim() && !delivered && !cancelled) {
+      silenceTimer = window.setTimeout(() => {
+        finishWithText(latestPartial);
+      }, silenceTimeoutMs);
+    }
   };
 
   void (async () => {
@@ -131,8 +167,8 @@ function startCapacitorNativeVoiceListening(
       if (cancelled) return;
       if (!avail.available) {
         await cleanup();
-        callbacks.onError('service-unavailable');
-        callbacks.onEnd?.();
+        options.onError('service-unavailable');
+        options.onEnd?.();
         return;
       }
 
@@ -143,8 +179,8 @@ function startCapacitorNativeVoiceListening(
         if (cancelled) return;
         if (req.speechRecognition !== 'granted') {
           await cleanup();
-          callbacks.onError('permission-denied');
-          callbacks.onEnd?.();
+          options.onError('permission-denied');
+          options.onEnd?.();
           return;
         }
       }
@@ -154,7 +190,15 @@ function startCapacitorNativeVoiceListening(
         const first = data.matches?.[0]?.trim() ?? '';
         if (first) {
           latestPartial = first;
-          callbacks.onInterim?.(first);
+          options.onInterim?.(first);
+          if (mode === 'confirm') {
+            const yn = parseYesNoResponse(first);
+            if (yn === 'yes' || yn === 'no') {
+              finishWithText(first);
+              return;
+            }
+          }
+          resetSilenceTimer(first);
         }
       });
       removePartial = () => pHandle.remove();
@@ -166,6 +210,12 @@ function startCapacitorNativeVoiceListening(
         }
       });
       removeState = () => sHandle.remove();
+
+      sessionTimer = window.setTimeout(() => {
+        if (!delivered && !cancelled) {
+          finishWithText(latestPartial);
+        }
+      }, maxSessionMs);
 
       const res = await SpeechRecognition.start({
         language: BCP47_DEFAULT[lang],
@@ -184,28 +234,29 @@ function startCapacitorNativeVoiceListening(
       await cleanup();
       const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
       if (msg.includes('permission') || msg.includes('denied')) {
-        callbacks.onError('permission-denied');
+        options.onError('permission-denied');
       } else if (msg.includes('language') && (msg.includes('not supported') || msg.includes('unavailable'))) {
-        callbacks.onError('language-unavailable');
+        options.onError('language-unavailable');
       } else if (msg.includes('network') || msg.includes('offline')) {
-        callbacks.onError('network');
+        options.onError('network');
       } else if (msg.includes('no match') || msg.includes('no speech') || msg.includes('silence')) {
         if (latestPartial.trim()) {
           finishWithText(latestPartial);
           return;
         }
-        callbacks.onError('no-speech');
+        options.onError('no-speech');
       } else if (msg.includes('audio') || msg.includes('microphone') || msg.includes('record')) {
-        callbacks.onError('no-microphone');
+        options.onError('no-microphone');
       } else {
-        callbacks.onError('service-unavailable');
+        options.onError('service-unavailable');
       }
-      callbacks.onEnd?.();
+      options.onEnd?.();
     }
   })();
 
   return {
     stop: (deliverPartialIfAny = false) => {
+      clearTimers();
       if (deliverPartialIfAny && latestPartial.trim() && !delivered) {
         cancelled = false;
         void SpeechRecognition.stop().catch(() => {});
@@ -221,28 +272,71 @@ function startCapacitorNativeVoiceListening(
 
 export function startVoiceListening(
   lang: SupportedLanguage,
-  callbacks: {
-    onInterim?: (text: string) => void;
-    onResult: (finalText: string) => void;
-    onError: (code: string) => void;
-    onEnd?: () => void;
-  }
+  options: VoiceListeningOptions
 ): VoiceListenHandle | null {
   if (Capacitor.isNativePlatform()) {
-    return startCapacitorNativeVoiceListening(lang, callbacks);
+    return startCapacitorNativeVoiceListening(lang, options);
   }
 
   const Ctor = getRecognitionCtor();
   if (!Ctor) {
-    callbacks.onError('unsupported');
+    options.onError('unsupported');
     return null;
   }
+
+  const mode = options.mode ?? 'query';
+  const silenceTimeoutMs = options.silenceTimeoutMs ?? (mode === 'confirm' ? 2000 : 2800);
+  const maxSessionMs = options.maxSessionMs ?? (mode === 'confirm' ? 10000 : 25000);
 
   let aborted = false;
   let delivered = false;
   let errored = false;
+  let finalAccumulated = '';
   let latestTranscript = '';
   let rec: SpeechRecognitionLike | null = null;
+  let silenceTimer: number | null = null;
+  let sessionTimer: number | null = null;
+
+  const clearTimers = () => {
+    if (silenceTimer !== null) {
+      window.clearTimeout(silenceTimer);
+      silenceTimer = null;
+    }
+    if (sessionTimer !== null) {
+      window.clearTimeout(sessionTimer);
+      sessionTimer = null;
+    }
+  };
+
+  const finishWithResult = (txt: string) => {
+    const clean = txt.trim();
+    if (delivered || aborted) return;
+    delivered = true;
+    clearTimers();
+    try {
+      rec?.stop();
+    } catch {
+      // ignore
+    }
+    if (clean) {
+      options.onResult(clean);
+    } else {
+      options.onError('no-speech');
+    }
+    options.onEnd?.();
+  };
+
+  const resetSilenceTimer = (currentText: string) => {
+    if (silenceTimer !== null) {
+      window.clearTimeout(silenceTimer);
+      silenceTimer = null;
+    }
+    if (currentText.trim() && !delivered && !aborted) {
+      silenceTimer = window.setTimeout(() => {
+        finishWithResult(latestTranscript);
+      }, silenceTimeoutMs);
+    }
+  };
 
   const normalizeWebError = (raw: string): string => {
     const code = (raw || '').toLowerCase();
@@ -258,14 +352,14 @@ export function startVoiceListening(
     if (aborted) return;
     if (perm === 'denied') {
       errored = true;
-      callbacks.onError('permission-denied');
-      callbacks.onEnd?.();
+      options.onError('permission-denied');
+      options.onEnd?.();
       return;
     }
     if (perm === 'unavailable') {
       errored = true;
-      callbacks.onError('no-microphone');
-      callbacks.onEnd?.();
+      options.onError('no-microphone');
+      options.onEnd?.();
       return;
     }
 
@@ -273,77 +367,91 @@ export function startVoiceListening(
     rec.lang = BCP47_DEFAULT[lang];
     rec.interimResults = true;
     rec.maxAlternatives = 1;
-    rec.continuous = false;
+    // Keep continuous listening enabled so natural pauses between street and house number don't abort recognition
+    rec.continuous = true;
 
     rec.onresult = (event) => {
-      if (aborted) return;
+      if (aborted || delivered) return;
       let interim = '';
-      let finalText = '';
+      let chunkFinal = '';
       for (let i = 0; i < event.results.length; i++) {
         const r = event.results[i];
         const txt = r?.[0]?.transcript ?? '';
         if (r?.isFinal) {
-          finalText += txt;
+          chunkFinal += ' ' + txt;
         } else {
-          interim += txt;
+          interim += ' ' + txt;
         }
       }
-      const combined = (finalText || interim).trim();
+      if (chunkFinal.trim()) {
+        finalAccumulated = (finalAccumulated + ' ' + chunkFinal).trim();
+      }
+      const combined = (finalAccumulated + ' ' + interim).trim();
       if (combined) {
         latestTranscript = combined;
+        options.onInterim?.(combined);
       }
-      if (interim.trim() && callbacks.onInterim) {
-        callbacks.onInterim(interim.trim());
+
+      if (mode === 'confirm' && combined) {
+        const yn = parseYesNoResponse(combined);
+        if (yn === 'yes' || yn === 'no') {
+          finishWithResult(combined);
+          return;
+        }
       }
-      if (finalText.trim() && !delivered) {
-        delivered = true;
-        callbacks.onResult(finalText.trim());
-      }
+
+      resetSilenceTimer(combined);
     };
 
     rec.onerror = (event) => {
       if (aborted || delivered) return;
       if (event.error === 'aborted' && latestTranscript.trim()) {
-        delivered = true;
-        callbacks.onResult(latestTranscript.trim());
+        finishWithResult(latestTranscript);
         return;
       }
       if (event.error === 'aborted') return;
+      if (event.error === 'no-speech' && latestTranscript.trim()) {
+        finishWithResult(latestTranscript);
+        return;
+      }
       errored = true;
-      callbacks.onError(normalizeWebError(event.error));
+      clearTimers();
+      options.onError(normalizeWebError(event.error));
     };
 
     rec.onend = () => {
+      clearTimers();
       if (!aborted && !delivered && !errored) {
         if (latestTranscript.trim()) {
-          delivered = true;
-          callbacks.onResult(latestTranscript.trim());
+          finishWithResult(latestTranscript);
         } else {
-          callbacks.onError('no-speech');
+          options.onError('no-speech');
+          options.onEnd?.();
         }
       }
-      callbacks.onEnd?.();
     };
+
+    sessionTimer = window.setTimeout(() => {
+      if (!delivered && !aborted) {
+        finishWithResult(latestTranscript);
+      }
+    }, maxSessionMs);
 
     try {
       rec.start();
     } catch {
       errored = true;
-      callbacks.onError('service-unavailable');
-      callbacks.onEnd?.();
+      clearTimers();
+      options.onError('service-unavailable');
+      options.onEnd?.();
     }
   })();
 
   return {
     stop: (deliverPartialIfAny = false) => {
+      clearTimers();
       if (deliverPartialIfAny && latestTranscript.trim() && !delivered) {
-        delivered = true;
-        try {
-          rec?.stop();
-        } catch {
-          // ignore
-        }
-        callbacks.onResult(latestTranscript.trim());
+        finishWithResult(latestTranscript);
         return;
       }
       aborted = true;

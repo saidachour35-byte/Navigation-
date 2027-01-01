@@ -4,6 +4,21 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
+import {
+  ALLOWED_OFFLINE_REGIONS,
+  buildLivePolygonRegionPlan,
+  getExtractionJob,
+  listExtractedPackages,
+  resolveSafePackageFile,
+  startExtractionJob,
+  verifyExtractedPackageOnDisk,
+} from './server/offlinePipeline/pipelineManager.ts';
+import {
+  discoverLatestOpenFreeMapPlanetPmtiles,
+  OPENFREEMAP_FILES_INDEX_URL,
+  OPENFREEMAP_TILEJSON_URL,
+} from './server/offlinePipeline/openFreeMapDiscovery.ts';
+import { searchExtractedOsmSqlite } from './server/offlinePipeline/osmRegionalExtractor.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -484,198 +499,271 @@ app.post('/api/tts', async (req, res) => {
 });
 
 // =====================================================================
-// Phase 1 Offline Regional Extraction Endpoints (Read-only & Allowlisted)
-// Separates visual map tiles (OpenFreeMap) from search/address/POI/routing
-// sources (OpenStreetMap / Geofabrik .osm.pbf). Full Planet is NEVER
-// downloaded to the phone.
+// Phase 1 Offline Regional Extraction Endpoints (REAL Execution Pipeline)
+// - Visual map: discovers official OpenFreeMap Planet PMTiles via
+//   btrfs.openfreemap.com/files.txt and extracts regional `.pmtiles` v3
+//   using HTTP Byte-Range requests clipped to Geofabrik `.poly` borders.
+// - Search/Address/POI/Routing: downloads real Geofabrik `.osm.pbf`,
+//   parses in pure TypeScript, and writes standalone SQLite + FTS5 DB.
+// Full Planet (~88 GB) is NEVER downloaded to the phone or server disk.
 // =====================================================================
-const OFFLINE_ALLOWED_REGION_CATALOG: Record<
-  string,
-  {
-    id: string;
-    name: string;
-    countryCode: string;
-    bbox: [number, number, number, number];
-    zoomRange: [number, number];
-    geofabrikPbfUrl: string;
-  }
-> = {
-  'de-full': {
-    id: 'de-full',
-    name: 'Germany (Full)',
-    countryCode: 'DE',
-    bbox: [5.866, 47.27, 15.042, 55.058],
-    zoomRange: [5, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany-latest.osm.pbf',
-  },
-  'de-nw': {
-    id: 'de-nw',
-    name: 'North Rhine-Westphalia (Nordrhein-Westfalen)',
-    countryCode: 'DE',
-    bbox: [5.866, 50.323, 9.461, 52.531],
-    zoomRange: [6, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/nordrhein-westfalen-latest.osm.pbf',
-  },
-  'de-by': {
-    id: 'de-by',
-    name: 'Bavaria (Bayern)',
-    countryCode: 'DE',
-    bbox: [8.976, 47.27, 13.84, 50.564],
-    zoomRange: [6, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/bayern-latest.osm.pbf',
-  },
-  'de-bw': {
-    id: 'de-bw',
-    name: 'Baden-Württemberg',
-    countryCode: 'DE',
-    bbox: [7.511, 47.532, 10.495, 49.791],
-    zoomRange: [6, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf',
-  },
-  'de-ni': {
-    id: 'de-ni',
-    name: 'Lower Saxony (Niedersachsen)',
-    countryCode: 'DE',
-    bbox: [6.654, 51.295, 11.598, 53.894],
-    zoomRange: [6, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/niedersachsen-latest.osm.pbf',
-  },
+const activeRegionJobs = new Map<string, string>();
+const ALLOWED_DOWNLOAD_KINDS = new Set(['pmtiles', 'sqlite', 'manifest', 'poly']);
+const DOWNLOAD_CONTENT_TYPES: Record<string, string> = {
+  pmtiles: 'application/octet-stream',
+  sqlite: 'application/vnd.sqlite3',
+  manifest: 'application/json; charset=utf-8',
+  poly: 'text/plain; charset=utf-8',
 };
 
-const OFFLINE_ALLOWED_HOSTS = new Set(['tiles.openfreemap.org', 'download.geofabrik.de']);
-
-function serverLonLatToTile(lon: number, lat: number, z: number): { x: number; y: number } {
-  const n = Math.pow(2, z);
-  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
-  const latRad = (clampedLat * Math.PI) / 180;
-  return {
-    x: Math.floor(((lon + 180) / 360) * n),
-    y: Math.floor(((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n),
-  };
-}
-
-function serverCountTilesByZoom(
-  bbox: [number, number, number, number],
-  zoomRange: [number, number]
-): { byZoom: Record<number, number>; total: number } {
-  const byZoom: Record<number, number> = {};
-  let total = 0;
-  const [w, s, e, n] = bbox;
-  for (let z = zoomRange[0]; z <= zoomRange[1]; z++) {
-    const nw = serverLonLatToTile(w, n, z);
-    const se = serverLonLatToTile(e, s, z);
-    const c = (Math.abs(se.x - nw.x) + 1) * (Math.abs(se.y - nw.y) + 1);
-    byZoom[z] = c;
-    total += c;
-  }
-  return { byZoom, total };
-}
-
-async function probeAllowlistedUpstream(
-  rawUrl: string
-): Promise<{ ok: boolean; status?: number; contentLength?: number; lastModified?: string; error?: string }> {
-  let parsed: URL;
+app.get('/api/offline/sources', async (req, res) => {
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
   try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return { ok: false, error: 'Invalid URL' };
-  }
-  if (parsed.protocol !== 'https:' || !OFFLINE_ALLOWED_HOSTS.has(parsed.hostname)) {
-    return { ok: false, error: 'Host not in verified offline source allowlist' };
-  }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 6000);
-  try {
-    const r = await fetch(parsed.toString(), { method: 'HEAD', signal: ctrl.signal, redirect: 'manual' });
-    const lenHeader = r.headers.get('content-length');
-    return {
-      ok: r.status >= 200 && r.status < 400,
-      status: r.status,
-      contentLength: lenHeader ? Number(lenHeader) : undefined,
-      lastModified: r.headers.get('last-modified') ?? undefined,
-    };
+    const release = await discoverLatestOpenFreeMapPlanetPmtiles(forceRefresh);
+    res.json({
+      ok: true,
+      architecture: 'separated-visual-and-osm-data',
+      downloadsPlanetToPhone: false,
+      capabilities: {
+        nativePbfParser: true,
+        nodeSqliteFts5: true,
+        pmtilesRangeExtractor: true,
+        polygonBoundaryClipping: true,
+        cliBinariesPresent: false,
+      },
+      sources: {
+        visualMap: {
+          provider: 'OpenFreeMap',
+          discoveryIndexUrl: OPENFREEMAP_FILES_INDEX_URL,
+          tileJsonUrl: OPENFREEMAP_TILEJSON_URL,
+          tileJsonNote: 'Discovery metadata only — NOT a downloadable PMTiles archive.',
+          planetPmtilesUrl: release.planetPmtilesUrl,
+          planetMbtilesUrl: release.planetMbtilesUrl,
+          version: release.version,
+          osmDate: release.osmDate,
+          fileSizeBytes: release.fileSizeBytes,
+          sha256Expected: release.sha256Expected,
+          lastModified: release.lastModified,
+          acceptsRanges: release.acceptsRanges,
+          pmtilesHeader: release.pmtilesHeader,
+          vectorLayers: release.vectorLayers,
+          extractionMethod:
+            'Pure-Node HTTP Byte-Range extraction from official Planet PMTiles into standalone regional .pmtiles v3 clipped to Geofabrik .poly boundary.',
+        },
+        searchAndRouting: {
+          provider: 'OpenStreetMap / Geofabrik',
+          geofabrikRootUrl: 'https://download.geofabrik.de/',
+          format: 'osm.pbf -> standalone SQLite + FTS5',
+          datasets: [
+            'places (city/town/village/suburb/neighbourhood)',
+            'addresses (addr:street, addr:place, standalone housenumber, addr:interpolation, associatedStreet/street relations)',
+            'POIs & commercial services (nodes, way centroids, relation centers)',
+            'road ways/segments (osm_way_id, from/to osm_node_id, maxspeed, oneway, lanes, surface, access, turn:lanes, destination)',
+            'turn restrictions (type=restriction) and route relations (type=route)',
+          ],
+        },
+      },
+      supportedRegionIds: Object.keys(ALLOWED_OFFLINE_REGIONS),
+    });
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  } finally {
-    clearTimeout(timer);
+    res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to discover OpenFreeMap release',
+    });
   }
-}
-
-app.get('/api/offline/sources', (_req, res) => {
-  res.json({
-    ok: true,
-    architecture: 'separated-visual-and-osm-data',
-    downloadsPlanetToPhone: false,
-    sources: {
-      visualMap: {
-        provider: 'OpenFreeMap',
-        planetTileJsonUrl: 'https://tiles.openfreemap.org/planet',
-        officialSiteUrl: 'https://openfreemap.org/',
-        githubUrl: 'https://github.com/hyperknot/openfreemap',
-        formats: ['pmtiles', 'mbtiles', 'btrfs'],
-        extractionMethod: 'Regional bbox extract via `pmtiles extract` on server/desktop; never full planet download on phone.',
-      },
-      searchAndRouting: {
-        provider: 'OpenStreetMap / Geofabrik',
-        osmUrl: 'https://www.openstreetmap.org/',
-        geofabrikRootUrl: 'https://download.geofabrik.de/',
-        planetUrl: 'https://planet.openstreetmap.org/',
-        format: 'osm.pbf',
-        datasets: ['addresses (addr:*)', 'POIs & commercial services', 'road ways/nodes/relations/turn restrictions'],
-      },
-    },
-    supportedRegionIds: Object.keys(OFFLINE_ALLOWED_REGION_CATALOG),
-  });
 });
 
 app.get('/api/offline/region-plan', async (req, res) => {
   const regionId = String(req.query.regionId || '').trim();
-  const region = OFFLINE_ALLOWED_REGION_CATALOG[regionId];
+  if (!ALLOWED_OFFLINE_REGIONS[regionId]) {
+    res.status(400).json({
+      ok: false,
+      error: `Unsupported regionId. Allowed values: ${Object.keys(ALLOWED_OFFLINE_REGIONS).join(', ')}`,
+    });
+    return;
+  }
+  try {
+    const plan = await buildLivePolygonRegionPlan(regionId);
+    res.json({ ok: true, ...plan });
+  } catch (err) {
+    res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to build live polygon region plan',
+    });
+  }
+});
+
+app.post('/api/offline/extract', (req, res) => {
+  const body = (req.body || {}) as {
+    regionId?: unknown;
+    layers?: unknown;
+    visualMinZoom?: unknown;
+    visualMaxZoom?: unknown;
+    maxVisualTilesCap?: unknown;
+    forceDownload?: unknown;
+  };
+  const regionId = typeof body.regionId === 'string' ? body.regionId.trim() : '';
+  const region = ALLOWED_OFFLINE_REGIONS[regionId];
   if (!region) {
     res.status(400).json({
       ok: false,
-      error: `Unsupported regionId. Allowed values: ${Object.keys(OFFLINE_ALLOWED_REGION_CATALOG).join(', ')}`,
+      error: `Unsupported regionId. Allowed values: ${Object.keys(ALLOWED_OFFLINE_REGIONS).join(', ')}`,
     });
     return;
   }
 
-  const counts = serverCountTilesByZoom(region.bbox, region.zoomRange);
-  const [visualProbe, osmProbe] = await Promise.all([
-    probeAllowlistedUpstream('https://tiles.openfreemap.org/planet'),
-    probeAllowlistedUpstream(region.geofabrikPbfUrl),
-  ]);
+  const existingJobId = activeRegionJobs.get(regionId);
+  if (existingJobId) {
+    const existingJob = getExtractionJob(existingJobId);
+    if (existingJob && (existingJob.status === 'queued' || existingJob.status === 'running')) {
+      res.status(409).json({
+        ok: false,
+        error: `Extraction already running for region ${regionId}.`,
+        job: existingJob,
+      });
+      return;
+    }
+    activeRegionJobs.delete(regionId);
+  }
 
-  const bboxStr = region.bbox.map((v) => v.toFixed(4)).join(',');
-  const slug = region.id.replace(/[^a-z0-9_-]/gi, '_');
-  const pbfFile = region.geofabrikPbfUrl.split('/').pop() || `${slug}-latest.osm.pbf`;
+  let layers: Array<'visual' | 'osm'> | undefined;
+  if (Array.isArray(body.layers)) {
+    const valid = body.layers.filter((l): l is 'visual' | 'osm' => l === 'visual' || l === 'osm');
+    if (valid.length === 0) {
+      res.status(400).json({ ok: false, error: 'layers must include "visual" and/or "osm".' });
+      return;
+    }
+    layers = Array.from(new Set(valid));
+  }
 
-  res.json({
-    ok: true,
-    region: {
-      id: region.id,
-      name: region.name,
-      countryCode: region.countryCode,
-      bbox: region.bbox,
-      zoomRange: region.zoomRange,
-    },
-    coverage: {
-      fullCoverageTileCountsByZoom: counts.byZoom,
-      totalFullCoverageTiles: counts.total,
-      browserTileScrapingComplete: false,
-    },
-    upstreamChecks: {
-      openFreeMapPlanetTileJson: visualProbe,
-      geofabrikOsmPbf: osmProbe,
-    },
-    pipeline: {
-      downloadsPlanetToPhone: false,
-      serverNativeExtractorsImplemented: false,
-      note: 'Phase 1 provides verified source metadata, exact bbox tile counts, and separated extraction plans. Native `.osm.pbf` / Planet PMTiles binary extraction requires installing `pmtiles` and `osmium` CLI tools in a server worker (deferred to next phase).',
-      visualMapExtractCmd: `pmtiles extract <openfreemap-planet.pmtiles> ${slug}.pmtiles --bbox=${bboxStr} --minzoom=${region.zoomRange[0]} --maxzoom=${region.zoomRange[1]}`,
-      addressesExtractCmd: `osmium tags-filter ${pbfFile} nwr/addr:housenumber nwr/addr:street -o ${slug}-addresses.osm.pbf`,
-      poisExtractCmd: `osmium tags-filter ${pbfFile} nwr/amenity nwr/shop nwr/craft nwr/office nwr/healthcare nwr/tourism nwr/leisure nwr/public_transport -o ${slug}-pois.osm.pbf`,
-      routingExtractCmd: `osmium tags-filter ${pbfFile} w/highway w/route=ferry r/type=restriction r/type=route -o ${slug}-routing.osm.pbf`,
-    },
+  const parseZoom = (val: unknown, fallback: number): number | null => {
+    if (val === undefined || val === null || val === '') return fallback;
+    const n = Number(val);
+    if (!Number.isInteger(n) || n < 0 || n > 15) return null;
+    return n;
+  };
+
+  const visualMinZoom = parseZoom(body.visualMinZoom, region.zoomRange[0]);
+  const visualMaxZoom = parseZoom(body.visualMaxZoom, region.zoomRange[1]);
+  if (visualMinZoom === null || visualMaxZoom === null || visualMinZoom > visualMaxZoom) {
+    res.status(400).json({ ok: false, error: 'Invalid visualMinZoom / visualMaxZoom range.' });
+    return;
+  }
+
+  let maxVisualTilesCap: number | undefined;
+  if (body.maxVisualTilesCap !== undefined && body.maxVisualTilesCap !== null && body.maxVisualTilesCap !== '') {
+    const n = Number(body.maxVisualTilesCap);
+    if (!Number.isInteger(n) || n < 1 || n > 500_000) {
+      res.status(400).json({ ok: false, error: 'maxVisualTilesCap must be an integer between 1 and 500000.' });
+      return;
+    }
+    maxVisualTilesCap = n;
+  }
+
+  const job = startExtractionJob({
+    regionId,
+    layers,
+    visualMinZoom,
+    visualMaxZoom,
+    maxVisualTilesCap,
+    forceDownload: body.forceDownload === true,
+  });
+  activeRegionJobs.set(regionId, job.jobId);
+  res.status(202).json({ ok: true, job });
+});
+
+app.get('/api/offline/jobs/:jobId', (req, res) => {
+  const jobId = String(req.params.jobId || '').trim();
+  if (!/^job-[a-z0-9-]+$/i.test(jobId)) {
+    res.status(400).json({ ok: false, error: 'Invalid jobId format.' });
+    return;
+  }
+  const job = getExtractionJob(jobId);
+  if (!job) {
+    res.status(404).json({ ok: false, error: 'Job not found.' });
+    return;
+  }
+  res.json({ ok: true, job });
+});
+
+app.get('/api/offline/packages', (_req, res) => {
+  res.json({ ok: true, packages: listExtractedPackages() });
+});
+
+app.get('/api/offline/packages/:regionId/verify', async (req, res) => {
+  const regionId = String(req.params.regionId || '').trim();
+  if (!ALLOWED_OFFLINE_REGIONS[regionId]) {
+    res.status(400).json({ ok: false, error: 'Unsupported regionId.' });
+    return;
+  }
+  try {
+    const report = await verifyExtractedPackageOnDisk(regionId);
+    res.json(report);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Package verification failed',
+    });
+  }
+});
+
+app.get('/api/offline/packages/:regionId/search', (req, res) => {
+  const regionId = String(req.params.regionId || '').trim();
+  if (!ALLOWED_OFFLINE_REGIONS[regionId]) {
+    res.status(400).json({ ok: false, error: 'Unsupported regionId.' });
+    return;
+  }
+  const q = String(req.query.q || '').trim();
+  if (!q || q.length > 120) {
+    res.status(400).json({ ok: false, error: 'Query parameter q must be between 1 and 120 characters.' });
+    return;
+  }
+  const rawType = String(req.query.type || 'all').trim();
+  const type = rawType === 'address' || rawType === 'poi' ? rawType : 'all';
+  const rawLimit = Number(req.query.limit ?? 15);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 15;
+
+  const sqlitePath = resolveSafePackageFile(regionId, 'sqlite');
+  if (!sqlitePath) {
+    res.status(404).json({ ok: false, error: `No extracted SQLite database found for region ${regionId}.` });
+    return;
+  }
+
+  try {
+    const results = searchExtractedOsmSqlite({ sqliteDbPath: sqlitePath, query: q, type, limit });
+    res.json({ ok: true, regionId, query: q, type, count: results.length, results });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Offline SQLite search failed',
+    });
+  }
+});
+
+app.get('/api/offline/packages/:regionId/download/:kind', (req, res) => {
+  const regionId = String(req.params.regionId || '').trim();
+  const kind = String(req.params.kind || '').trim();
+  if (!ALLOWED_OFFLINE_REGIONS[regionId]) {
+    res.status(400).json({ ok: false, error: 'Unsupported regionId.' });
+    return;
+  }
+  if (!ALLOWED_DOWNLOAD_KINDS.has(kind)) {
+    res.status(400).json({ ok: false, error: 'Unsupported download kind.' });
+    return;
+  }
+  const filePath = resolveSafePackageFile(regionId, kind as 'pmtiles' | 'sqlite' | 'manifest' | 'poly');
+  if (!filePath) {
+    res.status(404).json({ ok: false, error: `File ${kind} not found for region ${regionId}.` });
+    return;
+  }
+  const fileName = path.basename(filePath);
+  res.setHeader('Content-Type', DOWNLOAD_CONTENT_TYPES[kind] || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.sendFile(filePath, (err) => {
+    if (err && !res.headersSent) {
+      res.status(500).json({ ok: false, error: 'Failed to stream extracted package file.' });
+    }
   });
 });
 

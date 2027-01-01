@@ -1,0 +1,99 @@
+{
+  "regionId": "de-hb",
+  "regionName": "Bremen",
+  "countryCode": "DE",
+  "bbox": [
+    8.480959,
+    53.01034,
+    8.991268,
+    53.61063
+  ],
+  "polygonBoundary": {
+    "sourceUrl": "https://download.geofabrik.de/europe/germany/bremen.poly",
+    "outerRings": 2,
+    "holes": 0,
+    "vertices": 319
+  },
+  "packageClass": "full-regional-package",
+  "visualMap": {
+    "regionId": "de-hb",
+    "outputPath": "/app/applet/data/offline/de-hb/de-hb.pmtiles",
+    "fileSizeBytes": 16014979,
+    "sha256": "b14046b94f5c9f892e366bbf0cedb4a8f99e41e89645185e2f01729a9d276a4b",
+    "sourcePlanetUrl": "https://btrfs.openfreemap.com/areas/planet/20261227_080001_pt/tiles.pmtiles",
+    "sourcePlanetVersion": "20261227_080001_pt",
+    "sourceOsmDate": "2026-12-21",
+    "zoomRangeRequested": [
+      6,
+      14
+    ],
+    "zoomRangeExtracted": [
+      6,
+      14
+    ],
+    "requiredPolygonTiles": 422,
+    "extractedTiles": 422,
+    "uniqueTilePayloads": 422,
+    "missingTiles": 0,
+    "failedTiles": 0,
+    "coveragePercent": 100,
+    "packageClass": "full-regional-package",
+    "verifiedByReadback": true,
+    "readbackSampleCount": 8,
+    "readbackPassedCount": 8,
+    "headerSummary": {
+      "specVersion": 3,
+      "minZoom": 6,
+      "maxZoom": 14,
+      "numAddressedTiles": 422,
+      "numTileEntries": 422,
+      "bounds": [
+        8.480959,
+        53.01034,
+        8.991268,
+        53.61063
+      ]
+    },
+    "extractedAt": "2027-01-01T10:19:05.133Z",
+    "warnings": []
+  },
+  "osmDatabase": {
+    "sourcePbfUrl": "https://download.geofabrik.de/europe/germany/bremen-latest.osm.pbf",
+    "resolvedPbfUrl": "https://download.geofabrik.de/europe/germany/bremen/bremen-261231.osm.pbf",
+    "pbfFilePath": "/app/applet/data/offline/de-hb/de-hb-latest.osm.pbf",
+    "pbfFileSizeBytes": 21347163,
+    "pbfSha256": "582fd2ffd8598830009f2ed3172e0a24e4e58bbfac3cc351404eda9c9f7107e0",
+    "sqliteDbPath": "/app/applet/data/offline/de-hb/de-hb.sqlite",
+    "sqliteFileSizeBytes": 99901440,
+    "sqliteSha256": "c5eae0c160253946bc0c4148636d2108f64bf83362dd603e76913b96ed5b0837",
+    "placesCount": 176,
+    "addressesDirectCount": 151913,
+    "addressesPlaceCount": 5,
+    "addressesStandaloneCount": 151,
+    "addressesInterpolatedCount": 167,
+    "addressesFromRelationsCount": 0,
+    "addressesTotalCount": 152236,
+    "addressesWithCityCount": 151564,
+    "addressesWithPostcodeCount": 129837,
+    "addressesWithSuburbCount": 152236,
+    "poisCount": 18417,
+    "poisFromNodesCount": 14864,
+    "poisFromWaysCount": 3539,
+    "poisFromRelationsCount": 14,
+    "roadWaysCount": 73454,
+    "roadSegmentsCount": 293779,
+    "roadWaysWithMaxspeedCount": 16204,
+    "roadWaysWithOnewayCount": 10845,
+    "roadWaysWithLanesCount": 8002,
+    "roadWaysWithSurfaceCount": 45667,
+    "turnRestrictionsCount": 1201,
+    "routeRelationsCount": 1208,
+    "fts5Enabled": true,
+    "boundaryPointsChecked": 500,
+    "boundaryPointsInside": 500,
+    "extractedAt": "2027-01-01T10:19:05.381Z",
+    "packageClass": "full-regional-package",
+    "warnings": []
+  },
+  "updatedAt": "2027-01-01T10:19:05.381Z"
+}

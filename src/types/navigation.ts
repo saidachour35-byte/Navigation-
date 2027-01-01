@@ -252,6 +252,7 @@ export type DownloadStatus =
   | 'downloading'
   | 'paused'
   | 'verifying'
+  | 'partial'
   | 'installed'
   | 'error'
   | 'update-available';
@@ -265,6 +266,42 @@ export interface RegionUpdateInfo {
   tileTemplate: string;
   checkedAt: number;
   hasMissingChunks?: boolean;
+}
+
+export interface VerificationReport {
+  ok: boolean;
+  verifiedAt: number;
+  packageVersion: string;
+  activeFileName?: string;
+  pmtilesCheck?: {
+    ok: boolean;
+    sha256: string;
+    expectedSha256?: string;
+    shaMatched: boolean | null;
+    minZoom: number;
+    maxZoom: number;
+    boundsValid: boolean;
+    addressedTiles: number;
+    sampleTileOk: boolean;
+    sampleZoom?: number;
+  };
+  sqliteCheck?: {
+    ok: boolean;
+    sha256?: string;
+    expectedSha256?: string;
+    shaMatched: boolean | null;
+    quickCheckOk: boolean;
+    tablesOk: boolean;
+    indexesOk: boolean;
+    fts5Ok: boolean;
+    addressesCount: number;
+    poisCount: number;
+    placesCount: number;
+    roadWaysCount: number;
+    roadSegmentsCount: number;
+    turnRestrictionsCount: number;
+  };
+  failureReasons: string[];
 }
 
 export interface DownloadedRegionRecord {
@@ -283,6 +320,8 @@ export interface DownloadedRegionRecord {
   isPartialBundle?: boolean;
   partialReason?: string;
   sizeBytes: number;
+  pmtilesSizeBytes?: number;
+  sqliteSizeBytes?: number;
   tileCount: number;
   aerialTileCount?: number;
   demTileCount?: number;
@@ -290,7 +329,10 @@ export interface DownloadedRegionRecord {
   roadNodeCount: number;
   roadEdgeCount: number;
   sha256: string;
+  pmtilesSha256?: string;
+  sqliteSha256?: string;
   verified: boolean;
+  verificationReport?: VerificationReport;
   storageTarget?: StorageTarget;
   aerialSourceName?: string;
   sourceType: 'osm-bundle' | 'custom-area' | 'pmtiles-file';

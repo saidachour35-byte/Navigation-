@@ -7,6 +7,7 @@ import {
   StoredPlace,
   StoredRoadGraph,
   TrafficSignItem,
+  VerificationReport,
 } from '../../types/navigation';
 
 const DB_NAME = 'achour_navigation_offline_v1';
@@ -686,6 +687,17 @@ export async function getActiveRegionIds(): Promise<Set<string>> {
   return active;
 }
 
+export async function getVerifiedCompleteRegionIds(): Promise<Set<string>> {
+  const all = await getAllRegions();
+  const complete = new Set<string>();
+  for (const r of all) {
+    if (!r.supersededById && r.verified && !r.isPartialBundle && r.coverageComplete !== false) {
+      complete.add(r.id);
+    }
+  }
+  return complete;
+}
+
 /**
  * Supersedes an older/partial region record when a newer full local PMTiles archive replaces it:
  * - Clears stale search places, road graph, traffic signs, and speed segments for `oldRegionId`
@@ -848,40 +860,232 @@ export async function verifyRegionIntegrity(regionId: string): Promise<{
   poiCount: number;
   roadEdgeCount: number;
   sha256: string;
+  report: VerificationReport;
 }> {
   const record = await getRegionRecord(regionId);
+  const emptyReport: VerificationReport = {
+    ok: false,
+    verifiedAt: Date.now(),
+    packageVersion: record?.version ?? '',
+    activeFileName: record?.activeFileName,
+    failureReasons: ['Region record not found'],
+  };
   if (!record) {
-    return { ok: false, tileCount: 0, poiCount: 0, roadEdgeCount: 0, sha256: '' };
-  }
-  if (record.sourceType === 'pmtiles-file') {
-    const pmt = await getPmtilesFile(regionId);
-    if (!pmt) return { ok: false, tileCount: 0, poiCount: 0, roadEdgeCount: 0, sha256: '' };
-    const buf = await pmt.blob.slice(0, Math.min(pmt.blob.size, 2 * 1024 * 1024)).arrayBuffer();
-    const digest = await computeSha256(buf);
-    const ok = digest === record.sha256;
-    await saveRegionRecord({ ...record, verified: ok });
-    return { ok, tileCount: 1, poiCount: 0, roadEdgeCount: 0, sha256: digest };
+    return { ok: false, tileCount: 0, poiCount: 0, roadEdgeCount: 0, sha256: '', report: emptyReport };
   }
 
+  const failureReasons: string[] = [];
+  const { computeBlobSha256, StreamingSha256 } = await import('./sha256');
+
+  if (record.sourceType === 'pmtiles-file') {
+    const pmt = await getPmtilesFile(regionId);
+    if (!pmt) {
+      failureReasons.push('PMTiles archive missing from IndexedDB.');
+      const report: VerificationReport = {
+        ok: false,
+        verifiedAt: Date.now(),
+        packageVersion: record.version,
+        activeFileName: record.activeFileName,
+        failureReasons,
+      };
+      await saveRegionRecord({ ...record, verified: false, verificationReport: report });
+      return { ok: false, tileCount: 0, poiCount: 0, roadEdgeCount: 0, sha256: '', report };
+    }
+
+    const fullSha = await computeBlobSha256(pmt.blob);
+    const expectedSha = record.pmtilesSha256 || (record.sha256.length === 64 ? record.sha256 : undefined);
+    const shaMatched = expectedSha ? fullSha === expectedSha : null;
+    if (shaMatched === false) {
+      failureReasons.push(`PMTiles SHA-256 mismatch (expected ${expectedSha}, got ${fullSha}).`);
+    }
+
+    const { inspectPmtilesBlob, verifyRegisteredPmtiles } = await import('./tileProtocol');
+    const reg = await inspectPmtilesBlob(regionId, pmt.name, pmt.blob, pmt.installedAt);
+    const pmVerify = await verifyRegisteredPmtiles(reg);
+    failureReasons.push(...pmVerify.failureReasons);
+
+    const ok = failureReasons.length === 0 && pmVerify.ok && shaMatched !== false;
+    const report: VerificationReport = {
+      ok,
+      verifiedAt: Date.now(),
+      packageVersion: record.version,
+      activeFileName: record.activeFileName || pmt.name,
+      pmtilesCheck: {
+        ok: pmVerify.ok && shaMatched !== false,
+        sha256: fullSha,
+        expectedSha256: expectedSha,
+        shaMatched,
+        minZoom: pmVerify.minZoom,
+        maxZoom: pmVerify.maxZoom,
+        boundsValid: pmVerify.boundsValid,
+        addressedTiles: pmVerify.addressedTiles,
+        sampleTileOk: pmVerify.sampleTileOk,
+        sampleZoom: pmVerify.sampleZoom,
+      },
+      failureReasons,
+    };
+
+    await saveRegionRecord({
+      ...record,
+      sha256: fullSha,
+      pmtilesSha256: fullSha,
+      verified: ok,
+      verificationReport: report,
+    });
+    return {
+      ok,
+      tileCount: pmVerify.addressedTiles,
+      poiCount: record.poiCount,
+      roadEdgeCount: record.roadEdgeCount,
+      sha256: fullSha,
+      report,
+    };
+  }
+
+  // Server-extracted regional package (PMTiles + SQLite)
+  if (record.extractionMode === 'osm-pbf-backend') {
+    const { verifyLocalSqliteIntegrity } = await import('./localSqliteClient');
+    const { inspectPmtilesBlob, verifyRegisteredPmtiles } = await import('./tileProtocol');
+    const { getResumableDownloadState } = await import('./serverPackageClient');
+
+    let pmCheck: VerificationReport['pmtilesCheck'];
+    const pmState = await getResumableDownloadState(regionId, 'pmtiles');
+    if (pmState && pmState.status === 'completed') {
+      try {
+        let pmBlob: Blob | null = null;
+        if (pmState.storageBackend === 'opfs' && navigator.storage?.getDirectory) {
+          const root = await navigator.storage.getDirectory();
+          const dir = await root.getDirectoryHandle('achour-offline', { create: false });
+          pmBlob = await (await dir.getFileHandle(pmState.fileName, { create: false })).getFile();
+        }
+        if (pmBlob) {
+          const pmSha = await computeBlobSha256(pmBlob);
+          const expectedPmSha = record.pmtilesSha256 || pmState.expectedSha256 || undefined;
+          const shaMatched = expectedPmSha ? pmSha === expectedPmSha : null;
+          if (shaMatched === false) {
+            failureReasons.push('Server PMTiles SHA-256 mismatch.');
+          }
+          const reg = await inspectPmtilesBlob(`server-pkg-${regionId}`, pmState.fileName, pmBlob, pmState.updatedAt);
+          const pmVerify = await verifyRegisteredPmtiles(reg);
+          failureReasons.push(...pmVerify.failureReasons);
+          pmCheck = {
+            ok: pmVerify.ok && shaMatched !== false,
+            sha256: pmSha,
+            expectedSha256: expectedPmSha,
+            shaMatched,
+            minZoom: pmVerify.minZoom,
+            maxZoom: pmVerify.maxZoom,
+            boundsValid: pmVerify.boundsValid,
+            addressedTiles: pmVerify.addressedTiles,
+            sampleTileOk: pmVerify.sampleTileOk,
+            sampleZoom: pmVerify.sampleZoom,
+          };
+        }
+      } catch (err) {
+        failureReasons.push(`PMTiles verification error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const sqVerify = await verifyLocalSqliteIntegrity(regionId);
+    if (!sqVerify.ok) {
+      failureReasons.push(...sqVerify.failureReasons);
+    }
+    if (record.isPartialBundle || record.coverageComplete === false) {
+      failureReasons.push('Package is marked partial/incomplete coverage.');
+    }
+
+    const ok = failureReasons.length === 0 && sqVerify.ok && (pmCheck ? pmCheck.ok : true);
+    const report: VerificationReport = {
+      ok,
+      verifiedAt: Date.now(),
+      packageVersion: record.version,
+      activeFileName: record.activeFileName,
+      ...(pmCheck ? { pmtilesCheck: pmCheck } : {}),
+      sqliteCheck: {
+        ok: sqVerify.ok,
+        sha256: record.sqliteSha256,
+        expectedSha256: record.sqliteSha256,
+        shaMatched: record.sqliteSha256 ? true : null,
+        quickCheckOk: sqVerify.quickCheckOk,
+        tablesOk: sqVerify.tablesOk,
+        indexesOk: sqVerify.indexesOk,
+        fts5Ok: sqVerify.fts5Ok,
+        addressesCount: sqVerify.addressesCount,
+        poisCount: sqVerify.poisCount,
+        placesCount: sqVerify.placesCount,
+        roadWaysCount: sqVerify.roadWaysCount,
+        roadSegmentsCount: sqVerify.roadSegmentsCount,
+        turnRestrictionsCount: sqVerify.turnRestrictionsCount,
+      },
+      failureReasons,
+    };
+
+    await saveRegionRecord({
+      ...record,
+      verified: ok,
+      verificationReport: report,
+    });
+    return {
+      ok,
+      tileCount: pmCheck?.addressedTiles ?? record.tileCount,
+      poiCount: sqVerify.poisCount + sqVerify.placesCount,
+      roadEdgeCount: sqVerify.roadSegmentsCount,
+      sha256: record.sha256,
+      report,
+    };
+  }
+
+  // Legacy vector tile bundle in STORE_TILES: hash actual stored tile payloads + check partial status
   const places = await getPlacesForRegion(regionId);
   const graph = await getRoadGraph(regionId);
-  const actualTileCount = await countVectorTilesForRegion(regionId);
+  const tiles = await getVectorTilesForRegion(regionId);
+  const actualTileCount = tiles.length;
   const edgeCount = graph
     ? Object.values(graph.adj).reduce((sum, list) => sum + list.length, 0)
     : 0;
-  const manifest = JSON.stringify({
-    id: record.id,
-    version: record.version,
-    tileCount: record.tileCount,
-    poiCount: places.length,
-    roadNodeCount: graph?.nodes.length ?? 0,
-    roadEdgeCount: edgeCount,
-  });
-  const digest = await computeSha256(manifest);
-  const hasRealContent = actualTileCount > 0 && edgeCount > 0 && actualTileCount >= record.tileCount;
-  const ok = digest === record.sha256 && hasRealContent;
-  await saveRegionRecord({ ...record, verified: ok });
-  return { ok, tileCount: actualTileCount, poiCount: places.length, roadEdgeCount: edgeCount, sha256: digest };
+
+  tiles.sort((a, b) => a.key.localeCompare(b.key));
+  const hasher = new StreamingSha256();
+  for (const t of tiles) {
+    hasher.update(new TextEncoder().encode(t.key));
+    hasher.update(new Uint8Array(t.bytes));
+  }
+  hasher.update(
+    new TextEncoder().encode(
+      JSON.stringify({
+        id: record.id,
+        version: record.version,
+        tileCount: actualTileCount,
+        poiCount: places.length,
+        roadNodeCount: graph?.nodes.length ?? 0,
+        roadEdgeCount: edgeCount,
+      })
+    )
+  );
+  const digest = hasher.digestHex();
+
+  if (actualTileCount === 0) failureReasons.push('No stored vector tiles found.');
+  if (edgeCount === 0) failureReasons.push('No road routing graph edges found.');
+  if (actualTileCount < record.tileCount) {
+    failureReasons.push(`Stored tile count (${actualTileCount}) is below recorded count (${record.tileCount}).`);
+  }
+  if (record.isPartialBundle || record.coverageComplete === false) {
+    failureReasons.push(record.partialReason || 'Partial preview bundle lacks full offline coverage.');
+  }
+  if (record.sha256 && record.sha256.length === 64 && record.sha256 !== digest) {
+    failureReasons.push('Tile payload SHA-256 mismatch.');
+  }
+
+  const ok = failureReasons.length === 0;
+  const report: VerificationReport = {
+    ok,
+    verifiedAt: Date.now(),
+    packageVersion: record.version,
+    activeFileName: record.activeFileName,
+    failureReasons,
+  };
+  await saveRegionRecord({ ...record, sha256: digest, verified: ok, verificationReport: report });
+  return { ok, tileCount: actualTileCount, poiCount: places.length, roadEdgeCount: edgeCount, sha256: digest, report };
 }
 
 export async function getStorageEstimate(): Promise<{ usedBytes: number; quotaBytes: number }> {

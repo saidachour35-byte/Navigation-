@@ -645,6 +645,87 @@ async function probeAndLogPmtilesHeaderAndFirstTile(
   });
 }
 
+export async function verifyRegisteredPmtiles(registered: RegisteredLocalPmtiles): Promise<{
+  ok: boolean;
+  boundsValid: boolean;
+  addressedTiles: number;
+  minZoom: number;
+  maxZoom: number;
+  sampleTileOk: boolean;
+  sampleZoom?: number;
+  failureReasons: string[];
+}> {
+  const failureReasons: string[] = [];
+  let addressedTiles = 0;
+  let boundsValid = isValidBounds(registered.bounds);
+  let sampleTileOk = false;
+  let sampleZoom: number | undefined;
+  let minZoom = registered.minZoom;
+  let maxZoom = registered.maxZoom;
+
+  try {
+    const header = await registered.archive.getHeader();
+    minZoom = Number.isFinite(header.minZoom) ? header.minZoom : minZoom;
+    maxZoom = Number.isFinite(header.maxZoom) ? header.maxZoom : maxZoom;
+    addressedTiles =
+      Number.isFinite(header.numAddressedTiles) && header.numAddressedTiles > 0
+        ? header.numAddressedTiles
+        : Number.isFinite(header.numTileEntries) && header.numTileEntries > 0
+          ? header.numTileEntries
+          : 0;
+    boundsValid = isValidBounds([header.minLon, header.minLat, header.maxLon, header.maxLat]);
+    if (!boundsValid) {
+      failureReasons.push('PMTiles geographic bounds are invalid.');
+    }
+    if (!Number.isFinite(minZoom) || !Number.isFinite(maxZoom) || minZoom > maxZoom) {
+      failureReasons.push(`PMTiles zoom range invalid (${minZoom}..${maxZoom}).`);
+    }
+    if (addressedTiles <= 0) {
+      failureReasons.push('PMTiles directory contains zero addressed tiles.');
+    }
+
+    const probeZooms = Array.from(
+      new Set([
+        Math.min(maxZoom, Math.max(minZoom, 12)),
+        maxZoom,
+        Math.floor((minZoom + maxZoom) / 2),
+        minZoom,
+      ])
+    );
+    for (const pz of probeZooms) {
+      const coord = lonLatToTile(registered.center[0], registered.center[1], pz);
+      try {
+        const resp = await registered.archive.getZxy(pz, coord.x, coord.y);
+        if (resp?.data && resp.data.byteLength > 0) {
+          sampleTileOk = true;
+          sampleZoom = pz;
+          break;
+        }
+      } catch {
+        // Try next zoom level
+      }
+    }
+    if (!sampleTileOk) {
+      failureReasons.push('PMTiles archive sample tile readback failed.');
+    }
+  } catch (err) {
+    failureReasons.push(
+      `PMTiles header/directory verification failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  return {
+    ok: failureReasons.length === 0 && boundsValid && addressedTiles > 0 && sampleTileOk,
+    boundsValid,
+    addressedTiles,
+    minZoom,
+    maxZoom,
+    sampleTileOk,
+    sampleZoom,
+    failureReasons,
+  };
+}
+
 function getSortedArchives(): RegisteredLocalPmtiles[] {
   return Array.from(localPmtilesRegistry.values()).sort((a, b) => {
     if (explicitActiveVectorArchiveId) {

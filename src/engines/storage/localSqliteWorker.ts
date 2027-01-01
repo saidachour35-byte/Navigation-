@@ -1821,6 +1821,116 @@ async function verifyRoutingOnDevice(regionId: string): Promise<LocalSqliteRouti
   return { regionId, onewayTest, restrictionTest };
 }
 
+export interface LocalSqliteIntegrityVerification {
+  ok: boolean;
+  quickCheckOk: boolean;
+  tablesOk: boolean;
+  indexesOk: boolean;
+  fts5Ok: boolean;
+  addressesCount: number;
+  poisCount: number;
+  placesCount: number;
+  roadWaysCount: number;
+  roadSegmentsCount: number;
+  turnRestrictionsCount: number;
+  failureReasons: string[];
+}
+
+async function verifyLocalSqliteIntegrity(regionId: string): Promise<LocalSqliteIntegrityVerification> {
+  const pool = await getPoolUtil();
+  const db = openDbForRegion(regionId, pool);
+  const failureReasons: string[] = [];
+  if (!db) {
+    return {
+      ok: false,
+      quickCheckOk: false,
+      tablesOk: false,
+      indexesOk: false,
+      fts5Ok: false,
+      addressesCount: 0,
+      poisCount: 0,
+      placesCount: 0,
+      roadWaysCount: 0,
+      roadSegmentsCount: 0,
+      turnRestrictionsCount: 0,
+      failureReasons: [`SQLite database for region ${regionId} is not installed or could not be opened`],
+    };
+  }
+
+  let quickCheckOk = false;
+  try {
+    const qc = execRows(db, 'PRAGMA quick_check(1)');
+    const res = String(qc[0]?.res ?? qc[0]?.['quick_check'] ?? '');
+    quickCheckOk = res.toLowerCase() === 'ok';
+    if (!quickCheckOk) {
+      failureReasons.push(`PRAGMA quick_check failed: ${res}`);
+    }
+  } catch (err) {
+    failureReasons.push(`PRAGMA quick_check error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const requiredTables = ['addresses', 'pois', 'places', 'road_ways', 'road_segments', 'turn_restrictions'];
+  const tablesSeen = new Set<string>();
+  db.exec({
+    sql: `SELECT name FROM sqlite_master WHERE type = 'table'`,
+    rowMode: 'array',
+    callback: (row: SqlValue[]) => {
+      if (typeof row[0] === 'string') tablesSeen.add(row[0]);
+    },
+  });
+  const missingTables = requiredTables.filter((t) => !tablesSeen.has(t));
+  const tablesOk = missingTables.length === 0;
+  if (!tablesOk) {
+    failureReasons.push(`Missing required SQLite tables: ${missingTables.join(', ')}`);
+  }
+
+  const indexesSeen = new Set<string>();
+  db.exec({
+    sql: `SELECT name FROM sqlite_master WHERE type = 'index'`,
+    rowMode: 'array',
+    callback: (row: SqlValue[]) => {
+      if (typeof row[0] === 'string') indexesSeen.add(row[0]);
+    },
+  });
+  const indexesOk = indexesSeen.has('idx_road_segments_latlon') || indexesSeen.has('idx_road_segments_way');
+  if (!indexesOk) {
+    failureReasons.push('Missing essential spatial road segment indexes.');
+  }
+
+  const schema = dbSchemas.get(regionId) ?? detectSchema(db);
+  const fts5Ok = schema.hasPlacesFts || schema.hasAddressesFts || schema.hasPoisFts || schema.hasLegacySearchFts;
+  if (!fts5Ok) {
+    failureReasons.push('Missing required FTS5 search virtual tables.');
+  }
+
+  const addressesCount = queryScalarInt(db, 'SELECT COUNT(*) FROM addresses');
+  const poisCount = queryScalarInt(db, 'SELECT COUNT(*) FROM pois');
+  const placesCount = queryScalarInt(db, 'SELECT COUNT(*) FROM places');
+  const roadWaysCount = queryScalarInt(db, 'SELECT COUNT(*) FROM road_ways');
+  const roadSegmentsCount = queryScalarInt(db, 'SELECT COUNT(*) FROM road_segments');
+  const turnRestrictionsCount = queryScalarInt(db, 'SELECT COUNT(*) FROM turn_restrictions');
+
+  if (roadWaysCount === 0 || roadSegmentsCount === 0) {
+    failureReasons.push('SQLite database contains zero road ways or segments.');
+  }
+
+  const ok = failureReasons.length === 0 && quickCheckOk && tablesOk && fts5Ok;
+  return {
+    ok,
+    quickCheckOk,
+    tablesOk,
+    indexesOk,
+    fts5Ok,
+    addressesCount,
+    poisCount,
+    placesCount,
+    roadWaysCount,
+    roadSegmentsCount,
+    turnRestrictionsCount,
+    failureReasons,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Worker RPC Message Handler
 // ---------------------------------------------------------------------------
@@ -1860,6 +1970,9 @@ workerSelf.onmessage = async (event: MessageEvent<{ id: number; type: string; pa
         break;
       case 'verifyRouting':
         result = await verifyRoutingOnDevice(String(payload.regionId));
+        break;
+      case 'verifySqlite':
+        result = await verifyLocalSqliteIntegrity(String(payload.regionId));
         break;
       default:
         throw new Error(`Unknown worker command: ${type}`);

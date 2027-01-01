@@ -316,6 +316,7 @@ export function SearchDrawer({
           query: text,
           near,
           lang: resolvedLang,
+          offlineOnly: _isOnline === false,
         },
         controller.signal
       );
@@ -382,6 +383,7 @@ export function SearchDrawer({
           category,
           near,
           lang: resolvedLang,
+          offlineOnly: _isOnline === false,
         },
         controller.signal
       );

@@ -65,8 +65,15 @@ interface RegionsDrawerProps {
   onImportPmtiles: (file: File) => void;
 }
 
-function formatArchiveSize(mb: number): string {
-  return mb >= 1000 ? `~${(mb / 1000).toFixed(2)} GB` : `~${mb} MB`;
+function getUnknownSizeLabel(lang: SupportedLanguage): string {
+  switch (lang) {
+    case 'ar':
+      return 'غير معروف';
+    case 'de':
+      return 'Unbekannt';
+    default:
+      return 'Unknown';
+  }
 }
 
 function formatAreaKm2(areaKm2: number): string {
@@ -1077,7 +1084,13 @@ function RegionDownloadRow({
                   )}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 font-data mt-0.5">
-                  <span>{formatArchiveSize(totalMb)}</span>
+                  <span>
+                    {effectiveRecord?.sizeBytes
+                      ? formatBytes(effectiveRecord.sizeBytes)
+                      : progress?.totalEstimateBytes
+                        ? formatBytes(progress.totalEstimateBytes)
+                        : getUnknownSizeLabel(lang)}
+                  </span>
                   <span aria-hidden="true">·</span>
                   <span>{formatAreaKm2(region.areaKm2)}</span>
                   {subRegionCount > 0 && (

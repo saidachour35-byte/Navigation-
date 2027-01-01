@@ -391,8 +391,7 @@ export async function computeRoutes(
     if (offline && offline.length > 0) {
       return { routes: offline, usedOnlineFallback: false };
     }
-    const online = await computeOnlineOsrmRoutes(req, signal);
-    return { routes: online, usedOnlineFallback: true };
+    throw new Error('No offline route found and preferOffline is enabled (zero network calls).');
   }
 
   try {

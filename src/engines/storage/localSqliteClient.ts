@@ -1,10 +1,15 @@
 import type { GeoPoint, PlaceResult, PoiCategory, RouteOption, RoutingPreferences } from '../../types/navigation';
 import type {
   LocalSqliteDbSummary,
+  LocalSqliteIntegrityVerification,
   LocalSqliteRoutingVerification,
 } from './localSqliteWorker';
 
-export type { LocalSqliteDbSummary, LocalSqliteRoutingVerification };
+export type {
+  LocalSqliteDbSummary,
+  LocalSqliteIntegrityVerification,
+  LocalSqliteRoutingVerification,
+};
 
 interface PendingCall {
   resolve: (value: any) => void;
@@ -164,4 +169,8 @@ export async function computeLocalSqliteRoutes(
 
 export async function verifyLocalSqliteRouting(regionId: string): Promise<LocalSqliteRoutingVerification> {
   return invoke<LocalSqliteRoutingVerification>('verifyRouting', { regionId });
+}
+
+export async function verifyLocalSqliteIntegrity(regionId: string): Promise<LocalSqliteIntegrityVerification> {
+  return invoke<LocalSqliteIntegrityVerification>('verifySqlite', { regionId });
 }

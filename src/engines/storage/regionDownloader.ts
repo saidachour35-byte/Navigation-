@@ -374,6 +374,12 @@ export async function downloadOfflineRegionBundle(params: {
   };
 
   const plan = planBaseRegionCoverage(bbox, center, zoomRange, regionTier, isPriorityState);
+  if (!plan.isFullCoverage) {
+  throw new OsmRequestError(
+    'network',
+    `Cannot install ${name}: the generated map plan covers only ${Math.round(plan.coverageRatio * 100)}% of the requested region. Full coverage is required.`
+  );
+}
   const existingCursor = await getDownloadCursor(regionId);
 
   const completedTiles = new Set<string>(existingCursor?.completedTileKeys ?? []);

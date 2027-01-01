@@ -1635,73 +1635,24 @@ export default function App() {
           downloadMetaRef.current.set(regionId, meta);
         }
       }
-      // First check if a resumable server-extracted package (PMTiles + SQLite) exists for this region
-      const serverPkg = await findReadyServerPackage(regionId);
-      if (serverPkg) {
-        const cat = getCatalogRegionById(regionId);
-        const controller = new AbortController();
-        serverDownloadAbortRef.current.set(regionId, controller);
-        try {
-          await downloadAndActivateRegionalPackage({
-            pkg: serverPkg,
-            displayName: cat ? cat.name[settings.language] || cat.name.en : serverPkg.regionName,
-            version: cat?.version,
-            signal: controller.signal,
-            onProgress: (p) => {
-              setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
-            },
-          });
-          downloadMetaRef.current.delete(regionId);
-          await refreshRegions();
-        } catch (err) {
-          if (err instanceof Error && err.message === 'paused') return;
-        } finally {
-          serverDownloadAbortRef.current.delete(regionId);
-        }
-        return;
-      }
-
+      
       if (!meta) return;
-      const isCatalog = Boolean(getCatalogRegionById(regionId));
-      if (isCatalog) {
-        setProgressMap((prev) => ({
-          ...prev,
-          [regionId]: {
-            regionId,
-            status: 'error',
-            phase: 'verify',
-            progress: 0,
-            downloadedBytes: 0,
-            totalEstimateBytes: 0,
-            tileDone: 0,
-            tileTotal: 0,
-            error:
-              settings.language === 'ar'
-                ? 'الحزمة الإقليمية المعتمدة (PMTiles + SQLite) غير متوفرة على الخادم بعد'
-                : settings.language === 'de'
-                  ? 'Verifiziertes Regionalpaket (PMTiles + SQLite) auf dem Server noch nicht verfügbar'
-                  : 'Verified regional package (PMTiles + SQLite) not available on server yet',
+
+      try {
+        await downloadOfflineRegionBundle({
+          regionId,
+          ...meta,
+          onProgress: (p) => {
+            setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
           },
-        }));
-        return;
+        });
+
+        downloadMetaRef.current.delete(regionId);
+        await refreshRegions();
+      } catch (err) {
+        if (err instanceof Error && err.message === 'paused') return;
       }
 
-      // Only custom user bounding boxes use tile bundle downloader
-      if (meta.sourceType === 'custom-area') {
-        try {
-          await downloadOfflineRegionBundle({
-            regionId,
-            ...meta,
-            onProgress: (p) => {
-              setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
-            },
-          });
-          downloadMetaRef.current.delete(regionId);
-          await refreshRegions();
-        } catch (err) {
-          if (err instanceof Error && err.message === 'paused') return;
-        }
-      }
     },
     [handleUpdateRegion, refreshRegions, settings.language]
   );

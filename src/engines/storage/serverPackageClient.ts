@@ -1,3 +1,6 @@
+import type { DownloadedRegionRecord, RegionProgress } from '../../types/navigation';
+import { saveRegionRecord } from './offlineDb';
+import { importLocalSqliteFromResumable } from './localSqliteClient';
 import { registerLocalPmtilesArchive } from './tileProtocol';
 
 export type ServerPackageKind = 'pmtiles' | 'sqlite';
@@ -350,6 +353,244 @@ export async function activatePersistedServerPmtiles(regionId: string): Promise<
     blob: fileOrBlob,
   });
   return true;
+}
+
+export async function getAllResumableDownloadStates(): Promise<ResumableDownloadState[]> {
+  try {
+    const db = await openResumableDb();
+    return await new Promise<ResumableDownloadState[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).getAll();
+      req.onsuccess = () => {
+        db.close();
+        resolve(Array.isArray(req.result) ? (req.result as ResumableDownloadState[]) : []);
+      };
+      req.onerror = () => {
+        db.close();
+        reject(req.error ?? new Error('Failed listing resumable downloads'));
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteResumableDownload(regionId: string): Promise<void> {
+  const kinds: ServerPackageKind[] = ['pmtiles', 'sqlite'];
+  for (const kind of kinds) {
+    const key = `${regionId}:${kind}`;
+    const state = await idbGetMeta(key).catch(() => null);
+    if (state && state.storageBackend === 'idb-chunks' && state.chunkCount > 0) {
+      await idbDeleteChunks(key, state.chunkCount).catch(() => undefined);
+    }
+    if (await supportsOpfs()) {
+      try {
+        const root = await navigator.storage.getDirectory();
+        const dir = await root.getDirectoryHandle('achour-offline', { create: false });
+        await dir.removeEntry(`${regionId}.${kind}`);
+      } catch {
+        // Already deleted or never created
+      }
+    }
+    try {
+      const db = await openResumableDb();
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(STORE_META, 'readwrite');
+        tx.objectStore(STORE_META).delete(key);
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve();
+        };
+      });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Checks if the backend has a ready extracted package (BOTH `.pmtiles` and `.sqlite`)
+ * for the given region ID. Never throws on offline/network errors.
+ */
+export async function findReadyServerPackage(
+  regionId: string
+): Promise<ServerExtractedPackageSummary | null> {
+  try {
+    const list = await listServerExtractedPackages();
+    const pkg = list.find((p) => p.regionId === regionId);
+    if (!pkg || !pkg.visualMap || !pkg.osmDatabase) return null;
+    if (pkg.visualMap.fileSizeBytes <= 0 || pkg.osmDatabase.sqliteFileSizeBytes <= 0) return null;
+    return pkg;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Downloads BOTH `.pmtiles` and `.sqlite` via resumable 2 MB HTTP Range chunks,
+ * imports `.sqlite` directly into the on-device OPFS SAHPool WASM engine,
+ * activates `.pmtiles` in MapLibre's custom protocol, and saves the region record
+ * ONLY after both files complete and pass verification.
+ */
+export async function downloadAndActivateRegionalPackage(params: {
+  pkg: ServerExtractedPackageSummary;
+  displayName?: string;
+  version?: string;
+  signal?: AbortSignal;
+  onProgress?: (progress: RegionProgress) => void;
+}): Promise<DownloadedRegionRecord> {
+  const { pkg } = params;
+  if (!pkg.visualMap || !pkg.osmDatabase) {
+    throw new Error(`Regional package ${pkg.regionId} is missing PMTiles or SQLite artifacts.`);
+  }
+  const regionId = pkg.regionId;
+  const pmtilesTotal = pkg.visualMap.fileSizeBytes;
+  const sqliteTotal = pkg.osmDatabase.sqliteFileSizeBytes;
+  const combinedTotal = pmtilesTotal + sqliteTotal;
+
+  let pmtilesDone = 0;
+  let sqliteDone = 0;
+  const existingPm = await getResumableDownloadState(regionId, 'pmtiles');
+  const existingSq = await getResumableDownloadState(regionId, 'sqlite');
+  if (existingPm && existingPm.totalBytes === pmtilesTotal) pmtilesDone = existingPm.downloadedBytes;
+  if (existingSq && existingSq.totalBytes === sqliteTotal) sqliteDone = existingSq.downloadedBytes;
+
+  const emitProgress = (
+    status: RegionProgress['status'],
+    phase: RegionProgress['phase'],
+    overridePct?: number,
+    error?: string
+  ) => {
+    const dl = Math.min(combinedTotal, pmtilesDone + sqliteDone);
+    const pct =
+      overridePct ??
+      (combinedTotal > 0 ? Math.min(94, Math.round((dl / combinedTotal) * 90)) : 0);
+    params.onProgress?.({
+      regionId,
+      status,
+      phase,
+      progress: pct,
+      downloadedBytes: dl,
+      totalEstimateBytes: combinedTotal,
+      tileDone: pkg.visualMap!.extractedTiles,
+      tileTotal: pkg.visualMap!.requiredPolygonTiles,
+      activeEndpoint: 'server-package',
+      ...(error ? { error } : {}),
+    });
+  };
+
+  try {
+    // 1. Download `.pmtiles` via resumable Range chunks
+    emitProgress('downloading', 'tiles');
+    await downloadServerPackageResumable({
+      regionId,
+      kind: 'pmtiles',
+      expectedSha256: pkg.visualMap.sha256,
+      signal: params.signal,
+      onProgress: (st) => {
+        pmtilesDone = st.downloadedBytes;
+        emitProgress(st.status === 'paused' ? 'paused' : 'downloading', 'tiles');
+      },
+    });
+    pmtilesDone = pmtilesTotal;
+
+    // 2. Download `.sqlite` via resumable Range chunks
+    emitProgress('downloading', 'roads');
+    const sqliteDl = await downloadServerPackageResumable({
+      regionId,
+      kind: 'sqlite',
+      expectedSha256: pkg.osmDatabase.sqliteSha256,
+      signal: params.signal,
+      onProgress: (st) => {
+        sqliteDone = st.downloadedBytes;
+        emitProgress(st.status === 'paused' ? 'paused' : 'downloading', 'roads');
+      },
+    });
+    sqliteDone = sqliteTotal;
+
+    // 3. Verify & import `.sqlite` into on-device OPFS SAHPool (streaming 2 MB slices, ZERO RAM bloat)
+    emitProgress('verifying', 'verify', 92);
+    const dbSummary = await importLocalSqliteFromResumable({
+      regionId,
+      source: sqliteDl.state.storageBackend,
+      fileName: sqliteDl.state.fileName,
+      pkgKey: sqliteDl.state.key,
+      chunkCount: sqliteDl.state.chunkCount,
+      totalBytes: sqliteDl.state.totalBytes,
+      // Delete duplicate raw staging copy in OPFS after verified import to halve device storage
+      deleteStagingAfter: sqliteDl.state.storageBackend === 'opfs',
+      onProgress: (written, total) => {
+        const importPct = total > 0 ? 92 + Math.round((written / total) * 5) : 95;
+        emitProgress('verifying', 'verify', Math.min(97, importPct));
+      },
+    });
+
+    // If IDB chunk backend was used, free duplicated raw SQLite chunks now that OPFS/DB holds it
+    if (sqliteDl.state.storageBackend === 'idb-chunks' && sqliteDl.state.chunkCount > 0 && dbSummary.storageBackend === 'opfs-sahpool') {
+      await idbDeleteChunks(sqliteDl.state.key, sqliteDl.state.chunkCount).catch(() => undefined);
+    }
+
+    // 4. Register `.pmtiles` archive for offline MapLibre rendering
+    emitProgress('verifying', 'verify', 98);
+    const pmActivated = await activatePersistedServerPmtiles(regionId);
+    if (!pmActivated) {
+      throw new Error(`Failed to activate local PMTiles archive for ${regionId}`);
+    }
+
+    const isComplete =
+      pkg.packageClass === 'full-regional-package' &&
+      pkg.visualMap.coveragePercent >= 99 &&
+      dbSummary.roadWaysCount > 0 &&
+      (dbSummary.addressesCount > 0 || dbSummary.poisCount > 0);
+
+    const record: DownloadedRegionRecord = {
+      id: regionId,
+      name: params.displayName || pkg.regionName,
+      bbox: pkg.bbox,
+      center: [(pkg.bbox[0] + pkg.bbox[2]) / 2, (pkg.bbox[1] + pkg.bbox[3]) / 2],
+      version: params.version || pkg.visualMap.sourcePlanetVersion || '2026',
+      installedAt: Date.now(),
+      lastUpdatedAt: Date.now(),
+      snapshotVersion: pkg.visualMap.sourcePlanetVersion,
+      installedDataDate: pkg.visualMap.sourceOsmDate ?? undefined,
+      missingTileCount: Math.max(0, pkg.visualMap.requiredPolygonTiles - pkg.visualMap.extractedTiles),
+      isPartialBundle: !isComplete,
+      sizeBytes: combinedTotal,
+      tileCount: pkg.visualMap.extractedTiles,
+      poiCount: dbSummary.poisCount + dbSummary.placesCount,
+      housenumberCount: dbSummary.addressesCount,
+      roadNodeCount: dbSummary.roadWaysCount,
+      roadEdgeCount: dbSummary.roadSegmentsCount,
+      sha256: pkg.osmDatabase.sqliteSha256 || pkg.visualMap.sha256,
+      verified: isComplete,
+      sourceType: 'osm-bundle',
+      pmtilesZoomRange: pkg.visualMap.zoomRangeExtracted,
+      activeFileName: `${regionId}.pmtiles + ${regionId}.sqlite`,
+      isActiveSource: true,
+      persistedInIdb: true,
+      searchIndexStatus: dbSummary.hasFts5 ? 'rebuilt' : 'partial',
+      searchIndexDetail: `SQLite (${dbSummary.storageBackend}): ${dbSummary.addressesCount.toLocaleString('en-US')} addr · ${dbSummary.poisCount.toLocaleString('en-US')} POIs · ${dbSummary.roadWaysCount.toLocaleString('en-US')} roads · ${dbSummary.turnRestrictionsCount.toLocaleString('en-US')} restrictions`,
+      extractionMode: 'osm-pbf-backend',
+      coverageComplete: isComplete,
+    };
+
+    // Persist record ONLY after BOTH PMTiles and SQLite completed and verified
+    await saveRegionRecord(record);
+    emitProgress('installed', 'idle', 100);
+    return record;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      emitProgress('paused', 'tiles');
+      throw new Error('paused');
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    emitProgress('error', 'tiles', undefined, msg);
+    throw err;
+  }
 }
 
 export async function searchServerPackageSqlite(params: {

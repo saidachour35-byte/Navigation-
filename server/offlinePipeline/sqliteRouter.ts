@@ -195,11 +195,12 @@ function loadSubgraph(
   maxLat: number,
   minLon: number,
   maxLon: number,
-  allowPrivateAccess = false
+  allowPrivateAccess = false,
+  hierarchicalEndpoints?: { originLat: number; originLon: number; destLat: number; destLon: number; localRadiusDeg?: number }
 ): Subgraph {
-  const rows = db
-    .prepare(
-      `SELECT
+  const rDeg = hierarchicalEndpoints?.localRadiusDeg ?? 0.045;
+  const sql = hierarchicalEndpoints
+    ? `SELECT
          s.osm_way_id,
          s.from_osm_node_id,
          s.to_osm_node_id,
@@ -218,9 +219,49 @@ function loadSubgraph(
        FROM road_segments s
        JOIN road_ways w ON w.osm_way_id = s.osm_way_id
        WHERE s.from_lat BETWEEN ? AND ?
-         AND s.from_lon BETWEEN ? AND ?`
-    )
-    .all(minLat, maxLat, minLon, maxLon) as Array<{
+         AND s.from_lon BETWEEN ? AND ?
+         AND (
+           w.highway IN ('motorway','motorway_link','trunk','trunk_link','primary','primary_link','secondary','secondary_link','tertiary','tertiary_link','ferry')
+           OR (s.from_lat BETWEEN ? AND ? AND s.from_lon BETWEEN ? AND ?)
+           OR (s.from_lat BETWEEN ? AND ? AND s.from_lon BETWEEN ? AND ?)
+         )`
+    : `SELECT
+         s.osm_way_id,
+         s.from_osm_node_id,
+         s.to_osm_node_id,
+         s.from_lat,
+         s.from_lon,
+         s.to_lat,
+         s.to_lon,
+         s.dist_m,
+         w.highway,
+         w.name,
+         w.oneway,
+         w.maxspeed,
+         w.access,
+         w.motor_vehicle,
+         w.junction
+       FROM road_segments s
+       JOIN road_ways w ON w.osm_way_id = s.osm_way_id
+       WHERE s.from_lat BETWEEN ? AND ?
+         AND s.from_lon BETWEEN ? AND ?`;
+  const args = hierarchicalEndpoints
+    ? [
+        minLat,
+        maxLat,
+        minLon,
+        maxLon,
+        hierarchicalEndpoints.originLat - rDeg,
+        hierarchicalEndpoints.originLat + rDeg,
+        hierarchicalEndpoints.originLon - rDeg * 1.4,
+        hierarchicalEndpoints.originLon + rDeg * 1.4,
+        hierarchicalEndpoints.destLat - rDeg,
+        hierarchicalEndpoints.destLat + rDeg,
+        hierarchicalEndpoints.destLon - rDeg * 1.4,
+        hierarchicalEndpoints.destLon + rDeg * 1.4,
+      ]
+    : [minLat, maxLat, minLon, maxLon];
+  const rows = db.prepare(sql).all(...args) as Array<{
     osm_way_id: number;
     from_osm_node_id: number;
     to_osm_node_id: number;
@@ -526,6 +567,8 @@ export function computeSqliteRoute(params: {
 
   const db = new DatabaseSync(params.sqliteDbPath, { readOnly: true });
   try {
+    const tripDistM = haversineM(params.originLat, params.originLon, params.destLat, params.destLon);
+    const useHierarchical = tripDistM > 18_000;
     const paddingsDeg = [0.025, 0.06, 0.14];
     for (const pad of paddingsDeg) {
       const minLat = Math.min(params.originLat, params.destLat) - pad;
@@ -533,7 +576,22 @@ export function computeSqliteRoute(params: {
       const minLon = Math.min(params.originLon, params.destLon) - pad * 1.4;
       const maxLon = Math.max(params.originLon, params.destLon) + pad * 1.4;
 
-      const graph = loadSubgraph(db, minLat, maxLat, minLon, maxLon);
+      const graph = loadSubgraph(
+        db,
+        minLat,
+        maxLat,
+        minLon,
+        maxLon,
+        false,
+        useHierarchical
+          ? {
+              originLat: params.originLat,
+              originLon: params.originLon,
+              destLat: params.destLat,
+              destLon: params.destLon,
+            }
+          : undefined
+      );
       if (graph.segmentCount === 0) continue;
 
       const sNode = findNearestNode(graph.nodes, graph.adj, params.originLat, params.originLon);
@@ -544,7 +602,7 @@ export function computeSqliteRoute(params: {
         graph,
         startNodeId: sNode.nodeId,
         endNodeId: eNode.nodeId,
-        maxStates: params.maxStates,
+        maxStates: params.maxStates ?? (useHierarchical ? 180_000 : 120_000),
       });
       if (res.found) {
         return {

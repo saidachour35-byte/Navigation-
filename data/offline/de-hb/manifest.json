@@ -18,22 +18,22 @@
   "visualMap": {
     "regionId": "de-hb",
     "outputPath": "/app/applet/data/offline/de-hb/de-hb.pmtiles",
-    "fileSizeBytes": 16014979,
-    "sha256": "b14046b94f5c9f892e366bbf0cedb4a8f99e41e89645185e2f01729a9d276a4b",
+    "fileSizeBytes": 18203111,
+    "sha256": "bb33582f6f057d4380a24998ff2d2cecd6f1071744227e403b43afc33b74dc57",
     "sourcePlanetUrl": "https://btrfs.openfreemap.com/areas/planet/20261227_080001_pt/tiles.pmtiles",
     "sourcePlanetVersion": "20261227_080001_pt",
     "sourceOsmDate": "2026-12-21",
     "zoomRangeRequested": [
-      6,
+      0,
       14
     ],
     "zoomRangeExtracted": [
-      6,
+      0,
       14
     ],
-    "requiredPolygonTiles": 422,
-    "extractedTiles": 422,
-    "uniqueTilePayloads": 422,
+    "requiredPolygonTiles": 428,
+    "extractedTiles": 428,
+    "uniqueTilePayloads": 428,
     "missingTiles": 0,
     "failedTiles": 0,
     "coveragePercent": 100,
@@ -43,10 +43,10 @@
     "readbackPassedCount": 8,
     "headerSummary": {
       "specVersion": 3,
-      "minZoom": 6,
+      "minZoom": 0,
       "maxZoom": 14,
-      "numAddressedTiles": 422,
-      "numTileEntries": 422,
+      "numAddressedTiles": 428,
+      "numTileEntries": 428,
       "bounds": [
         8.480959,
         53.01034,
@@ -54,7 +54,7 @@
         53.61063
       ]
     },
-    "extractedAt": "2027-01-01T10:19:05.133Z",
+    "extractedAt": "2027-01-01T11:51:10.324Z",
     "warnings": []
   },
   "osmDatabase": {
@@ -102,5 +102,5 @@
     "packageClass": "full-regional-package",
     "warnings": []
   },
-  "updatedAt": "2027-01-01T11:25:39.284Z"
+  "updatedAt": "2027-01-01T11:51:10.325Z"
 }

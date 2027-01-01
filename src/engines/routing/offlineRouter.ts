@@ -19,6 +19,7 @@ import {
 import { getActiveRegionIds, getAllRoadGraphs } from '../storage/offlineDb';
 import { getLocalDecodedVectorTile, getLocalPmtilesSummary } from '../storage/tileProtocol';
 import { MvtRegionDataBuilder } from '../storage/mvtExtractor';
+import { computeLocalSqliteRoutes } from '../storage/localSqliteClient';
 
 function isValidLonLat(lon: number, lat: number): boolean {
   return (
@@ -730,6 +731,26 @@ export async function computeOfflineRoutes(
     getAllRoadGraphs(),
     getActiveRegionIds(),
   ]);
+
+  // Priority 1: On-device regional SQLite road database (respects oneway, turn_restrictions, access & vehicle modes).
+  // Runs 100% locally inside the SQLite WASM worker — zero network or /route calls.
+  const sqliteRoutes = await computeLocalSqliteRoutes(
+    origin,
+    destination,
+    preferences,
+    originHeading,
+    activeRegionIds.size > 0 ? Array.from(activeRegionIds) : undefined
+  );
+  if (sqliteRoutes && sqliteRoutes.length > 0) {
+    console.info('[Routing:offline] Computed route from local SQLite database', {
+      routes: sqliteRoutes.length,
+      distanceMeters: Math.round(sqliteRoutes[0].distanceMeters),
+      durationSeconds: Math.round(sqliteRoutes[0].durationSeconds),
+      vehicle: preferences.vehicle,
+    });
+    return sqliteRoutes;
+  }
+
   const graphs =
     activeRegionIds.size > 0
       ? rawGraphs.filter((g) => activeRegionIds.has(g.regionId))

@@ -97,6 +97,14 @@ import {
   subscribeLocalPmtilesChange,
   unregisterLocalPmtilesArchive,
 } from './engines/storage/tileProtocol';
+import {
+  activatePersistedServerPmtiles,
+  deleteResumableDownload,
+  downloadAndActivateRegionalPackage,
+  findReadyServerPackage,
+  getAllResumableDownloadStates,
+} from './engines/storage/serverPackageClient';
+import { deleteLocalSqliteDatabase } from './engines/storage/localSqliteClient';
 import { computeRoutes } from './engines/routing/routingEngine';
 import { GpsWatchHandle, getSingleGpsFix, startGpsWatch } from './engines/navigation/gpsTracker';
 import {
@@ -164,6 +172,8 @@ export default function App() {
       }
     >
   >(new Map());
+  const serverDownloadAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const serverPackagesHydratedRef = useRef(false);
 
   // Search selection & routing state
   const [selectedPlace, setSelectedPlace] = useState<PlaceResult | null>(null);
@@ -326,6 +336,59 @@ export default function App() {
               tileTotal: plannedLen,
               isUpdate: Boolean(c.isUpdate),
               ...(c.lastError ? { error: c.lastError } : {}),
+            };
+          }
+          return next;
+        });
+      }
+
+      // Hydrate resumable server-package downloads (PMTiles + SQLite) & reactivate persisted PMTiles after restart
+      const resumableStates = await getAllResumableDownloadStates();
+      if (resumableStates.length > 0) {
+        const byRegion = new Map<string, { pm?: typeof resumableStates[number]; sq?: typeof resumableStates[number] }>();
+        for (const st of resumableStates) {
+          const entry = byRegion.get(st.regionId) ?? {};
+          if (st.kind === 'pmtiles') entry.pm = st;
+          else entry.sq = st;
+          byRegion.set(st.regionId, entry);
+        }
+
+        if (!serverPackagesHydratedRef.current) {
+          serverPackagesHydratedRef.current = true;
+          for (const [rid, pair] of byRegion.entries()) {
+            if (pair.pm?.status === 'completed' && installedIds.has(rid)) {
+              void activatePersistedServerPmtiles(rid).catch(() => undefined);
+            }
+          }
+        }
+
+        setProgressMap((prev) => {
+          const next = { ...prev };
+          for (const [rid, pair] of byRegion.entries()) {
+            if (installedIds.has(rid)) continue;
+            const existing = next[rid];
+            if (existing && (existing.status === 'downloading' || existing.status === 'verifying')) {
+              continue;
+            }
+            const pmDone = pair.pm?.downloadedBytes ?? 0;
+            const pmTot = pair.pm?.totalBytes ?? 0;
+            const sqDone = pair.sq?.downloadedBytes ?? 0;
+            const sqTot = pair.sq?.totalBytes ?? 0;
+            const totalDone = pmDone + sqDone;
+            const totalExp = pmTot + sqTot;
+            if (totalExp <= 0) continue;
+            const hasErr = pair.pm?.status === 'error' || pair.sq?.status === 'error';
+            next[rid] = {
+              regionId: rid,
+              status: hasErr ? 'error' : 'paused',
+              phase: pair.pm?.status === 'completed' ? 'roads' : 'tiles',
+              progress: Math.min(92, Math.round((totalDone / totalExp) * 90)),
+              downloadedBytes: totalDone,
+              totalEstimateBytes: totalExp,
+              tileDone: 0,
+              tileTotal: 0,
+              activeEndpoint: 'server-package',
+              ...(pair.sq?.error || pair.pm?.error ? { error: pair.sq?.error || pair.pm?.error } : {}),
             };
           }
           return next;
@@ -1266,6 +1329,32 @@ export default function App() {
         regionTier,
       };
       downloadMetaRef.current.set(id, meta);
+
+      // Prefer the extracted regional PMTiles + SQLite package when available on backend
+      const serverPkg = await findReadyServerPackage(id);
+      if (serverPkg) {
+        const controller = new AbortController();
+        serverDownloadAbortRef.current.set(id, controller);
+        try {
+          await downloadAndActivateRegionalPackage({
+            pkg: serverPkg,
+            displayName: name,
+            version: regionDef.version,
+            signal: controller.signal,
+            onProgress: (p) => {
+              setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
+            },
+          });
+          downloadMetaRef.current.delete(id);
+          await refreshRegions();
+        } catch (err) {
+          if (err instanceof Error && err.message === 'paused') return;
+        } finally {
+          serverDownloadAbortRef.current.delete(id);
+        }
+        return;
+      }
+
       try {
         await downloadOfflineRegionBundle({
           regionId: id,
@@ -1365,6 +1454,32 @@ export default function App() {
           downloadMetaRef.current.set(regionId, meta);
         }
       }
+      // First check if a resumable server-extracted package (PMTiles + SQLite) exists for this region
+      const serverPkg = await findReadyServerPackage(regionId);
+      if (serverPkg) {
+        const cat = getCatalogRegionById(regionId);
+        const controller = new AbortController();
+        serverDownloadAbortRef.current.set(regionId, controller);
+        try {
+          await downloadAndActivateRegionalPackage({
+            pkg: serverPkg,
+            displayName: cat ? cat.name[settings.language] || cat.name.en : serverPkg.regionName,
+            version: cat?.version,
+            signal: controller.signal,
+            onProgress: (p) => {
+              setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
+            },
+          });
+          downloadMetaRef.current.delete(regionId);
+          await refreshRegions();
+        } catch (err) {
+          if (err instanceof Error && err.message === 'paused') return;
+        } finally {
+          serverDownloadAbortRef.current.delete(regionId);
+        }
+        return;
+      }
+
       if (!meta) return;
       try {
         await downloadOfflineRegionBundle({
@@ -1384,15 +1499,30 @@ export default function App() {
   );
 
   const handlePauseDownload = useCallback((regionId: string) => {
+    const ctrl = serverDownloadAbortRef.current.get(regionId);
+    if (ctrl) {
+      ctrl.abort();
+      serverDownloadAbortRef.current.delete(regionId);
+    }
     pauseRegionDownload(regionId);
   }, []);
 
   const handleDeleteRegion = useCallback(
     async (regionId: string) => {
+      const ctrl = serverDownloadAbortRef.current.get(regionId);
+      if (ctrl) {
+        ctrl.abort();
+        serverDownloadAbortRef.current.delete(regionId);
+      }
       clearPartialDownloadCache(regionId);
       downloadMetaRef.current.delete(regionId);
-      await deleteRegionComplete(regionId);
+      await Promise.all([
+        deleteRegionComplete(regionId),
+        deleteResumableDownload(regionId),
+        deleteLocalSqliteDatabase(regionId),
+      ]);
       unregisterLocalPmtilesArchive(regionId);
+      unregisterLocalPmtilesArchive(`server-pkg-${regionId}`);
       setProgressMap((prev) => {
         const next = { ...prev };
         delete next[regionId];

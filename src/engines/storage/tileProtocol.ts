@@ -1531,7 +1531,7 @@ export function buildOfflineVectorStyle(theme: 'day' | 'night', show3DBuildings:
       offline_osm: {
         type: 'vector',
         tiles: ['achour-offline://{z}/{x}/{y}.pbf'],
-        minzoom: 5,
+        minzoom: 0,
         maxzoom: 14,
         sparse: true,
       },

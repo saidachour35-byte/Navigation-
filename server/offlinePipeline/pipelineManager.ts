@@ -17,6 +17,10 @@ import {
 } from './polyBoundary';
 import { extractRegionalPmtilesFromPlanet } from './pmtilesRegionalExtractor';
 import { extractRegionalOsmPbfToSqlite, searchExtractedOsmSqlite } from './osmRegionalExtractor';
+import {
+  extractRegionIncrementallyToSingleSqlite,
+  NRW_GEOFABRIK_SUBREGIONS,
+} from './incrementalSqliteExtractor';
 import { computeFileSha256 } from './osmPbfParser';
 
 export const OFFLINE_DATA_ROOT = path.resolve(process.cwd(), 'data', 'offline');
@@ -28,7 +32,7 @@ export const ALLOWED_OFFLINE_REGIONS: Record<string, AllowedOfflineRegion> = {
     countryCode: 'DE',
     bbox: [8.481, 53.011, 8.99, 53.61],
     center: [8.801, 53.079],
-    zoomRange: [6, 14],
+    zoomRange: [0, 14],
     geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/bremen-latest.osm.pbf',
     geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany/bremen.poly',
     areaKm2: 419,
@@ -39,7 +43,7 @@ export const ALLOWED_OFFLINE_REGIONS: Record<string, AllowedOfflineRegion> = {
     countryCode: 'DE',
     bbox: [5.866, 50.323, 9.461, 52.531],
     center: [7.66, 51.43],
-    zoomRange: [6, 14],
+    zoomRange: [0, 14],
     geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/nordrhein-westfalen-latest.osm.pbf',
     geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany/nordrhein-westfalen.poly',
     areaKm2: 34112,
@@ -50,7 +54,7 @@ export const ALLOWED_OFFLINE_REGIONS: Record<string, AllowedOfflineRegion> = {
     countryCode: 'DE',
     bbox: [8.976, 47.27, 13.84, 50.564],
     center: [11.497, 48.79],
-    zoomRange: [6, 14],
+    zoomRange: [0, 14],
     geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/bayern-latest.osm.pbf',
     geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany/bayern.poly',
     areaKm2: 70542,
@@ -61,7 +65,7 @@ export const ALLOWED_OFFLINE_REGIONS: Record<string, AllowedOfflineRegion> = {
     countryCode: 'DE',
     bbox: [7.511, 47.532, 10.495, 49.791],
     center: [9.05, 48.66],
-    zoomRange: [6, 14],
+    zoomRange: [0, 14],
     geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf',
     geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg.poly',
     areaKm2: 35748,
@@ -72,7 +76,7 @@ export const ALLOWED_OFFLINE_REGIONS: Record<string, AllowedOfflineRegion> = {
     countryCode: 'DE',
     bbox: [6.654, 51.295, 11.598, 53.894],
     center: [9.84, 52.63],
-    zoomRange: [6, 14],
+    zoomRange: [0, 14],
     geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/niedersachsen-latest.osm.pbf',
     geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany/niedersachsen.poly',
     areaKm2: 47710,
@@ -218,18 +222,32 @@ export function startExtractionJob(params: {
       }
 
       if (layers.has('osm')) {
-        osmDatabase = await extractRegionalOsmPbfToSqlite({
-          regionId: region.id,
-          pbfUrl: region.geofabrikPbfUrl,
-          outputDir: regionDir,
-          polygon,
-          forceDownload: params.forceDownload,
-          onProgress: (stage, pct, message) => {
-            job.stage = stage;
-            job.progress = layers.has('visual') ? 48 + Math.round((pct / 100) * 50) : pct;
-            job.message = message;
-          },
-        });
+        if (region.id === 'de-nw') {
+          osmDatabase = await extractRegionIncrementallyToSingleSqlite({
+            regionId: region.id,
+            subregions: NRW_GEOFABRIK_SUBREGIONS,
+            outputDir: regionDir,
+            polygon,
+            onProgress: (stage, pct, message) => {
+              job.stage = stage;
+              job.progress = layers.has('visual') ? 48 + Math.round((pct / 100) * 50) : pct;
+              job.message = message;
+            },
+          });
+        } else {
+          osmDatabase = await extractRegionalOsmPbfToSqlite({
+            regionId: region.id,
+            pbfUrl: region.geofabrikPbfUrl,
+            outputDir: regionDir,
+            polygon,
+            forceDownload: params.forceDownload,
+            onProgress: (stage, pct, message) => {
+              job.stage = stage;
+              job.progress = layers.has('visual') ? 48 + Math.round((pct / 100) * 50) : pct;
+              job.message = message;
+            },
+          });
+        }
       }
 
       const packageClass: PackageClass =

@@ -7,6 +7,7 @@ import { getActiveRegionIds, getAllStoredPlaces } from '../storage/offlineDb';
 import { tileXYToLonLat } from '../storage/mvtExtractor';
 import { getSavedPlaces } from '../storage/savedPlacesStore';
 import { getLocalDecodedVectorTile, getLocalPmtilesSummary } from '../storage/tileProtocol';
+import { searchLocalSqlite } from '../storage/localSqliteClient';
 
 export interface SearchOptions {
   query: string;
@@ -1170,8 +1171,19 @@ export async function searchPlaces(
     activeRegionIds.size > 0
       ? rawLocal.filter((p) => activeRegionIds.has(p.regionId))
       : rawLocal;
-  const offlineIndexResults = await searchOfflinePlaces(options, allLocal);
-  const localHouseNumbersCount = allLocal.reduce((n, p) => n + (p.houseNumber ? 1 : 0), 0);
+
+  const [offlineIndexResults, localSqliteResp] = await Promise.all([
+    searchOfflinePlaces(options, allLocal),
+    searchLocalSqlite({
+      query: options.query,
+      category: options.category ?? 'all',
+      near: options.near,
+      limit: options.limit ?? 20,
+      activeRegionIds: activeRegionIds.size > 0 ? Array.from(activeRegionIds) : undefined,
+    }),
+  ]);
+  const localHouseNumbersCount =
+    allLocal.reduce((n, p) => n + (p.houseNumber ? 1 : 0), 0) + localSqliteResp.houseNumbersTotal;
 
   // Only skip online when explicitly instructed via offlineOnly: true
   const explicitOfflineOnly = options.offlineOnly === true;
@@ -1274,8 +1286,16 @@ export async function searchPlaces(
   const pmtilesHasHouseNumberLayer =
     pmtilesHasHouseNumberLayerMeta || onDemand.tileHasHouseNumberLayer;
 
-  // Combine offline sources: on-demand PMTiles exact address/street + IndexedDB places + saved places
-  const combinedOffline: PlaceResult[] = [...onDemand.results];
+  // Combine offline sources: local SQLite DB (full addresses/POIs/places) + on-demand PMTiles + IndexedDB places + saved places
+  const combinedOffline: PlaceResult[] = [...localSqliteResp.results];
+  for (const pmItem of onDemand.results) {
+    const duplicate = combinedOffline.some(
+      (ex) =>
+        ex.name.toLowerCase() === pmItem.name.toLowerCase() &&
+        haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: pmItem.lat, lon: pmItem.lon }) < 80
+    );
+    if (!duplicate) combinedOffline.push(pmItem);
+  }
   for (const offItem of offlineIndexResults) {
     const duplicate = combinedOffline.some(
       (ex) =>
@@ -1339,7 +1359,7 @@ export async function searchPlaces(
     onlineCount: offlineMode ? 0 : onlineResults.length,
     onlineError: !onlineSucceeded && onlineError,
     offlineMode,
-    localIndexTotal: allLocal.length,
+    localIndexTotal: allLocal.length + localSqliteResp.houseNumbersTotal,
     localHouseNumbersCount,
     pmtilesHasHouseNumberLayer,
     queryHasHouseNumber,

@@ -1007,39 +1007,98 @@ export function searchExtractedOsmSqlite(params: {
 
   const db = new DatabaseSync(params.sqliteDbPath, { readOnly: true });
   try {
-    const hasFts = Boolean(
-      db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='search_fts'").get()
+    const tables = new Set(
+      (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(
+        (r) => r.name
+      )
     );
+    const hasSplitFts =
+      tables.has('addresses_fts') && tables.has('pois_fts') && tables.has('places_fts');
+    const hasLegacyFts = tables.has('search_fts');
     const typeFilter = params.type && params.type !== 'all' ? params.type : null;
 
-    if (hasFts) {
-      const ftsQuery = q
-        .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((tok) => `${tok}*`)
-        .join(' ');
-      if (ftsQuery) {
-        const sql = typeFilter
-          ? `SELECT entity_type AS entityType, entity_id AS entityId, display, city, postcode, category, lat, lon
-             FROM search_fts WHERE search_fts MATCH ? AND entity_type = ? LIMIT ?`
-          : `SELECT entity_type AS entityType, entity_id AS entityId, display, city, postcode, category, lat, lon
-             FROM search_fts WHERE search_fts MATCH ? LIMIT ?`;
-        const rows = typeFilter
-          ? db.prepare(sql).all(ftsQuery, typeFilter, limit)
-          : db.prepare(sql).all(ftsQuery, limit);
-        return rows as Array<{
-          entityType: string;
-          entityId: number;
-          display: string;
-          city: string;
-          postcode: string;
-          category: string;
-          lat: number;
-          lon: number;
-        }>;
+    const ftsQuery = q
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((tok) => `${tok}*`)
+      .join(' ');
+
+    if (hasSplitFts && ftsQuery) {
+      const out: Array<{
+        entityType: string;
+        entityId: number;
+        display: string;
+        city: string;
+        postcode: string;
+        category: string;
+        lat: number;
+        lon: number;
+      }> = [];
+
+      if (!typeFilter || typeFilter === 'address') {
+        const placeRows = db
+          .prepare(
+            `SELECT 'place' AS entityType, p.osm_id AS entityId, p.name AS display,
+                    p.name AS city, COALESCE(p.postcode, '') AS postcode, p.place_type AS category,
+                    p.lat, p.lon
+             FROM places_fts f JOIN places p ON p.osm_id = f.rowid
+             WHERE places_fts MATCH ? LIMIT ?`
+          )
+          .all(ftsQuery, Math.min(8, limit)) as typeof out;
+        out.push(...placeRows);
+
+        if (out.length < limit) {
+          const addrRows = db
+            .prepare(
+              `SELECT 'address' AS entityType, a.id AS entityId, a.display,
+                      COALESCE(a.city, '') AS city, COALESCE(a.postcode, '') AS postcode,
+                      'address' AS category, a.lat, a.lon
+               FROM addresses_fts f JOIN addresses a ON a.id = f.rowid
+               WHERE addresses_fts MATCH ? LIMIT ?`
+            )
+            .all(ftsQuery, limit - out.length) as typeof out;
+          out.push(...addrRows);
+        }
       }
+
+      if ((!typeFilter || typeFilter === 'poi') && out.length < limit) {
+        const poiRows = db
+          .prepare(
+            `SELECT 'poi' AS entityType, p.id AS entityId,
+                    TRIM(p.name || ' ' || p.subcategory || COALESCE(' ' || p.street, '') || COALESCE(' ' || p.housenumber, '')) AS display,
+                    COALESCE(p.city, '') AS city, COALESCE(p.postcode, '') AS postcode,
+                    p.category, p.lat, p.lon
+             FROM pois_fts f JOIN pois p ON p.id = f.rowid
+             WHERE pois_fts MATCH ? LIMIT ?`
+          )
+          .all(ftsQuery, limit - out.length) as typeof out;
+        out.push(...poiRows);
+      }
+
+      if (out.length > 0) return out.slice(0, limit);
+    }
+
+    if (hasLegacyFts && ftsQuery) {
+      const sql = typeFilter
+        ? `SELECT entity_type AS entityType, entity_id AS entityId, display, city, postcode, category, lat, lon
+           FROM search_fts WHERE search_fts MATCH ? AND entity_type = ? LIMIT ?`
+        : `SELECT entity_type AS entityType, entity_id AS entityId, display, city, postcode, category, lat, lon
+           FROM search_fts WHERE search_fts MATCH ? LIMIT ?`;
+      const rows = typeFilter
+        ? db.prepare(sql).all(ftsQuery, typeFilter, limit)
+        : db.prepare(sql).all(ftsQuery, limit);
+      return rows as Array<{
+        entityType: string;
+        entityId: number;
+        display: string;
+        city: string;
+        postcode: string;
+        category: string;
+        lat: number;
+        lon: number;
+      }>;
     }
 
     const like = `%${q}%`;

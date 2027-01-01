@@ -1009,11 +1009,13 @@ function RegionDownloadRow({
     (region.estimatedDemMB ?? 0);
   const catalogExpectedBytes = totalMb > 0 ? totalMb * 1024 * 1024 : 0;
   const displayExpectedBytes = progress
-    ? Math.max(
-        progress.totalEstimateBytes || 0,
-        progress.downloadedBytes || 0,
-        catalogExpectedBytes
-      )
+    ? progress.activeEndpoint === 'server-package' && progress.totalEstimateBytes > 0
+      ? Math.max(progress.totalEstimateBytes, progress.downloadedBytes || 0)
+      : Math.max(
+          progress.totalEstimateBytes || 0,
+          progress.downloadedBytes || 0,
+          catalogExpectedBytes
+        )
     : catalogExpectedBytes;
 
   const isDownloading =
@@ -1032,6 +1034,7 @@ function RegionDownloadRow({
     !activePmtilesReplacement &&
       region.id === 'de-nw' &&
       progress &&
+      progress.activeEndpoint !== 'server-package' &&
       (hasError || isPaused) &&
       (progress.error?.includes('PARTIAL_BUNDLE') ||
         (progress.tileDone ?? 0) >= 1000 ||
@@ -1115,7 +1118,7 @@ function RegionDownloadRow({
                     : `${ul.installedLbl} (${formatBytes(effectiveRecord.sizeBytes)} · ${effectiveRecord.tileCount} tiles)`}
                 </span>
               </div>
-              {activePmtilesReplacement && (
+              {activePmtilesReplacement ? (
                 <div className="text-[11px] text-slate-600 dark:text-slate-300 font-data">
                   {activePmtilesReplacement.searchIndexStatus === 'rebuilt'
                     ? lang === 'de'
@@ -1135,7 +1138,11 @@ function RegionDownloadRow({
                           ? 'لم يُعد بناء فهرس البحث من الملف'
                           : 'Search index not rebuilt from archive'}
                 </div>
-              )}
+              ) : effectiveRecord.searchIndexDetail ? (
+                <div className="text-[11px] text-slate-600 dark:text-slate-300 font-data">
+                  {effectiveRecord.searchIndexDetail}
+                </div>
+              ) : null}
               <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-data">
                 <span>
                   {ul.installedVer}:{' '}

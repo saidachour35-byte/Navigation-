@@ -417,7 +417,10 @@ export async function downloadOfflineRegionBundle(params: {
   let totalBytes = existingCursor?.downloadedBytes ?? 0;
   let lastProgress = existingCursor?.progress ?? 0;
   let lastPhase: RegionProgress['phase'] = existingCursor?.phase ?? 'tiles';
-  let totalEstimateBytes = totalBytes;
+  let totalEstimateBytes = Math.max(
+  totalBytes,
+  plan.allPlannedTiles.length * 40 * 1024
+);
   let snapshotVersion = existingCursor?.targetSnapshotVersion;
   let releaseDate = existingCursor?.targetReleaseDate;
 

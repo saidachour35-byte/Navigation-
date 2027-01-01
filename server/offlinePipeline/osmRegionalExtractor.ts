@@ -318,11 +318,34 @@ export async function extractRegionalOsmPbfToSqlite(params: {
   }
 
   const db = new DatabaseSync(tmpSqlitePath);
+  db.exec(`
+    PRAGMA journal_mode = OFF;
+    PRAGMA synchronous = OFF;
+    PRAGMA cache_size = -131072;
+    PRAGMA temp_store = FILE;
+    PRAGMA page_size = 4096;
+  `);
   const fts5Enabled = createSchema(db);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS interp_nodes (
+      id INTEGER PRIMARY KEY,
+      hn TEXT NOT NULL,
+      street TEXT,
+      place TEXT,
+      postcode TEXT,
+      city TEXT,
+      suburb TEXT
+    );
+  `);
 
-  // Prepared statements
   const insNode = db.prepare('INSERT OR REPLACE INTO osm_nodes (id, lat, lon) VALUES (?, ?, ?)');
   const getNode = db.prepare('SELECT lat, lon FROM osm_nodes WHERE id = ?');
+  const insInterpNode = db.prepare(
+    'INSERT OR REPLACE INTO interp_nodes (id, hn, street, place, postcode, city, suburb) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  );
+  const getInterpNode = db.prepare(
+    'SELECT hn, street, place, postcode, city, suburb FROM interp_nodes WHERE id = ?'
+  );
   const insPlace = db.prepare(
     'INSERT OR REPLACE INTO places (osm_id, osm_type, name, place_type, admin_level, postcode, lat, lon) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   );
@@ -408,13 +431,22 @@ export async function extractRegionalOsmPbfToSqlite(params: {
     return best;
   };
 
-  // Track node housenumbers for `addr:interpolation` expansion
-  const nodeHouseNumbers = new Map<number, { hn: string; street?: string; place?: string; postcode?: string; city?: string; suburb?: string }>();
-
-  // PASS 1: Store all node coordinates + extract relations metadata (`associatedStreet`, `restriction`, `route`, `boundary`)
+  // Track node housenumbers in SQLite (`interp_nodes`) to keep RAM flat on larger regions
   params.onProgress?.('parse-relations', 38, 'Pass 1: Indexing OSM nodes, places, and relations...');
+  let lastP1Pct = -1;
   db.exec('BEGIN TRANSACTION');
   parseOsmPbfFile(dl.filePath, {
+    onBlobProgress: (bytesRead, totalBytes) => {
+      const pct = 38 + Math.round((bytesRead / Math.max(1, totalBytes)) * 20);
+      if (pct >= lastP1Pct + 2 || bytesRead >= totalBytes) {
+        lastP1Pct = pct;
+        params.onProgress?.(
+          'parse-relations',
+          pct,
+          `Pass 1: ${(bytesRead / 1024 / 1024).toFixed(0)}/${(totalBytes / 1024 / 1024).toFixed(0)} MB (nodes=${nodesTotal})`
+        );
+      }
+    },
     onNode: (node) => {
       nodesTotal++;
       insNode.run(node.id, node.lat, node.lon);
@@ -440,14 +472,15 @@ export async function extractRegionalOsmPbfToSqlite(params: {
         }
       }
       if (tags['addr:housenumber']) {
-        nodeHouseNumbers.set(node.id, {
-          hn: tags['addr:housenumber'],
-          street: tags['addr:street'],
-          place: tags['addr:place'],
-          postcode: tags['addr:postcode'],
-          city: tags['addr:city'],
-          suburb: tags['addr:suburb'],
-        });
+        insInterpNode.run(
+          node.id,
+          tags['addr:housenumber'],
+          tags['addr:street'] || null,
+          tags['addr:place'] || null,
+          tags['addr:postcode'] || null,
+          tags['addr:city'] || null,
+          tags['addr:suburb'] || null
+        );
       }
     },
     onRelation: (rel) => {
@@ -654,9 +687,21 @@ export async function extractRegionalOsmPbfToSqlite(params: {
   // PASS 2: Extract ALL addresses (nodes + ways + interpolations + associatedStreet), ALL POIs, ALL OSM roads & segments
   params.onProgress?.('extract-entities', 60, 'Pass 2: Extracting addresses, interpolations, POIs, and OSM road graph...');
   const wayCentroidsForRels = new Map<number, { lat: number; lon: number }>();
+  let lastP2Pct = -1;
 
   db.exec('BEGIN TRANSACTION');
   parseOsmPbfFile(dl.filePath, {
+    onBlobProgress: (bytesRead, totalBytes) => {
+      const pct = 60 + Math.round((bytesRead / Math.max(1, totalBytes)) * 27);
+      if (pct >= lastP2Pct + 2 || bytesRead >= totalBytes) {
+        lastP2Pct = pct;
+        params.onProgress?.(
+          'extract-entities',
+          pct,
+          `Pass 2: ${(bytesRead / 1024 / 1024).toFixed(0)}/${(totalBytes / 1024 / 1024).toFixed(0)} MB (ways=${roadWaysCount}, segs=${roadSegmentsCount})`
+        );
+      }
+    },
     onNode: (node) => {
       if (Object.keys(node.tags).length === 0) return;
       if (node.tags['addr:housenumber']) {
@@ -700,8 +745,12 @@ export async function extractRegionalOsmPbfToSqlite(params: {
 
       if (isInterpolation && coords.length >= 2) {
         const mode = tags['addr:interpolation'];
-        const firstInfo = nodeHouseNumbers.get(coords[0].id);
-        const lastInfo = nodeHouseNumbers.get(coords[coords.length - 1].id);
+        const firstInfo = getInterpNode.get(coords[0].id) as
+          | { hn: string; street: string | null; place: string | null; postcode: string | null; city: string | null; suburb: string | null }
+          | undefined;
+        const lastInfo = getInterpNode.get(coords[coords.length - 1].id) as
+          | { hn: string; street: string | null; place: string | null; postcode: string | null; city: string | null; suburb: string | null }
+          | undefined;
         if (firstInfo && lastInfo) {
           const expanded = expandInterpolationRange(firstInfo.hn, lastInfo.hn, mode);
           if (expanded.length >= 3) {
@@ -733,7 +782,7 @@ export async function extractRegionalOsmPbfToSqlite(params: {
                 lat: iLat,
                 lon: iLon,
                 forcedHn: expanded[idx],
-                forcedStreet: streetName,
+                forcedStreet: streetName || undefined,
                 forcedKind: 'interpolation',
               });
               addressesInterpolatedCount++;
@@ -822,6 +871,7 @@ export async function extractRegionalOsmPbfToSqlite(params: {
   params.onProgress?.('index-db', 88, 'Creating offline SQLite indexes and verifying data...');
   db.exec(`
     DROP TABLE IF EXISTS osm_nodes;
+    DROP TABLE IF EXISTS interp_nodes;
     CREATE INDEX IF NOT EXISTS idx_addresses_street ON addresses(street);
     CREATE INDEX IF NOT EXISTS idx_addresses_city ON addresses(city);
     CREATE INDEX IF NOT EXISTS idx_addresses_postcode ON addresses(postcode);
@@ -830,6 +880,7 @@ export async function extractRegionalOsmPbfToSqlite(params: {
     CREATE INDEX IF NOT EXISTS idx_road_segments_way ON road_segments(osm_way_id);
     CREATE INDEX IF NOT EXISTS idx_road_segments_from ON road_segments(from_osm_node_id);
     CREATE INDEX IF NOT EXISTS idx_road_segments_to ON road_segments(to_osm_node_id);
+    CREATE INDEX IF NOT EXISTS idx_road_segments_latlon ON road_segments(from_lat, from_lon);
     VACUUM;
   `);
 

@@ -173,13 +173,12 @@ export async function extractRegionalPmtilesFromPlanet(params: {
   const zMin = Math.max(release.pmtilesHeader.minZoom, params.minZoom);
   const zMax = Math.min(release.pmtilesHeader.maxZoom, params.maxZoom);
   const maxTilesCap = params.maxTilesCap ?? Number.POSITIVE_INFINITY;
-  const concurrency = Math.max(1, Math.min(12, params.concurrency ?? 6));
+  const concurrency = Math.max(1, Math.min(20, params.concurrency ?? 8));
 
   fs.mkdirSync(outputDir, { recursive: true });
   const outputPath = path.join(outputDir, `${polygon.regionId}.pmtiles`);
   const tmpPayloadPath = path.join(outputDir, `${polygon.regionId}.payloads.tmp`);
 
-  // Enumerate exact tiles intersecting the real administrative polygon boundary
   const allRequiredTiles: Array<{ z: number; x: number; y: number }> = [];
   for (let z = zMin; z <= zMax; z++) {
     const zTiles = enumeratePolygonTilesAtZoom(polygon, z);
@@ -207,21 +206,28 @@ export async function extractRegionalPmtilesFromPlanet(params: {
       const batch = targetTiles.slice(i, i + concurrency);
       const results = await Promise.all(
         batch.map(async (coord) => {
-          try {
-            const tile = await source.getZxy(coord.z, coord.x, coord.y);
-            if (!tile || !tile.data || tile.data.byteLength === 0) {
-              return { coord, status: 'empty' as const };
+          let lastErr: string | undefined;
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+              const tile = await source.getZxy(coord.z, coord.x, coord.y);
+              if (!tile || !tile.data || tile.data.byteLength === 0) {
+                return { coord, status: 'empty' as const };
+              }
+              const rawBuf = Buffer.from(tile.data);
+              const gzBuf = isGzipBuffer(rawBuf) ? rawBuf : zlib.gzipSync(rawBuf, { level: 6 });
+              return { coord, status: 'ok' as const, gzBuf };
+            } catch (err) {
+              lastErr = err instanceof Error ? err.message : String(err);
+              if (attempt < 3) {
+                await new Promise((res) => setTimeout(res, 150 * attempt));
+              }
             }
-            const rawBuf = Buffer.from(tile.data);
-            const gzBuf = isGzipBuffer(rawBuf) ? rawBuf : zlib.gzipSync(rawBuf, { level: 6 });
-            return { coord, status: 'ok' as const, gzBuf };
-          } catch (err) {
-            return {
-              coord,
-              status: 'error' as const,
-              error: err instanceof Error ? err.message : String(err),
-            };
           }
+          return {
+            coord,
+            status: 'error' as const,
+            error: lastErr || 'Unknown range fetch error',
+          };
         })
       );
 

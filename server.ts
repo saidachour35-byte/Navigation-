@@ -19,6 +19,10 @@ import {
   OPENFREEMAP_TILEJSON_URL,
 } from './server/offlinePipeline/openFreeMapDiscovery.ts';
 import { searchExtractedOsmSqlite } from './server/offlinePipeline/osmRegionalExtractor.ts';
+import {
+  computeSqliteRoute,
+  verifyRouterConstraintsOnSqlite,
+} from './server/offlinePipeline/sqliteRouter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -740,6 +744,69 @@ app.get('/api/offline/packages/:regionId/search', (req, res) => {
   }
 });
 
+app.get('/api/offline/packages/:regionId/route', (req, res) => {
+  const regionId = String(req.params.regionId || '').trim();
+  if (!ALLOWED_OFFLINE_REGIONS[regionId]) {
+    res.status(400).json({ ok: false, error: 'Unsupported regionId.' });
+    return;
+  }
+  const fromLat = Number(req.query.fromLat);
+  const fromLon = Number(req.query.fromLon);
+  const toLat = Number(req.query.toLat);
+  const toLon = Number(req.query.toLon);
+  if (
+    !Number.isFinite(fromLat) || !Number.isFinite(fromLon) ||
+    !Number.isFinite(toLat) || !Number.isFinite(toLon) ||
+    Math.abs(fromLat) > 90 || Math.abs(toLat) > 90 ||
+    Math.abs(fromLon) > 180 || Math.abs(toLon) > 180
+  ) {
+    res.status(400).json({ ok: false, error: 'Valid numeric fromLat, fromLon, toLat, toLon are required.' });
+    return;
+  }
+  const sqlitePath = resolveSafePackageFile(regionId, 'sqlite');
+  if (!sqlitePath) {
+    res.status(404).json({ ok: false, error: `No extracted SQLite database found for region ${regionId}.` });
+    return;
+  }
+  try {
+    const result = computeSqliteRoute({
+      sqliteDbPath: sqlitePath,
+      originLat: fromLat,
+      originLon: fromLon,
+      destLat: toLat,
+      destLon: toLon,
+    });
+    res.status(result.ok ? 200 : 404).json(result);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Offline SQLite routing failed',
+    });
+  }
+});
+
+app.get('/api/offline/packages/:regionId/verify-routing', (req, res) => {
+  const regionId = String(req.params.regionId || '').trim();
+  if (!ALLOWED_OFFLINE_REGIONS[regionId]) {
+    res.status(400).json({ ok: false, error: 'Unsupported regionId.' });
+    return;
+  }
+  const sqlitePath = resolveSafePackageFile(regionId, 'sqlite');
+  if (!sqlitePath) {
+    res.status(404).json({ ok: false, error: `No extracted SQLite database found for region ${regionId}.` });
+    return;
+  }
+  try {
+    const report = verifyRouterConstraintsOnSqlite(sqlitePath);
+    res.json({ ok: report.onewayTest.passed && report.restrictionTest.passed, regionId, ...report });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Routing constraint verification failed',
+    });
+  }
+});
+
 app.get('/api/offline/packages/:regionId/download/:kind', (req, res) => {
   const regionId = String(req.params.regionId || '').trim();
   const kind = String(req.params.kind || '').trim();
@@ -760,11 +827,15 @@ app.get('/api/offline/packages/:regionId/download/:kind', (req, res) => {
   res.setHeader('Content-Type', DOWNLOAD_CONTENT_TYPES[kind] || 'application/octet-stream');
   res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.sendFile(filePath, (err) => {
-    if (err && !res.headersSent) {
-      res.status(500).json({ ok: false, error: 'Failed to stream extracted package file.' });
+  res.sendFile(
+    filePath,
+    { acceptRanges: true, etag: true, lastModified: true, cacheControl: true, maxAge: 3600_000 },
+    (err) => {
+      if (err && !res.headersSent) {
+        res.status(500).json({ ok: false, error: 'Failed to stream extracted package file.' });
+      }
     }
-  });
+  );
 });
 
 async function startServer() {

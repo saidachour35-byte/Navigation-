@@ -1489,47 +1489,38 @@ export default function App() {
       version: string;
       pmtilesTileZoomRange?: [number, number];
     }) => {
+      
       const id = regionDef.id;
       const name = regionDef.name[settings.language] || regionDef.name.en;
-      const serverPkg = await findReadyServerPackage(id);
-      if (!serverPkg) {
-        setProgressMap((prev) => ({
-          ...prev,
-          [id]: {
-            regionId: id,
-            status: 'error',
-            phase: 'tiles',
-            progress: 0,
-            downloadedBytes: 0,
-            totalEstimateBytes: 0,
-            tileDone: 0,
-            tileTotal: 0,
-            error: 'Full regional package (PMTiles + SQLite) not ready on server.',
-          },
-        }));
-        return;
-      }
 
-      const controller = new AbortController();
-      serverDownloadAbortRef.current.set(id, controller);
+      const meta = {
+        name,
+        bbox: regionDef.bbox,
+        center: regionDef.center,
+        version: regionDef.version,
+        zoomRange: regionDef.pmtilesTileZoomRange ?? ([6, 14] as [number, number]),
+        sourceType: 'osm-bundle' as const,
+        regionTier: regionDef.tier === 'country' ? ('country' as const) : ('state' as const),
+      };
+
+      downloadMetaRef.current.set(id, meta);
+
       try {
-        await downloadAndActivateRegionalPackage({
-          pkg: serverPkg,
-          displayName: name,
-          version: regionDef.version,
-          signal: controller.signal,
+        await downloadOfflineRegionBundle({
+          regionId: id,
+          ...meta,
           onProgress: (p) => {
             setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
           },
         });
+
         downloadMetaRef.current.delete(id);
         await refreshRegions();
       } catch (err) {
         if (err instanceof Error && err.message === 'paused') return;
-      } finally {
-        serverDownloadAbortRef.current.delete(id);
       }
     },
+
     [refreshRegions, settings.language]
   );
 

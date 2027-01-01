@@ -89,7 +89,7 @@ function getSqlite3(): Promise<Sqlite3Static> {
   if (!sqlite3Promise) {
     sqlite3Promise = sqlite3InitModule();
   }
-  return poolPromise!;
+  return sqlite3Promise!;
 }
 
 async function getPoolUtil(): Promise<SAHPoolUtil | null> {

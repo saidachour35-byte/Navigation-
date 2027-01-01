@@ -675,6 +675,88 @@ export async function hasAnyRasterTile(kind: 'aerial' | 'dem'): Promise<boolean>
   });
 }
 
+export async function getActiveRegionIds(): Promise<Set<string>> {
+  const all = await getAllRegions();
+  const active = new Set<string>();
+  for (const r of all) {
+    if (!r.supersededById && r.isActiveSource !== false) {
+      active.add(r.id);
+    }
+  }
+  return active;
+}
+
+/**
+ * Supersedes an older/partial region record when a newer full local PMTiles archive replaces it:
+ * - Clears stale search places, road graph, traffic signs, and speed segments for `oldRegionId`
+ * - Removes `oldRegionId` references from cached vector tiles (deleting orphaned tiles)
+ * - Marks `oldRegionId` record as inactive with `supersededById = newRegionId` so neither search
+ *   nor map rendering mixes old partial data with the new active PMTiles archive.
+ */
+export async function supersedeRegionData(
+  oldRegionId: string,
+  newRegionId: string
+): Promise<{ clearedTiles: number; markedInactive: boolean }> {
+  if (!oldRegionId || oldRegionId === newRegionId) {
+    return { clearedTiles: 0, markedInactive: false };
+  }
+  const db = await openOfflineDb();
+  await clearPlacesForRegion(oldRegionId);
+  await clearTrafficSignsForRegion(oldRegionId);
+  await clearSpeedSegmentsForRegion(oldRegionId);
+  await clearDownloadCursor(oldRegionId);
+  await clearDownloadCursor(`update:${oldRegionId}`);
+  await clearStagedRegionUpdate(oldRegionId);
+  clearRegionUpdateEntry(oldRegionId);
+
+  let markedInactive = false;
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_REGIONS, STORE_GRAPHS], 'readwrite');
+    const regStore = tx.objectStore(STORE_REGIONS);
+    const getReq = regStore.get(oldRegionId);
+    getReq.onsuccess = () => {
+      const existing = getReq.result as DownloadedRegionRecord | undefined;
+      if (existing) {
+        regStore.put({
+          ...existing,
+          isActiveSource: false,
+          supersededById: newRegionId,
+        });
+        markedInactive = true;
+      }
+    };
+    tx.objectStore(STORE_GRAPHS).delete(oldRegionId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+
+  let clearedTiles = 0;
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_TILES, 'readwrite');
+    const store = tx.objectStore(STORE_TILES);
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) return;
+      const val = cursor.value as StoredTileEntry;
+      if (val.regionIds.includes(oldRegionId)) {
+        const nextIds = val.regionIds.filter((r) => r !== oldRegionId);
+        if (nextIds.length === 0) {
+          cursor.delete();
+          clearedTiles++;
+        } else {
+          cursor.update({ ...val, regionIds: nextIds });
+        }
+      }
+      cursor.continue();
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+
+  return { clearedTiles, markedInactive };
+}
+
 export async function deleteRegionComplete(regionId: string): Promise<void> {
   const db = await openOfflineDb();
   await clearPlacesForRegion(regionId);

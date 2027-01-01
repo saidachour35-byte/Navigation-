@@ -16,7 +16,7 @@ import {
   lonLatToTile,
   pointToSegmentDistance,
 } from '../../utils/geo';
-import { getAllRoadGraphs } from '../storage/offlineDb';
+import { getActiveRegionIds, getAllRoadGraphs } from '../storage/offlineDb';
 import { getLocalDecodedVectorTile, getLocalPmtilesSummary } from '../storage/tileProtocol';
 import { MvtRegionDataBuilder } from '../storage/mvtExtractor';
 
@@ -726,7 +726,14 @@ export async function computeOfflineRoutes(
     return null;
   }
 
-  const graphs = await getAllRoadGraphs();
+  const [rawGraphs, activeRegionIds] = await Promise.all([
+    getAllRoadGraphs(),
+    getActiveRegionIds(),
+  ]);
+  const graphs =
+    activeRegionIds.size > 0
+      ? rawGraphs.filter((g) => activeRegionIds.has(g.regionId))
+      : rawGraphs;
   const candidates = graphs
     .filter(
       (g) => g.nodes.length > 0 && isPointInBBox(origin, g.bbox) && isPointInBBox(destination, g.bbox)

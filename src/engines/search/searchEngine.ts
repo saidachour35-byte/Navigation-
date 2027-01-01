@@ -3,7 +3,7 @@ import { PbfReader } from 'pbf';
 import { VectorTile } from '@mapbox/vector-tile';
 import { GeoPoint, PlaceResult, PoiCategory, StoredPlace } from '../../types/navigation';
 import { formatDistance, haversineMeters, lonLatToTile, pointToSegmentDistance } from '../../utils/geo';
-import { getAllStoredPlaces } from '../storage/offlineDb';
+import { getActiveRegionIds, getAllStoredPlaces } from '../storage/offlineDb';
 import { tileXYToLonLat } from '../storage/mvtExtractor';
 import { getSavedPlaces } from '../storage/savedPlacesStore';
 import { getLocalDecodedVectorTile, getLocalPmtilesSummary } from '../storage/tileProtocol';
@@ -457,7 +457,12 @@ export async function searchOfflinePlaces(
   const requiredCityNorm = parsedQuery?.city ? foldGermanUmlauts(parsedQuery.city) : '';
 
   const savedHits = category === 'all' ? searchSavedPlacesOffline(query, near, requiredCityNorm) : [];
-  const all = preloaded ?? (await getAllStoredPlaces());
+  const all = preloaded
+    ? preloaded
+    : await (async () => {
+        const [places, activeIds] = await Promise.all([getAllStoredPlaces(), getActiveRegionIds()]);
+        return activeIds.size > 0 ? places.filter((p) => activeIds.has(p.regionId)) : places;
+      })();
 
   const requiredCityAnchors = requiredCityNorm
     ? all.filter((p) => p.category === 'city' && cityMatchesQuery(p.nameLower, requiredCityNorm))
@@ -1157,7 +1162,14 @@ export async function searchPlaces(
     };
   }
 
-  const allLocal = await getAllStoredPlaces();
+  const [rawLocal, activeRegionIds] = await Promise.all([
+    getAllStoredPlaces(),
+    getActiveRegionIds(),
+  ]);
+  const allLocal =
+    activeRegionIds.size > 0
+      ? rawLocal.filter((p) => activeRegionIds.has(p.regionId))
+      : rawLocal;
   const offlineIndexResults = await searchOfflinePlaces(options, allLocal);
   const localHouseNumbersCount = allLocal.reduce((n, p) => n + (p.houseNumber ? 1 : 0), 0);
 

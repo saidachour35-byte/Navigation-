@@ -299,6 +299,21 @@ export interface DownloadedRegionRecord {
   pmtilesSchema?: 'openmaptiles' | 'protomaps' | 'unknown';
   pmtilesZoomRange?: [number, number];
   pmtilesLayers?: string[];
+  /** Explicit active source & replacement tracking (so imported PMTiles cleanly supersedes partial bundles) */
+  activeFileName?: string;
+  replacesRegionId?: string;
+  supersededById?: string;
+  isActiveSource?: boolean;
+  persistedInIdb?: boolean;
+  /** Honest search index rebuild status for imported/downloaded archives */
+  searchIndexStatus?: 'rebuilt' | 'partial' | 'metadata-only' | 'failed';
+  searchIndexDetail?: string;
+  searchIndexedZoom?: number;
+  searchIndexedTiles?: number;
+  housenumberCount?: number;
+  /** Phase 1 extraction mode & coverage honesty flags */
+  extractionMode?: 'regional-pmtiles' | 'osm-pbf-backend' | 'browser-tile-preview';
+  coverageComplete?: boolean;
 }
 
 export interface RegionProgress {
@@ -355,6 +370,8 @@ export interface GraphNode {
   id: number;
   lat: number;
   lon: number;
+  /** Original OSM node ID when extracted from raw `.osm.pbf` data */
+  osmNodeId?: number;
 }
 
 export interface GraphEdge {
@@ -368,6 +385,46 @@ export interface GraphEdge {
   ref?: string;
   exits?: string;
   destination?: string;
+  /** Original OSM metadata when extracted from raw `.osm.pbf` (absent in MVT preview graphs) */
+  osmWayId?: number;
+  fromOsmNodeId?: number;
+  toOsmNodeId?: number;
+  lanes?: number;
+  surface?: string;
+  access?: string;
+  maxspeedTag?: string;
+}
+
+export type TurnRestrictionType =
+  | 'no_left_turn'
+  | 'no_right_turn'
+  | 'no_straight_on'
+  | 'no_u_turn'
+  | 'only_left_turn'
+  | 'only_right_turn'
+  | 'only_straight_on'
+  | 'other';
+
+/** Turn restriction relation derived from raw OSM `type=restriction` relations */
+export interface TurnRestrictionRelation {
+  osmRelationId: number;
+  type: TurnRestrictionType;
+  fromWayId: number;
+  viaNodeId?: number;
+  viaWayId?: number;
+  toWayId: number;
+  except?: string;
+}
+
+export interface OsmRoutingGraphMeta {
+  source: 'osm-pbf' | 'mvt-preview';
+  osmExtractUrl?: string;
+  hasWayIds: boolean;
+  hasNodeIds: boolean;
+  hasTurnRestrictions: boolean;
+  restrictionCount: number;
+  relationCount: number;
+  warnings?: string[];
 }
 
 export interface StoredRoadGraph {
@@ -375,6 +432,89 @@ export interface StoredRoadGraph {
   bbox: BBox;
   nodes: GraphNode[];
   adj: Record<number, GraphEdge[]>;
+  meta?: OsmRoutingGraphMeta;
+  turnRestrictions?: TurnRestrictionRelation[];
+}
+
+/** Independent OSM address record (decoupled from MVT visual `housenumber` layer) */
+export interface OsmAddressRecord {
+  osmId: number;
+  osmType: 'node' | 'way' | 'relation';
+  street: string;
+  houseNumber: string;
+  postcode?: string;
+  city?: string;
+  suburb?: string;
+  countryCode?: string;
+  lat: number;
+  lon: number;
+  source: 'osm-pbf' | 'mvt-preview';
+}
+
+/** Independent OSM POI/commercial/service record (decoupled from limited MVT `poi` layer) */
+export interface OsmPoiRecord {
+  osmId: number;
+  osmType: 'node' | 'way' | 'relation';
+  name: string;
+  category: PoiCategory;
+  subcategory: string;
+  tags: Record<string, string>;
+  street?: string;
+  houseNumber?: string;
+  postcode?: string;
+  city?: string;
+  phone?: string;
+  website?: string;
+  openingHours?: string;
+  lat: number;
+  lon: number;
+  source: 'osm-pbf' | 'mvt-preview';
+}
+
+/** Separated 4-layer regional offline package manifest (Visual Map != Addresses != POIs != Routing) */
+export interface RegionalPackageManifest {
+  regionId: string;
+  regionName: string;
+  bbox: BBox;
+  countryCode: string;
+  visualMap: {
+    format: 'pmtiles';
+    sourceName: string;
+    sourceUrl: string;
+    officialSiteUrl: string;
+    downloadsPlanetToDevice: false;
+    zoomRange: [number, number];
+    extractCommandTemplate: string;
+    status: 'regional-extract-required' | 'local-pmtiles-active' | 'preview-tiles-only';
+  };
+  addressIndex: {
+    sourceName: string;
+    osmExtractUrl?: string;
+    dependsOnMvtHousenumberLayer: false;
+    schema: 'osm-addr-v1';
+    extractCommandTemplate?: string;
+    status: 'osm-pbf-planned' | 'mvt-fallback-only' | 'ready';
+  };
+  poiIndex: {
+    sourceName: string;
+    osmExtractUrl?: string;
+    includesCommercialAndServices: true;
+    schema: 'osm-poi-v1';
+    extractCommandTemplate?: string;
+    status: 'osm-pbf-planned' | 'mvt-fallback-only' | 'ready';
+  };
+  routingGraph: {
+    sourceName: string;
+    osmExtractUrl?: string;
+    includesWayIdsAndRelations: true;
+    includesTurnRestrictions: true;
+    schema: 'osm-routing-v1';
+    extractCommandTemplate?: string;
+    status: 'osm-pbf-planned' | 'mvt-preview-only' | 'ready';
+  };
+  fullCoverageTileCountsByZoom: Record<number, number>;
+  totalFullCoverageTiles: number;
+  notes: string[];
 }
 
 /** Stored local POI / address record for genuine offline geocoding */

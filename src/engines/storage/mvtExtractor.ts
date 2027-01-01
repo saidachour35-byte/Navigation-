@@ -23,6 +23,45 @@ export interface CoveragePlan {
   graphZoom: number;
   detailSeedTiles: TileCoord[];
   allPlannedTiles: TileCoord[];
+  /** Exact full-bbox tile counts for every zoom level in `zoomRange` */
+  fullCoverageTileCountsByZoom: Record<number, number>;
+  /** Total tiles required to cover 100% of the geographic bbox (cities, towns, villages, rural) */
+  totalFullCoverageTiles: number;
+  /** True ONLY when `allPlannedTiles` covers 100% of the bbox across all requested zooms */
+  isFullCoverage: boolean;
+  /** Ratio `allPlannedTiles.length / totalFullCoverageTiles` (0..1) */
+  coverageRatio: number;
+  /** Explicit mode label so callers never confuse a preview sample with a complete regional archive */
+  coverageMode: 'full-bbox' | 'partial-preview';
+  /** Zoom levels in `zoomRange` that are NOT 100% covered in `allPlannedTiles` */
+  uncoveredZooms: number[];
+  /** Explicit diagnostic warnings describing any missing coverage */
+  warnings: string[];
+}
+
+export interface TileBatchPage {
+  tiles: TileCoord[];
+  z: number;
+  offset: number;
+  limit: number;
+  totalAtZoom: number;
+  hasMore: boolean;
+}
+
+export interface ExtractionStats {
+  tilesIngested: number;
+  tilesFailedDecode: number;
+  citiesCount: number;
+  streetsCount: number;
+  housenumbersCount: number;
+  poisCount: number;
+  placesCount: number;
+  nodesCount: number;
+  edgesCount: number;
+  shieldsCount: number;
+  droppedByCapCount: number;
+  isMvtVisualSourceOnly: true;
+  warnings: string[];
 }
 
 export function tileKey(t: TileCoord): string {
@@ -39,7 +78,7 @@ export function enumerateTiles(
   bbox: BBox,
   minZoom: number,
   maxZoom: number,
-  maxCount = 2000
+  maxCount = Number.POSITIVE_INFINITY
 ): TileCoord[] {
   const [west, south, east, north] = bbox;
   const list: TileCoord[] = [];
@@ -58,6 +97,45 @@ export function enumerateTiles(
     }
   }
   return list;
+}
+
+/**
+ * Deterministic, paginated tile enumerator covering 100% of a geographic bbox
+ * (cities, towns, villages, and rural areas) in batches without silent truncation.
+ */
+export function enumerateTilesBatch(
+  bbox: BBox,
+  z: number,
+  offset: number,
+  limit: number
+): TileBatchPage {
+  const [west, south, east, north] = bbox;
+  const nw = lonLatToTile(west, north, z);
+  const se = lonLatToTile(east, south, z);
+  const x0 = Math.min(nw.x, se.x);
+  const x1 = Math.max(nw.x, se.x);
+  const y0 = Math.min(nw.y, se.y);
+  const y1 = Math.max(nw.y, se.y);
+  const cols = x1 - x0 + 1;
+  const rows = y1 - y0 + 1;
+  const totalAtZoom = cols * rows;
+  const safeOffset = Math.max(0, Math.min(totalAtZoom, offset));
+  const safeLimit = Math.max(1, limit);
+  const end = Math.min(totalAtZoom, safeOffset + safeLimit);
+  const tiles: TileCoord[] = [];
+  for (let idx = safeOffset; idx < end; idx++) {
+    const dx = Math.floor(idx / rows);
+    const dy = idx % rows;
+    tiles.push({ z, x: x0 + dx, y: y0 + dy });
+  }
+  return {
+    tiles,
+    z,
+    offset: safeOffset,
+    limit: safeLimit,
+    totalAtZoom,
+    hasMore: end < totalAtZoom,
+  };
 }
 
 export function countTilesAtZoom(bbox: BBox, z: number): number {
@@ -95,14 +173,67 @@ function sampleFullBBoxGrid(bbox: BBox, z: number, maxTiles: number): TileCoord[
 }
 
 /**
- * Plans a FULL-BBOX tile download without clipping to a tiny center square.
+ * Computes honest full-bbox coverage metrics for a planned tile set against every requested zoom level.
+ * Never claims complete coverage when any zoom level is missing or sampled.
+ */
+function finalizeCoveragePlan(
+  bbox: BBox,
+  zoomRange: [number, number],
+  base: {
+    overviewTiles: TileCoord[];
+    graphTiles: TileCoord[];
+    graphZoom: number;
+    detailSeedTiles: TileCoord[];
+    allPlannedTiles: TileCoord[];
+  }
+): CoveragePlan {
+  const zMin = Math.max(0, Math.min(zoomRange[0], zoomRange[1]));
+  const zMax = Math.min(14, Math.max(zoomRange[0], zoomRange[1]));
+  const plannedPerZoom = new Map<number, number>();
+  for (const t of base.allPlannedTiles) {
+    plannedPerZoom.set(t.z, (plannedPerZoom.get(t.z) ?? 0) + 1);
+  }
+  const fullCoverageTileCountsByZoom: Record<number, number> = {};
+  const uncoveredZooms: number[] = [];
+  let totalFullCoverageTiles = 0;
+  for (let z = zMin; z <= zMax; z++) {
+    const req = countTilesAtZoom(bbox, z);
+    fullCoverageTileCountsByZoom[z] = req;
+    totalFullCoverageTiles += req;
+    const got = plannedPerZoom.get(z) ?? 0;
+    if (got < req) {
+      uncoveredZooms.push(z);
+    }
+  }
+  const isFullCoverage = uncoveredZooms.length === 0 && totalFullCoverageTiles > 0;
+  const coverageRatio =
+    totalFullCoverageTiles > 0
+      ? Math.min(1, base.allPlannedTiles.length / totalFullCoverageTiles)
+      : 0;
+  const warnings: string[] = [];
+  if (!isFullCoverage) {
+    warnings.push(
+      `Browser preview plan covers ${base.allPlannedTiles.length.toLocaleString('en-US')} of ${totalFullCoverageTiles.toLocaleString('en-US')} tiles (${(coverageRatio * 100).toFixed(2)}%) across z${zMin}-z${zMax}. Uncovered zooms: ${uncoveredZooms.map((z) => `z${z}`).join(', ')}. Use regional PMTiles + OSM PBF extraction for 100% coverage of cities, towns, and rural areas.`
+    );
+  }
+  return {
+    ...base,
+    fullCoverageTileCountsByZoom,
+    totalFullCoverageTiles,
+    isFullCoverage,
+    coverageRatio,
+    coverageMode: isFullCoverage ? 'full-bbox' : 'partial-preview',
+    uncoveredZooms,
+    warnings,
+  };
+}
+
+/**
+ * Plans a browser tile download and ALWAYS reports exact full-bbox coverage statistics.
  *
- * Guarantees:
- * - Overview tiles (z5..z9) always cover 100% of `bbox`.
- * - Graph extraction zoom (`graphZoom`) covers 100% of `bbox` uniformly so routing
- *   connects all corners & cities inside the region.
- * - Initial detail seed covers center; after decoding base tiles' `place` layer,
- *   `expandUrbanHubTiles()` adds z12/z14 tiles across major cities in ALL quadrants.
+ * Unlike the old implementation, this NEVER silently presents a sampled grid as complete
+ * regional coverage. For 100% regional extraction across cities, towns, villages, and
+ * rural areas, use `enumerateTilesBatch()` or regional PMTiles + Geofabrik `.osm.pbf`.
  */
 export function planBaseRegionCoverage(
   bbox: BBox,
@@ -140,18 +271,17 @@ export function planBaseRegionCoverage(
     const overviewTiles: TileCoord[] = [];
     for (let z = minZ; z < graphZoom; z++) {
       if (countTilesAtZoom(bbox, z) <= 120) {
-        overviewTiles.push(...pushUnique(enumerateTiles(bbox, z, z, 120)));
+        overviewTiles.push(...pushUnique(enumerateTiles(bbox, z, z)));
       }
     }
-    const graphTiles = pushUnique(enumerateTiles(bbox, graphZoom, graphZoom, 220));
+    const graphTiles = pushUnique(enumerateTiles(bbox, graphZoom, graphZoom));
 
-    // Also include higher zoom tiles across the FULL bbox within safe tile budget
     const detailSeedTiles: TileCoord[] = [];
     let budgetLeft = Math.max(0, 380 - allPlannedTiles.length);
     for (let z = graphZoom + 1; z <= maxZ && budgetLeft > 0; z++) {
       const fullCount = countTilesAtZoom(bbox, z);
       if (fullCount <= budgetLeft) {
-        detailSeedTiles.push(...pushUnique(enumerateTiles(bbox, z, z, budgetLeft)));
+        detailSeedTiles.push(...pushUnique(enumerateTiles(bbox, z, z)));
         budgetLeft = Math.max(0, 380 - allPlannedTiles.length);
       } else {
         const [cLon, cLat] = center;
@@ -163,20 +293,20 @@ export function planBaseRegionCoverage(
       }
     }
 
-    return {
+    return finalizeCoveragePlan(bbox, [minZ, maxZ], {
       overviewTiles,
       graphTiles,
       graphZoom,
       detailSeedTiles,
       allPlannedTiles,
-    };
+    });
   }
 
   if (regionTier === 'state') {
     const startZ = Math.min(6, zoomRange[0]);
-    const overviewTiles = pushUnique(enumerateTiles(bbox, startZ, 9, 260));
+    const endZ = Math.min(14, Math.max(12, zoomRange[1]));
+    const overviewTiles = pushUnique(enumerateTiles(bbox, startZ, 9));
 
-    // Choose full-state road backbone zoom: z10 for large states (NRW=121), z11/z12 for compact city-states (Berlin/Hamburg)
     let graphZoom = 10;
     if (countTilesAtZoom(bbox, 12) <= 140) {
       graphZoom = 12;
@@ -186,45 +316,41 @@ export function planBaseRegionCoverage(
       graphZoom = 9;
     }
 
-    const graphTiles = pushUnique(enumerateTiles(bbox, graphZoom, graphZoom, 420));
+    const graphTiles = pushUnique(enumerateTiles(bbox, graphZoom, graphZoom));
 
-    // For states like NRW where z11 is 441 tiles, cache full z11 overview so panning & routing cover the entire state
     const z11Count = countTilesAtZoom(bbox, 11);
     const detailSeedTiles: TileCoord[] = [];
     if (graphZoom < 11) {
       if (isPriorityState || z11Count <= 520) {
-        detailSeedTiles.push(...pushUnique(enumerateTiles(bbox, 11, 11, 560)));
+        detailSeedTiles.push(...pushUnique(enumerateTiles(bbox, 11, 11)));
       } else {
         detailSeedTiles.push(...pushUnique(sampleFullBBoxGrid(bbox, 11, 240)));
       }
     }
 
-    // For priority state (NRW), seed a uniform 4x4 z12 anchor grid spanning the ENTIRE state
-    // (west/east/north/south borders + Sauerland + Münsterland + OWL + Rheinland + Ruhr)
-    // before urban hub discovery expands to 28 hubs.
     if (isPriorityState) {
       detailSeedTiles.push(...pushUnique(sampleFullBBoxGrid(bbox, 12, 120)));
     }
 
-    // Seed center z12 + z14
     const [cLon, cLat] = center;
     detailSeedTiles.push(
       ...pushUnique(enumerateTiles([cLon - 0.06, cLat - 0.04, cLon + 0.06, cLat + 0.04], 12, 12, 16)),
       ...pushUnique(enumerateTiles([cLon - 0.02, cLat - 0.015, cLon + 0.02, cLat + 0.015], 14, 14, 9))
     );
 
-    return {
+    return finalizeCoveragePlan(bbox, [startZ, endZ], {
       overviewTiles,
       graphTiles,
       graphZoom,
       detailSeedTiles,
       allPlannedTiles,
-    };
+    });
   }
 
-  // Country tier (e.g. Germany Full, Netherlands Full, Turkey, France, etc.)
+  // Country tier preview plan (explicitly flagged as partial unless all zooms fit)
   const startZ = Math.min(5, zoomRange[0]);
-  const overviewTiles = pushUnique(enumerateTiles(bbox, startZ, 8, 280));
+  const endZ = Math.min(14, Math.max(12, zoomRange[1]));
+  const overviewTiles = pushUnique(enumerateTiles(bbox, startZ, 8));
   const z9Count = countTilesAtZoom(bbox, 9);
   const z10Count = countTilesAtZoom(bbox, 10);
 
@@ -235,11 +361,10 @@ export function planBaseRegionCoverage(
     graphZoom = 8;
   }
 
-  const graphTiles = pushUnique(enumerateTiles(bbox, graphZoom, graphZoom, 480));
+  const graphTiles = pushUnique(enumerateTiles(bbox, graphZoom, graphZoom));
   const detailSeedTiles: TileCoord[] = [];
   if (graphZoom === 9 && z10Count <= 1050) {
-    // Cache full z10 for countries up to Germany size (~999 tiles) or sampled grid for huge countries
-    detailSeedTiles.push(...pushUnique(enumerateTiles(bbox, 10, 10, 1050)));
+    detailSeedTiles.push(...pushUnique(enumerateTiles(bbox, 10, 10)));
   } else if (graphZoom === 8) {
     detailSeedTiles.push(...pushUnique(sampleFullBBoxGrid(bbox, 9, 320)));
   }
@@ -250,13 +375,13 @@ export function planBaseRegionCoverage(
     ...pushUnique(enumerateTiles([cLon - 0.02, cLat - 0.015, cLon + 0.02, cLat + 0.015], 14, 14, 9))
   );
 
-  return {
+  return finalizeCoveragePlan(bbox, [startZ, endZ], {
     overviewTiles,
     graphTiles,
     graphZoom,
     detailSeedTiles,
     allPlannedTiles,
-  };
+  });
 }
 
 /**
@@ -408,20 +533,57 @@ function estimateMvtRoadSpeed(cls: string): number {
 function mapMvtPoiToCategory(cls: string, subclass: string): PoiCategory | null {
   const c = cls.toLowerCase();
   const s = subclass.toLowerCase();
-  if (c === 'fuel' || s === 'fuel') return 'fuel';
-  if (c === 'restaurant' || c === 'fast_food' || s === 'restaurant' || s === 'fast_food') return 'restaurant';
-  if (c === 'cafe' || s === 'cafe') return 'cafe';
-  if (c === 'parking' || s === 'parking') return 'parking';
+  if (c === 'fuel' || s === 'fuel' || s === 'charging_station') return 'fuel';
+  if (c === 'restaurant' || c === 'fast_food' || s === 'restaurant' || s === 'fast_food' || s === 'food_court' || s === 'biergarten') return 'restaurant';
+  if (c === 'cafe' || s === 'cafe' || s === 'ice_cream') return 'cafe';
+  if (c === 'parking' || s === 'parking' || s === 'parking_entrance') return 'parking';
   if (c === 'pharmacy' || s === 'pharmacy') return 'pharmacy';
-  if (c === 'hospital' || s === 'hospital' || s === 'clinic' || s === 'doctors') return 'hospital';
+  if (c === 'hospital' || s === 'hospital' || s === 'clinic' || s === 'doctors' || s === 'dentist' || c === 'healthcare') return 'hospital';
   if (s === 'driving_school') return 'driving_school';
   if (c === 'school' || c === 'college' || s === 'school' || s === 'kindergarten' || s === 'university') return 'school';
   if (c === 'playground' || s === 'playground') return 'playground';
-  if (c === 'grocery' || s === 'supermarket' || s === 'convenience' || s === 'greengrocer') return 'supermarket';
-  if (c === 'hairdresser' || s === 'hairdresser' || s === 'beauty') return 'hairdresser';
-  if (s === 'hotel' || s === 'motel' || c === 'lodging') return 'hotel';
-  if (c === 'shop' || c === 'clothing_store' || c === 'bakery' || c === 'department_store') return 'shop';
-  if (c === 'railway' || c === 'bus' || c === 'bank' || c === 'post' || c === 'attraction' || c === 'castle') return 'poi';
+  if (c === 'grocery' || s === 'supermarket' || s === 'convenience' || s === 'greengrocer' || s === 'organic' || s === 'discount') return 'supermarket';
+  if (c === 'hairdresser' || s === 'hairdresser' || s === 'beauty' || s === 'barber') return 'hairdresser';
+  if (s === 'hotel' || s === 'motel' || s === 'hostel' || s === 'guest_house' || c === 'lodging') return 'hotel';
+  if (
+    c === 'shop' ||
+    c === 'clothing_store' ||
+    c === 'bakery' ||
+    c === 'department_store' ||
+    c === 'electronics' ||
+    c === 'hardware' ||
+    c === 'car_repair' ||
+    c === 'craft' ||
+    s === 'bakery' ||
+    s === 'butcher' ||
+    s === 'chemist' ||
+    s === 'clothes' ||
+    s === 'electronics' ||
+    s === 'car_repair' ||
+    s === 'marketplace'
+  ) {
+    return 'shop';
+  }
+  if (
+    c === 'railway' ||
+    c === 'bus' ||
+    c === 'bank' ||
+    c === 'post' ||
+    c === 'office' ||
+    c === 'attraction' ||
+    c === 'castle' ||
+    c === 'tourism' ||
+    c === 'leisure' ||
+    c === 'civic' ||
+    s === 'bank' ||
+    s === 'atm' ||
+    s === 'post_office' ||
+    s === 'townhall' ||
+    s === 'police' ||
+    s === 'fire_station'
+  ) {
+    return 'poi';
+  }
   return null;
 }
 
@@ -462,8 +624,7 @@ export class MvtRegionDataBuilder {
   private readonly includeSecondary: boolean;
   private readonly includeMinor: boolean;
   private readonly isPriorityState: boolean;
-  private readonly streetPlaceCap: number;
-  private readonly nodeEnrichCap: number;
+  private readonly maxNodesSafetyLimit: number;
   private readonly graphZoom: number;
 
   // Spatial grid for 3x3 endpoint snapping (prevents quantization cell straddling seams)
@@ -484,6 +645,15 @@ export class MvtRegionDataBuilder {
   private readonly highwayShields: TrafficSignItem[] = [];
   private readonly seenShieldKeys = new Set<string>();
 
+  // Honest extraction stats (never drop data silently)
+  private tilesIngested = 0;
+  private tilesFailedDecode = 0;
+  private citiesCount = 0;
+  private streetsCount = 0;
+  private housenumbersCount = 0;
+  private poisCount = 0;
+  private droppedByCapCount = 0;
+
   constructor(params: {
     regionId: string;
     regionName: string;
@@ -491,16 +661,21 @@ export class MvtRegionDataBuilder {
     graphZoom: number;
     regionTier: 'country' | 'state' | 'custom';
     isPriorityState?: boolean;
+    /** Optional explicit memory guard; defaults to Infinity (no silent caps). */
+    maxNodesSafetyLimit?: number;
   }) {
     this.regionId = params.regionId;
     this.regionName = params.regionName;
     this.bbox = params.bbox;
     this.graphZoom = params.graphZoom;
     this.isPriorityState = Boolean(params.isPriorityState);
-    this.includeSecondary = params.regionTier !== 'country' || params.graphZoom >= 10 || this.isPriorityState;
-    this.includeMinor = params.regionTier === 'custom' || params.graphZoom >= 12;
-    this.streetPlaceCap = this.isPriorityState ? 65_000 : 25_000;
-    this.nodeEnrichCap = this.isPriorityState ? 340_000 : 240_000;
+    // Extract ALL road classes available at tile zoom — no silent `regionTier` dropping of secondary/minor roads
+    this.includeSecondary = true;
+    this.includeMinor = true;
+    this.maxNodesSafetyLimit =
+      typeof params.maxNodesSafetyLimit === 'number' && params.maxNodesSafetyLimit > 0
+        ? params.maxNodesSafetyLimit
+        : Number.POSITIVE_INFINITY;
 
     const midLat = (params.bbox[1] + params.bbox[3]) / 2;
     this.cosLat = Math.max(0.35, Math.cos((midLat * Math.PI) / 180));
@@ -590,9 +765,7 @@ export class MvtRegionDataBuilder {
       list = [];
       this.nameBuckets.set(key, list);
     }
-    if (list.length < 40) {
-      list.push({ lon, lat, name, ref, cls });
-    }
+    list.push({ lon, lat, name, ref, cls });
   }
 
   private lookupRoadName(lon: number, lat: number): { name?: string; ref?: string } {
@@ -655,8 +828,10 @@ export class MvtRegionDataBuilder {
     try {
       vt = new VectorTile(new PbfReader(new Uint8Array(bytes)));
     } catch {
+      this.tilesFailedDecode++;
       return;
     }
+    this.tilesIngested++;
 
     const { z, x, y } = coord;
 
@@ -666,7 +841,7 @@ export class MvtRegionDataBuilder {
       for (let i = 0; i < placeLayer.length; i++) {
         const f = placeLayer.feature(i);
         const cls = String(f.properties.class || '').toLowerCase();
-        if (!['city', 'town', 'village', 'suburb', 'borough'].includes(cls)) continue;
+        if (!['city', 'town', 'village', 'suburb', 'borough', 'hamlet', 'neighbourhood'].includes(cls)) continue;
         const name = pickFeatureName(f.properties as Record<string, unknown>);
         if (!name) continue;
         const geom = f.loadGeometry();
@@ -679,7 +854,7 @@ export class MvtRegionDataBuilder {
         if (this.seenPlaceKeys.has(key)) continue;
         this.seenPlaceKeys.add(key);
 
-        if (cls === 'city' || cls === 'town' || cls === 'village') {
+        if (cls === 'city' || cls === 'town' || cls === 'village' || cls === 'hamlet') {
           this.cityCenters.push({ name, cls, lat, lon });
         }
         const rank = typeof f.properties.rank === 'number' ? `rank:${f.properties.rank <= 6 ? 1 : 2}` : '';
@@ -694,6 +869,7 @@ export class MvtRegionDataBuilder {
           lon: Number(lon.toFixed(6)),
           searchTokens: `${name} ${cls} class:${cls} ${rank}`.toLowerCase().trim(),
         });
+        this.citiesCount++;
       }
     }
 
@@ -721,7 +897,7 @@ export class MvtRegionDataBuilder {
           const pA = tileXYToLonLat(z, x, y, line[0].x, line[0].y, f.extent);
           const pB = tileXYToLonLat(z, x, y, line[line.length - 1].x, line[line.length - 1].y, f.extent);
           const shieldKey = `${rawRef}:${Math.round(midPt.lat * 8)}:${Math.round(midPt.lon * 8)}`;
-          if (!this.seenShieldKeys.has(shieldKey) && this.highwayShields.length < 400) {
+          if (!this.seenShieldKeys.has(shieldKey)) {
             this.seenShieldKeys.add(shieldKey);
             this.highwayShields.push({
               id: `mvt-shield-${this.regionId}-${z}-${x}-${y}-${i}`,
@@ -741,7 +917,7 @@ export class MvtRegionDataBuilder {
           }
         }
 
-        if (rawName && this.inStrictBBox(midPt.lon, midPt.lat) && this.places.length < this.streetPlaceCap) {
+        if (rawName && this.inStrictBBox(midPt.lon, midPt.lat)) {
           const streetKey = `street:${rawName.toLowerCase()}:${Math.round(midPt.lat * 40)}:${Math.round(midPt.lon * 40)}`;
           if (!this.seenPlaceKeys.has(streetKey)) {
             this.seenPlaceKeys.add(streetKey);
@@ -758,6 +934,7 @@ export class MvtRegionDataBuilder {
             };
             this.places.push(stPlace);
             this.deferredCityPlaces.push(stPlace);
+            this.streetsCount++;
           }
         }
       }
@@ -797,12 +974,13 @@ export class MvtRegionDataBuilder {
         };
         this.places.push(poiPlace);
         this.deferredCityPlaces.push(poiPlace);
+        this.poisCount++;
       }
     }
 
-    // 3b. Housenumber layer (present in z14 OpenMapTiles / Protomaps tiles)
+    // 3b. Housenumber layer (optional fallback ONLY — authoritative addresses come from raw OSM `.osm.pbf`)
     const houseLayer = vt.layers.housenumber;
-    if (houseLayer && this.places.length < this.streetPlaceCap + 12_000) {
+    if (houseLayer) {
       for (let i = 0; i < houseLayer.length; i++) {
         const f = houseLayer.feature(i);
         const props = f.properties as Record<string, unknown>;
@@ -849,18 +1027,23 @@ export class MvtRegionDataBuilder {
           searchTokens: `${displayName} ${streetName} ${rawNum} ${explicitCity || ''} address`.toLowerCase().trim(),
         };
         this.places.push(addrPlace);
+        this.housenumbersCount++;
         if (!explicitCity) {
           this.deferredCityPlaces.push(addrPlace);
         }
       }
     }
 
-    // 4. Transportation layer -> build connected road routing graph at `graphZoom`
-    // (Also add local tertiary/minor urban links if `z > graphZoom` inside custom/hub tiles when nodes <= 260k)
+    // 4. Transportation layer -> build MVT preview routing graph at `graphZoom` + enrich higher zooms
+    // (Note: raw OSM `.osm.pbf` with way IDs, node IDs, and turn restrictions is required for full routing.)
     const isPrimaryGraphZoom = z === this.graphZoom;
-    const allowLocalTertiary = z > this.graphZoom && z <= 12 && this.nodes.length < this.nodeEnrichCap;
+    const withinNodeLimit = this.nodes.length < this.maxNodesSafetyLimit;
+    const allowLocalEnrich = z > this.graphZoom && z <= 14;
+    if (allowLocalEnrich && !withinNodeLimit) {
+      this.droppedByCapCount++;
+    }
     const trLayer = vt.layers.transportation;
-    if (!trLayer || (!isPrimaryGraphZoom && !allowLocalTertiary)) return;
+    if (!trLayer || (!isPrimaryGraphZoom && (!allowLocalEnrich || !withinNodeLimit))) return;
 
     const parseTileMaxspeed = (val: unknown): number | undefined => {
       if (typeof val === 'number' && Number.isFinite(val) && val >= 5 && val <= 200) {
@@ -888,11 +1071,16 @@ export class MvtRegionDataBuilder {
           (this.includeMinor && (cls === 'minor' || cls === 'service' || cls === 'track' || cls === 'path'));
         if (!allowed) continue;
       } else {
-        // Enrich secondary (for priority state like NRW), tertiary & minor in z11/z12 detail tiles
+        // Enrich all drivable & local roads across higher-zoom tiles without dropping by regionTier
         const allowedEnrich =
+          cls === 'motorway' ||
+          cls === 'trunk' ||
+          cls === 'primary' ||
+          cls === 'secondary' ||
           cls === 'tertiary' ||
           cls === 'minor' ||
-          (this.isPriorityState && cls === 'secondary');
+          cls === 'service' ||
+          (this.isPriorityState && (cls === 'track' || cls === 'path'));
         if (!allowedEnrich) continue;
       }
 
@@ -982,6 +1170,7 @@ export class MvtRegionDataBuilder {
     edgeCount: number;
     places: StoredPlace[];
     shields: TrafficSignItem[];
+    stats: ExtractionStats;
   } {
     // Resolve nearest city AFTER all zoom levels & tiles were ingested so towns like Dormagen
     // are always matched before distant earlier cities like Neuss.
@@ -1003,16 +1192,56 @@ export class MvtRegionDataBuilder {
       }
     }
 
+    const warnings: string[] = [
+      'MVT extraction produces visual-tile-derived preview routing/search data without OSM way IDs, node IDs, or turn restriction relations.',
+    ];
+    if (this.tilesFailedDecode > 0) {
+      warnings.push(`${this.tilesFailedDecode} vector tile(s) failed to decode and were skipped.`);
+    }
+    if (this.droppedByCapCount > 0) {
+      warnings.push(`Optional caller node limit halted enrichment on ${this.droppedByCapCount} tile(s).`);
+    }
+    if (this.housenumbersCount === 0) {
+      warnings.push('No housenumber features were present in ingested MVT tiles; raw OSM `.osm.pbf` address extraction is required.');
+    }
+
+    const stats: ExtractionStats = {
+      tilesIngested: this.tilesIngested,
+      tilesFailedDecode: this.tilesFailedDecode,
+      citiesCount: this.citiesCount,
+      streetsCount: this.streetsCount,
+      housenumbersCount: this.housenumbersCount,
+      poisCount: this.poisCount,
+      placesCount: this.places.length,
+      nodesCount: this.nodes.length,
+      edgesCount: edgeCount,
+      shieldsCount: this.highwayShields.length,
+      droppedByCapCount: this.droppedByCapCount,
+      isMvtVisualSourceOnly: true,
+      warnings,
+    };
+
     return {
       graph: {
         regionId: this.regionId,
         bbox: this.bbox,
         nodes: this.nodes,
         adj: adjRecord,
+        meta: {
+          source: 'mvt-preview',
+          hasWayIds: false,
+          hasNodeIds: false,
+          hasTurnRestrictions: false,
+          restrictionCount: 0,
+          relationCount: 0,
+          warnings,
+        },
+        turnRestrictions: [],
       },
       edgeCount,
       places: this.places,
       shields: this.highwayShields,
+      stats,
     };
   }
 }

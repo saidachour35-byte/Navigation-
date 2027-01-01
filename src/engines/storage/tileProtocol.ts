@@ -31,6 +31,7 @@ export interface RegisteredLocalPmtiles {
   center: [number, number];
   minZoom: number;
   maxZoom: number;
+  persistedInIdb?: boolean;
 }
 
 export interface LocalPmtilesSummary {
@@ -43,6 +44,9 @@ export interface LocalPmtilesSummary {
   maxZoom: number;
   vectorSchema: LocalPmtilesSchema;
   primaryVectorArchiveId: string | null;
+  primaryVectorArchiveName: string | null;
+  primaryVectorArchiveSizeBytes: number;
+  primaryVectorArchivePersisted: boolean;
   archives: RegisteredLocalPmtiles[];
 }
 
@@ -143,6 +147,7 @@ let registryVersion = 0;
 let cachedDbHasAerial = false;
 let cachedDbHasDem = false;
 
+let explicitActiveVectorArchiveId: string | null = null;
 const localPmtilesRegistry = new Map<string, RegisteredLocalPmtiles>();
 const listeners = new Set<() => void>();
 
@@ -641,9 +646,31 @@ async function probeAndLogPmtilesHeaderAndFirstTile(
 }
 
 function getSortedArchives(): RegisteredLocalPmtiles[] {
-  return Array.from(localPmtilesRegistry.values()).sort(
-    (a, b) => b.installedAt - a.installedAt
-  );
+  return Array.from(localPmtilesRegistry.values()).sort((a, b) => {
+    if (explicitActiveVectorArchiveId) {
+      if (a.id === explicitActiveVectorArchiveId && b.id !== explicitActiveVectorArchiveId) return -1;
+      if (b.id === explicitActiveVectorArchiveId && a.id !== explicitActiveVectorArchiveId) return 1;
+    }
+    return b.installedAt - a.installedAt;
+  });
+}
+
+export function setActiveLocalPmtilesArchive(
+  regionId: string,
+  options?: { persistedInIdb?: boolean }
+): void {
+  const existing = localPmtilesRegistry.get(regionId);
+  if (existing) {
+    if (options?.persistedInIdb !== undefined) {
+      existing.persistedInIdb = options.persistedInIdb;
+    }
+    explicitActiveVectorArchiveId = regionId;
+    if (pmtilesProtocolRef) {
+      pmtilesProtocolRef.add(existing.archive);
+    }
+    resetTileDiagnosticFlags();
+    notifyRegistryChange();
+  }
 }
 
 /**
@@ -652,9 +679,16 @@ function getSortedArchives(): RegisteredLocalPmtiles[] {
  * re-reading the file header or resetting the map style.
  */
 export function bindValidatedLocalPmtilesArchive(
-  registered: RegisteredLocalPmtiles
+  registered: RegisteredLocalPmtiles,
+  options?: { makeActive?: boolean; persistedInIdb?: boolean }
 ): RegisteredLocalPmtiles {
+  if (options?.persistedInIdb !== undefined) {
+    registered.persistedInIdb = options.persistedInIdb;
+  }
   localPmtilesRegistry.set(registered.id, registered);
+  if (options?.makeActive && isVectorTileType(registered.tileType)) {
+    explicitActiveVectorArchiveId = registered.id;
+  }
   if (pmtilesProtocolRef) {
     pmtilesProtocolRef.add(registered.archive);
   }
@@ -677,11 +711,14 @@ export async function registerLocalPmtilesArchive(
     entry.blob,
     entry.installedAt
   );
-  return bindValidatedLocalPmtilesArchive(registered);
+  return bindValidatedLocalPmtilesArchive(registered, { persistedInIdb: true });
 }
 
 export function unregisterLocalPmtilesArchive(regionId: string): void {
   const removed = localPmtilesRegistry.delete(regionId);
+  if (explicitActiveVectorArchiveId === regionId) {
+    explicitActiveVectorArchiveId = null;
+  }
   if (pmtilesProtocolRef) {
     pmtilesProtocolRef.tiles.delete(regionId);
   }
@@ -758,6 +795,7 @@ export function getLocalPmtilesSummary(): LocalPmtilesSummary {
     }
   }
 
+  const primaryVector = vectorArchives[0] ?? null;
   return {
     version: registryVersion,
     count: archives.length,
@@ -767,7 +805,10 @@ export function getLocalPmtilesSummary(): LocalPmtilesSummary {
     minZoom,
     maxZoom,
     vectorSchema,
-    primaryVectorArchiveId: vectorArchives[0]?.id ?? null,
+    primaryVectorArchiveId: primaryVector?.id ?? null,
+    primaryVectorArchiveName: primaryVector?.name ?? null,
+    primaryVectorArchiveSizeBytes: primaryVector?.sizeBytes ?? 0,
+    primaryVectorArchivePersisted: Boolean(primaryVector?.persistedInIdb),
     archives,
   };
 }
@@ -819,6 +860,7 @@ export function ensureLocalPmtilesHydrated(): Promise<void> {
             file.blob,
             file.installedAt
           );
+          registered.persistedInIdb = true;
           localPmtilesRegistry.set(file.id, registered);
           if (pmtilesProtocolRef) {
             pmtilesProtocolRef.add(registered.archive);
@@ -953,17 +995,30 @@ export function registerMapProtocols(): void {
       }
 
       // 2. Serve from downloaded region vector tiles in IndexedDB (`STORE_TILES`)
-      try {
-        const cached = await getVectorTile(z, x, y);
-        if (signal?.aborted) throw makeAbortError();
-        if (cached && cached.byteLength > 0) {
-          const data = await ensureUncompressedVectorTile(cached);
+      // ONLY when no explicitly active local PMTiles vector archive covers this tile's bounds & zoom.
+      const coveredByActivePmtiles =
+        explicitActiveVectorArchiveId !== null &&
+        archives.some(
+          (entry) =>
+            entry.id === explicitActiveVectorArchiveId &&
+            isVectorTileType(entry.tileType) &&
+            z >= entry.minZoom &&
+            z <= entry.maxZoom &&
+            tileIntersectsBounds(z, x, y, entry.bounds)
+        );
+      if (!coveredByActivePmtiles) {
+        try {
+          const cached = await getVectorTile(z, x, y);
           if (signal?.aborted) throw makeAbortError();
-          return { data: data.slice(0) };
-        }
-      } catch (err) {
-        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
-          throw makeAbortError();
+          if (cached && cached.byteLength > 0) {
+            const data = await ensureUncompressedVectorTile(cached);
+            if (signal?.aborted) throw makeAbortError();
+            return { data: data.slice(0) };
+          }
+        } catch (err) {
+          if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            throw makeAbortError();
+          }
         }
       }
 

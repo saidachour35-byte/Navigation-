@@ -420,9 +420,18 @@ export function RegionsDrawer({
   const storageEnv = getStorageEnvironmentInfo(storageTarget);
 
   const installedMap = new Map<string, DownloadedRegionRecord>();
+  const activePmtilesRecords: DownloadedRegionRecord[] = [];
+  const replacedByPmtilesMap = new Map<string, DownloadedRegionRecord>();
   for (const rec of installed) {
     installedMap.set(rec.id, rec);
+    if (rec.sourceType === 'pmtiles-file' && !rec.supersededById && rec.isActiveSource !== false) {
+      activePmtilesRecords.push(rec);
+      if (rec.replacesRegionId) {
+        replacedByPmtilesMap.set(rec.replacesRegionId, rec);
+      }
+    }
   }
+  activePmtilesRecords.sort((a, b) => b.installedAt - a.installedAt);
 
   const toggleExpand = (countryId: string) => {
     setExpandedCountryIds((prev) => ({ ...prev, [countryId]: !prev[countryId] }));
@@ -587,6 +596,131 @@ export function RegionsDrawer({
             </div>
           </div>
 
+          {/* Active Imported PMTiles Source(s) — shows exact filename, real size, persistence & search index status */}
+          {activePmtilesRecords.length > 0 && (
+            <div className="rounded-2xl bg-emerald-50/90 dark:bg-emerald-950/30 p-3.5 border border-emerald-200 dark:border-emerald-900/60 space-y-2.5">
+              {activePmtilesRecords.map((rec) => {
+                const statusBadge = (() => {
+                  switch (rec.searchIndexStatus) {
+                    case 'rebuilt':
+                      return {
+                        cls: 'bg-emerald-600 text-white',
+                        text:
+                          lang === 'de'
+                            ? 'Suchindex neu aufgebaut'
+                            : lang === 'ar'
+                              ? 'فهرس البحث أُعيد بناؤه'
+                              : 'Search index rebuilt',
+                      };
+                    case 'partial':
+                      return {
+                        cls: 'bg-amber-500 text-slate-950',
+                        text:
+                          lang === 'de'
+                            ? 'Suchindex teilweise aufgebaut'
+                            : lang === 'ar'
+                              ? 'فهرس البحث أُعيد بناؤه جزئياً'
+                              : 'Search index partial',
+                      };
+                    case 'failed':
+                      return {
+                        cls: 'bg-red-600 text-white',
+                        text:
+                          lang === 'de'
+                            ? 'Suchindex-Aufbau fehlgeschlagen'
+                            : lang === 'ar'
+                              ? 'فشل إعادة بناء فهرس البحث'
+                              : 'Search index failed',
+                      };
+                    default:
+                      return {
+                        cls: 'bg-slate-600 text-white',
+                        text:
+                          lang === 'de'
+                            ? 'Suchindex nicht aufgebaut (nur Karte)'
+                            : lang === 'ar'
+                              ? 'لم يُبنَ فهرس البحث (عرض الخريطة فقط)'
+                              : 'Search index not rebuilt (map only)',
+                      };
+                  }
+                })();
+                const persistLabel =
+                  rec.persistedInIdb === false
+                    ? lang === 'de'
+                      ? 'Nur aktuelle Sitzung (Speicherlimit)'
+                      : lang === 'ar'
+                        ? 'الجلسة الحالية فقط (حد التخزين)'
+                        : 'Session only (storage quota)'
+                    : lang === 'de'
+                      ? 'Dauerhaft in IndexedDB gespeichert'
+                      : lang === 'ar'
+                        ? 'محفوظ في IndexedDB'
+                        : 'Saved in IndexedDB';
+                return (
+                  <div key={rec.id} className="space-y-1.5 text-[11px]">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                          {lang === 'de'
+                            ? 'Aktive PMTiles-Quelle'
+                            : lang === 'ar'
+                              ? 'مصدر PMTiles النشط'
+                              : 'Active PMTiles Source'}
+                        </div>
+                        <div className="font-mono font-bold text-xs text-slate-900 dark:text-slate-100 break-all">
+                          {rec.activeFileName || rec.name}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteRegion(rec.id)}
+                        className="shrink-0 w-8 h-8 rounded-lg bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400 flex items-center justify-center cursor-pointer"
+                        aria-label={ul.deleteBtn}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 font-data text-slate-700 dark:text-slate-300">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {formatBytes(rec.sizeBytes)}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{rec.tileCount.toLocaleString(lang === 'de' ? 'de-DE' : 'en-US')} tiles</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{persistLabel}</span>
+                      {rec.replacesRegionId && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                            {lang === 'de'
+                              ? `ersetzt ${rec.replacesRegionId}`
+                              : lang === 'ar'
+                                ? `استبدل ${rec.replacesRegionId}`
+                                : `replaces ${rec.replacesRegionId}`}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${statusBadge.cls}`}>
+                        {statusBadge.text}
+                      </span>
+                      <span className="font-data text-slate-600 dark:text-slate-400">
+                        {rec.poiCount} POIs/Streets · {rec.housenumberCount ?? 0} housenumbers · {rec.roadEdgeCount} edges
+                        {rec.searchIndexedZoom !== undefined ? ` · z${rec.searchIndexedZoom}` : ''}
+                      </span>
+                    </div>
+                    {rec.searchIndexDetail && (
+                      <div className="text-slate-600 dark:text-slate-400 leading-snug">
+                        {rec.searchIndexDetail}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* Offline-First Map Updates Status Bar */}
           <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 p-3.5 border border-slate-200/80 dark:border-slate-700/70 flex items-center justify-between gap-3">
             <div className="min-w-0 space-y-0.5">
@@ -642,6 +776,7 @@ export function RegionsDrawer({
                   lang={lang}
                   isOnline={isOnline}
                   installedMap={installedMap}
+                  replacedByPmtilesMap={replacedByPmtilesMap}
                   progressMap={progressMap}
                   updatesMap={updatesMap}
                   onUpdateRegion={onUpdateRegion}
@@ -682,6 +817,7 @@ export function RegionsDrawer({
                   lang={lang}
                   isOnline={isOnline}
                   installedMap={installedMap}
+                  replacedByPmtilesMap={replacedByPmtilesMap}
                   progressMap={progressMap}
                   updatesMap={updatesMap}
                   onUpdateRegion={onUpdateRegion}
@@ -713,6 +849,7 @@ function CountryDownloadCard({
   lang,
   isOnline,
   installedMap,
+  replacedByPmtilesMap,
   progressMap,
   updatesMap,
   onUpdateRegion,
@@ -731,6 +868,7 @@ function CountryDownloadCard({
   lang: SupportedLanguage;
   isOnline: boolean;
   installedMap: Map<string, DownloadedRegionRecord>;
+  replacedByPmtilesMap: Map<string, DownloadedRegionRecord>;
   progressMap: Record<string, RegionProgress>;
   updatesMap: Record<string, RegionUpdateInfo>;
   onUpdateRegion: (regionId: string, info: RegionUpdateInfo) => void;
@@ -744,7 +882,9 @@ function CountryDownloadCard({
 }) {
   const hasChildren = childrenRegions.length > 0;
   const installedChildrenCount = hasChildren
-    ? childrenRegions.filter((child) => installedMap.has(child.id)).length
+    ? childrenRegions.filter(
+        (child) => installedMap.has(child.id) || replacedByPmtilesMap.has(child.id)
+      ).length
     : 0;
   const childUpdateCount = hasChildren
     ? childrenRegions.filter((child) => Boolean(updatesMap[child.id])).length
@@ -757,6 +897,7 @@ function CountryDownloadCard({
         lang={lang}
         isOnline={isOnline}
         installedRecord={installedMap.get(country.id)}
+        activePmtilesReplacement={replacedByPmtilesMap.get(country.id)}
         progress={progressMap[country.id]}
         updateInfo={updatesMap[country.id]}
         subRegionCount={hasChildren ? childrenRegions.length : 0}
@@ -772,7 +913,9 @@ function CountryDownloadCard({
         onDownload={() => onStartDownload(country)}
         onPause={() => onPause(country.id)}
         onResume={() => onResume(country.id)}
-        onDelete={() => onDelete(country.id)}
+        onDelete={() =>
+          onDelete(replacedByPmtilesMap.get(country.id)?.id ?? country.id)
+        }
         onFlyTo={() => onFlyTo(country.bbox)}
         onImportPmtilesClick={onImportPmtilesClick}
       />
@@ -787,6 +930,7 @@ function CountryDownloadCard({
                 isOnline={isOnline}
                 compact
                 installedRecord={installedMap.get(child.id)}
+                activePmtilesReplacement={replacedByPmtilesMap.get(child.id)}
                 progress={progressMap[child.id]}
                 updateInfo={updatesMap[child.id]}
                 onUpdate={() => {
@@ -797,7 +941,9 @@ function CountryDownloadCard({
                 onDownload={() => onStartDownload(child)}
                 onPause={() => onPause(child.id)}
                 onResume={() => onResume(child.id)}
-                onDelete={() => onDelete(child.id)}
+                onDelete={() =>
+                  onDelete(replacedByPmtilesMap.get(child.id)?.id ?? child.id)
+                }
                 onFlyTo={() => onFlyTo(child.bbox)}
                 onImportPmtilesClick={onImportPmtilesClick}
               />
@@ -815,6 +961,7 @@ function RegionDownloadRow({
   isOnline,
   compact = false,
   installedRecord,
+  activePmtilesReplacement,
   progress,
   updateInfo,
   subRegionCount = 0,
@@ -836,6 +983,7 @@ function RegionDownloadRow({
   isOnline: boolean;
   compact?: boolean;
   installedRecord?: DownloadedRegionRecord;
+  activePmtilesReplacement?: DownloadedRegionRecord;
   progress?: RegionProgress;
   updateInfo?: RegionUpdateInfo;
   subRegionCount?: number;
@@ -854,6 +1002,7 @@ function RegionDownloadRow({
 }) {
   const [showDiagnostic, setShowDiagnostic] = useState(false);
   const ul = getUpdateLabels(lang);
+  const effectiveRecord = activePmtilesReplacement ?? installedRecord;
   const totalMb =
     region.estimatedFullSizeMB +
     (region.estimatedAerialMB ?? 0) +
@@ -871,22 +1020,22 @@ function RegionDownloadRow({
     progress && (progress.status === 'downloading' || progress.status === 'verifying');
   const isPaused = progress && progress.status === 'paused';
   const hasError = progress && progress.status === 'error';
-  const missingCount = installedRecord?.missingTileCount ?? 0;
+  const missingCount = effectiveRecord?.missingTileCount ?? 0;
 
   const isPartialInstalled = Boolean(
-    installedRecord?.isPartialBundle ||
-    (region.id === 'de-nw' && installedRecord && installedRecord.tileCount < 2500)
+    !activePmtilesReplacement &&
+      (installedRecord?.isPartialBundle ||
+        (region.id === 'de-nw' && installedRecord && installedRecord.tileCount < 2500))
   );
 
   const isNrwPartialProgress = Boolean(
-    region.id === 'de-nw' &&
-    progress &&
-    (hasError || isPaused) &&
-    (
-      progress.error?.includes('PARTIAL_BUNDLE') ||
-      (progress.tileDone ?? 0) >= 1000 ||
-      (progress.downloadedBytes ?? 0) >= 90 * 1024 * 1024
-    )
+    !activePmtilesReplacement &&
+      region.id === 'de-nw' &&
+      progress &&
+      (hasError || isPaused) &&
+      (progress.error?.includes('PARTIAL_BUNDLE') ||
+        (progress.tileDone ?? 0) >= 1000 ||
+        (progress.downloadedBytes ?? 0) >= 90 * 1024 * 1024)
   );
 
   return (
@@ -956,26 +1105,49 @@ function RegionDownloadRow({
             </button>
           </div>
 
-          {installedRecord ? (
+          {effectiveRecord ? (
             <div className="space-y-1">
               <div className="text-xs text-emerald-600 dark:text-emerald-400 font-medium inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-data">
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 <span>
-                  {ul.installedLbl} ({formatBytes(installedRecord.sizeBytes)} · {installedRecord.tileCount} tiles)
+                  {activePmtilesReplacement
+                    ? `${activePmtilesReplacement.activeFileName || activePmtilesReplacement.name} (${formatBytes(activePmtilesReplacement.sizeBytes)} · ${activePmtilesReplacement.tileCount.toLocaleString(lang === 'de' ? 'de-DE' : 'en-US')} tiles)`
+                    : `${ul.installedLbl} (${formatBytes(effectiveRecord.sizeBytes)} · ${effectiveRecord.tileCount} tiles)`}
                 </span>
               </div>
+              {activePmtilesReplacement && (
+                <div className="text-[11px] text-slate-600 dark:text-slate-300 font-data">
+                  {activePmtilesReplacement.searchIndexStatus === 'rebuilt'
+                    ? lang === 'de'
+                      ? 'Suchindex neu aufgebaut'
+                      : lang === 'ar'
+                        ? 'فهرس البحث أُعيد بناؤه'
+                        : 'Search index rebuilt'
+                    : activePmtilesReplacement.searchIndexStatus === 'partial'
+                      ? lang === 'de'
+                        ? `Suchindex teilweise (z${activePmtilesReplacement.searchIndexedZoom ?? '?'}, ${activePmtilesReplacement.poiCount} Einträge, ${activePmtilesReplacement.housenumberCount ?? 0} Hausnr.)`
+                        : lang === 'ar'
+                          ? `فهرس البحث جزئي (z${activePmtilesReplacement.searchIndexedZoom ?? '?'}, ${activePmtilesReplacement.poiCount} عنصر, ${activePmtilesReplacement.housenumberCount ?? 0} رقم منزل)`
+                          : `Search index partial (z${activePmtilesReplacement.searchIndexedZoom ?? '?'}, ${activePmtilesReplacement.poiCount} items, ${activePmtilesReplacement.housenumberCount ?? 0} housenumbers)`
+                      : lang === 'de'
+                        ? 'Suchindex nicht aus PMTiles aufgebaut'
+                        : lang === 'ar'
+                          ? 'لم يُعد بناء فهرس البحث من الملف'
+                          : 'Search index not rebuilt from archive'}
+                </div>
+              )}
               <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-data">
                 <span>
                   {ul.installedVer}:{' '}
-                  {formatMapDate(installedRecord.installedDataDate ?? installedRecord.installedAt, lang)}
+                  {formatMapDate(effectiveRecord.installedDataDate ?? effectiveRecord.installedAt, lang)}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
                   {ul.lastUpdated}:{' '}
-                  {formatMapDate(installedRecord.lastUpdatedAt ?? installedRecord.installedAt, lang)}
+                  {formatMapDate(effectiveRecord.lastUpdatedAt ?? effectiveRecord.installedAt, lang)}
                 </span>
               </div>
-              {updateInfo && (
+              {updateInfo && !activePmtilesReplacement && (
                 <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-400 inline-flex items-center gap-1.5">
                   <RefreshCw className="w-3 h-3 shrink-0" />
                   <span>
@@ -989,7 +1161,7 @@ function RegionDownloadRow({
                   <span>{ul.missingChunks(missingCount)}</span>
                 </div>
               )}
-              {isPartialInstalled && (
+              {isPartialInstalled && installedRecord && (
                 <div className="pt-1">
                   <button
                     type="button"
@@ -1118,7 +1290,7 @@ function RegionDownloadRow({
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
             </div>
-          ) : installedRecord ? (
+          ) : effectiveRecord ? (
             <div className="flex items-center gap-1.5 flex-wrap justify-end">
               {isPartialInstalled && onImportPmtilesClick && (
                 <button
@@ -1134,7 +1306,7 @@ function RegionDownloadRow({
                   <span>{ul.importFullPmtilesBtn}</span>
                 </button>
               )}
-              {updateInfo && (
+              {updateInfo && !activePmtilesReplacement && (
                 <button
                   type="button"
                   onClick={onUpdate}

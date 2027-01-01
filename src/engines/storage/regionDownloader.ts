@@ -17,7 +17,7 @@ import {
 } from './osmHttpClient';
 import {
   countTilesAtZoom,
-  enumerateTiles,
+  enumerateTilesBatch,
   MvtRegionDataBuilder,
   parseTileKey,
   planBaseRegionCoverage,
@@ -29,6 +29,8 @@ import {
   bindValidatedLocalPmtilesArchive,
   inspectPmtilesBlob,
   readBlobBytesSafely,
+  setActiveLocalPmtilesArchive,
+  unregisterLocalPmtilesArchive,
 } from './tileProtocol';
 import {
   clearDownloadChunksForRegion,
@@ -40,6 +42,7 @@ import {
   countVectorTilesForRegion,
   DownloadCursor,
   DownloadCursorMeta,
+  getAllRegions,
   getDownloadChunksForRegion,
   getDownloadCursor,
   getPlacesForRegion,
@@ -64,6 +67,7 @@ import {
   saveSpeedSegmentsForRegion,
   saveTrafficSignsForRegion,
   saveVectorTile,
+  supersedeRegionData,
   verifyRegionIntegrity,
 } from './offlineDb';
 import {
@@ -82,7 +86,8 @@ import {
 } from '../signs/trafficSignEngine';
 import { extractSpeedSegmentsFromOverpassElements } from '../signs/speedLimitEngine';
 import { formatBytes, lonLatToTile } from '../../utils/geo';
-import { getCatalogRegionById } from './regionsCatalog';
+import { getCatalogRegionById, REGIONS_CATALOG } from './regionsCatalog';
+import { findOverlappingRegionForPmtiles } from './regionalPackage';
 
 const SNAPSHOT_CACHE_TTL_MS = 10 * 60 * 1000;
 let cachedSnapshot: { data: RemoteMapSnapshot; fetchedAt: number } | null = null;
@@ -947,6 +952,9 @@ export async function downloadOfflineRegionBundle(params: {
       verified: true,
       aerialSourceName: aerialSource.offlineAllowed ? aerialSource.label : undefined,
       sourceType: params.sourceType ?? 'custom-area',
+      isActiveSource: true,
+      extractionMode: 'browser-tile-preview',
+      coverageComplete: plan.isFullCoverage,
     };
 
     await saveRegionRecord(record);
@@ -1143,46 +1151,108 @@ export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegi
     blob: file,
     installedAt,
   };
+  let persistedInIdb = false;
+  let idbPersistError: string | undefined;
   try {
     await savePmtilesFile(storedEntry);
+    persistedInIdb = true;
   } catch (err) {
+    idbPersistError = err instanceof Error ? err.message : String(err);
     console.warn(
-      '[PMTiles Import] IndexedDB save skipped/failed (e.g. multi-GB quota); binding archive live in memory:',
-      err instanceof Error ? err.message : String(err)
+      '[PMTiles Import] IndexedDB save skipped/failed (e.g. multi-GB quota); binding archive live in memory for current session:',
+      idbPersistError
     );
   }
 
-  // Bind the already-validated archive directly into the active map source (triggers in-place setTiles, zero white screen)
-  const registered = bindValidatedLocalPmtilesArchive(inspected);
+  // Detect any overlapping catalog region (e.g. `de-nw` for `de_nordrhein_westfalen_20260320.pmtiles`)
+  // and previously installed partial bundles/archives so the new PMTiles cleanly becomes the sole active source.
+  const existingRegions = await getAllRegions();
+  const { catalogMatch, installedMatches } = findOverlappingRegionForPmtiles(
+    file.name,
+    inspected.bounds,
+    existingRegions,
+    REGIONS_CATALOG
+  );
+
+  // Bind directly into the active map source and mark it explicitly prioritized over older archives/tiles
+  const registered = bindValidatedLocalPmtilesArchive(inspected, {
+    makeActive: true,
+    persistedInIdb,
+  });
+  setActiveLocalPmtilesArchive(id, { persistedInIdb });
+
+  // Supersede overlapping stale records (e.g. old `de-nw` 106.1 MB / 1124 tiles) so search, routing & map tiles never mix old data
+  const replacedIds: string[] = [];
+  for (const oldRec of installedMatches) {
+    if (oldRec.id === id) continue;
+    try {
+      const res = await supersedeRegionData(oldRec.id, id);
+      if (oldRec.sourceType === 'pmtiles-file') {
+        unregisterLocalPmtilesArchive(oldRec.id);
+      }
+      replacedIds.push(oldRec.id);
+      console.info('[PMTiles Import] Superseded old region:', {
+        oldId: oldRec.id,
+        oldSizeBytes: oldRec.sizeBytes,
+        oldTileCount: oldRec.tileCount,
+        clearedTiles: res.clearedTiles,
+        markedInactive: res.markedInactive,
+        activeId: id,
+        activeFile: file.name,
+      });
+    } catch (err) {
+      console.warn(
+        '[PMTiles Import] Failed to clear superseded region data:',
+        oldRec.id,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
 
   let poiCount = 0;
+  let housenumberCount = 0;
   let roadNodeCount = 0;
   let roadEdgeCount = 0;
+  let searchIndexStatus: DownloadedRegionRecord['searchIndexStatus'] = 'metadata-only';
+  let searchIndexDetail = '';
+  let searchIndexedZoom: number | undefined;
+  let searchIndexedTiles = 0;
+  const hasHousenumberLayer = registered.vectorLayers.includes('housenumber');
 
-  // Best-effort offline search/routing indexing for OpenMapTiles vector PMTiles
+  // Batched offline search & preview road-graph rebuild for OpenMapTiles-compatible vector PMTiles
   if (registered.tileType === 'mvt' && registered.schema !== 'protomaps') {
     try {
       const zMin = Math.max(0, registered.minZoom);
       const zMax = Math.max(zMin, registered.maxZoom);
+      // Select the highest zoom whose full bbox grid can be indexed cleanly in batched browser passes
+      // (z10..z12 for states like NRW; z14 housenumbers remain readable on demand from the active archive).
       let chosenZoom = zMin;
-      for (let z = zMax; z >= zMin; z--) {
-        if (countTilesAtZoom(registered.bounds, z) <= 180) {
+      for (let z = Math.min(zMax, 12); z >= zMin; z--) {
+        const countAtZ = countTilesAtZoom(registered.bounds, z);
+        if (countAtZ <= 600) {
           chosenZoom = z;
           break;
         }
       }
-      const coords = enumerateTiles(registered.bounds, chosenZoom, chosenZoom, 400);
-      if (coords.length > 0) {
-        const builder = new MvtRegionDataBuilder({
-          regionId: id,
-          regionName: displayName,
-          bbox: registered.bounds,
-          graphZoom: chosenZoom,
-          regionTier: 'custom',
-          isPriorityState: false,
-        });
-        let ingested = 0;
-        for (const coord of coords) {
+      const totalAtChosenZoom = countTilesAtZoom(registered.bounds, chosenZoom);
+      searchIndexedZoom = chosenZoom;
+
+      const builder = new MvtRegionDataBuilder({
+        regionId: id,
+        regionName: catalogMatch?.name.en || displayName,
+        bbox: registered.bounds,
+        graphZoom: chosenZoom,
+        regionTier: catalogMatch?.tier === 'country' ? 'country' : 'state',
+        isPriorityState: catalogMatch?.id === 'de-nw',
+      });
+
+      const BATCH_SIZE = 24;
+      let offset = 0;
+      let ingested = 0;
+      let failedReads = 0;
+      while (offset < totalAtChosenZoom) {
+        const page = enumerateTilesBatch(registered.bounds, chosenZoom, offset, BATCH_SIZE);
+        for (const coord of page.tiles) {
           try {
             const tile = await registered.archive.getZxy(coord.z, coord.x, coord.y);
             if (tile?.data && tile.data.byteLength > 0) {
@@ -1190,37 +1260,83 @@ export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegi
               ingested++;
             }
           } catch {
-            // Skip unreadable tile without failing import
+            failedReads++;
           }
         }
-        if (ingested > 0) {
-          const { graph, edgeCount, places, shields } = builder.finalize();
-          if (edgeCount > 0 && graph.nodes.length > 0) {
-            await saveRoadGraph(graph);
-            roadNodeCount = graph.nodes.length;
-            roadEdgeCount = edgeCount;
-          }
-          if (places.length > 0) {
-            await savePlacesBatch(id, places);
-            poiCount = places.length;
-          }
-          if (shields.length > 0 || roadEdgeCount > 0) {
-            const graphSigns = roadEdgeCount > 0 ? extractSpeedSignsFromRoadGraph(graph) : [];
-            const combinedSigns = [...shields, ...graphSigns];
-            if (combinedSigns.length > 0) {
-              await saveTrafficSignsForRegion(id, combinedSigns);
-            }
-          }
-        }
+        offset += page.tiles.length;
+        // Yield briefly to keep UI responsive during large multi-GB PMTiles indexing
+        await new Promise((resolve) => setTimeout(resolve, 0));
       }
-    } catch {
-      // Never block importing a valid PMTiles map file for display if indexing fails
+      searchIndexedTiles = ingested;
+
+      if (ingested > 0) {
+        const { graph, edgeCount, places, shields, stats } = builder.finalize();
+        if (edgeCount > 0 && graph.nodes.length > 0) {
+          await saveRoadGraph(graph);
+          roadNodeCount = graph.nodes.length;
+          roadEdgeCount = edgeCount;
+        }
+        if (places.length > 0) {
+          await savePlacesBatch(id, places);
+          poiCount = places.length;
+        }
+        housenumberCount = stats.housenumbersCount;
+        if (shields.length > 0 || roadEdgeCount > 0) {
+          const graphSigns = roadEdgeCount > 0 ? extractSpeedSignsFromRoadGraph(graph) : [];
+          const combinedSigns = [...shields, ...graphSigns];
+          if (combinedSigns.length > 0) {
+            await saveTrafficSignsForRegion(id, combinedSigns);
+          }
+        }
+        const zMaxNote =
+          zMax > chosenZoom
+            ? hasHousenumberLayer
+              ? ` Higher zoom z${zMax} housenumbers are queried on demand from the active archive.`
+              : ` Note: archive vector_layers do not list a housenumber layer; raw OSM .osm.pbf is required for complete house numbers.`
+            : '';
+        const errNote =
+          failedReads > 0 || stats.tilesFailedDecode > 0
+            ? ` (${failedReads} read errors, ${stats.tilesFailedDecode} decode errors)`
+            : '';
+
+        if (chosenZoom >= zMax && failedReads === 0 && stats.tilesFailedDecode === 0) {
+          searchIndexStatus = 'rebuilt';
+          searchIndexDetail = `Index rebuilt from ${ingested}/${totalAtChosenZoom} tiles at z${chosenZoom}: ${stats.citiesCount} cities, ${stats.streetsCount} streets, ${stats.poisCount} POIs, ${stats.housenumbersCount} housenumbers, ${edgeCount} preview road edges.${zMaxNote}`;
+        } else {
+          searchIndexStatus = 'partial';
+          searchIndexDetail = `Index rebuilt at z${chosenZoom} (${ingested}/${totalAtChosenZoom} tiles): ${stats.citiesCount} cities, ${stats.streetsCount} streets, ${stats.poisCount} POIs, ${stats.housenumbersCount} housenumbers, ${edgeCount} preview road edges.${errNote}${zMaxNote}`;
+        }
+      } else {
+        searchIndexStatus = 'failed';
+        searchIndexDetail = `No vector tiles could be read at z${chosenZoom} (${failedReads} errors). Map display uses live archive.`;
+      }
+    } catch (err) {
+      searchIndexStatus = 'failed';
+      searchIndexDetail = `Search index rebuild failed: ${err instanceof Error ? err.message : String(err)}`;
+      console.warn('[PMTiles Import] Search index rebuild failed:', searchIndexDetail);
     }
+  } else if (registered.tileType === 'mvt' && registered.schema === 'protomaps') {
+    searchIndexStatus = 'metadata-only';
+    searchIndexDetail =
+      'Protomaps schema detected: map display is active, but offline pre-index rebuild currently parses OpenMapTiles/OpenFreeMap layers only. Search uses live archive or separate OSM index.';
+  } else {
+    searchIndexStatus = 'metadata-only';
+    searchIndexDetail = `Non-vector archive (${registered.tileType}): active for map display only; no search index built.`;
   }
+
+  if (!persistedInIdb && idbPersistError) {
+    searchIndexDetail = `${searchIndexDetail} [Session only — IndexedDB save failed: ${idbPersistError}]`;
+  }
+
+  const replacesRegionId = catalogMatch?.id ?? replacedIds[0];
 
   const record: DownloadedRegionRecord = {
     id,
     name: displayName,
+    activeFileName: file.name,
+    ...(replacesRegionId ? { replacesRegionId } : {}),
+    isActiveSource: true,
+    persistedInIdb,
     bbox: registered.bounds,
     center: registered.center,
     version: 'local',
@@ -1228,6 +1344,7 @@ export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegi
     sizeBytes: file.size,
     tileCount: addressedTileCount,
     poiCount,
+    housenumberCount,
     roadNodeCount,
     roadEdgeCount,
     sha256,
@@ -1237,9 +1354,31 @@ export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegi
     pmtilesSchema: registered.schema,
     pmtilesZoomRange: [registered.minZoom, registered.maxZoom],
     pmtilesLayers: registered.vectorLayers,
+    searchIndexStatus,
+    searchIndexDetail,
+    searchIndexedZoom,
+    searchIndexedTiles,
+    extractionMode: 'regional-pmtiles',
+    coverageComplete: registered.tileType === 'mvt' && registered.maxZoom >= 14,
   };
 
   await saveRegionRecord(record);
+  console.info('[PMTiles Import] Active archive ready:', {
+    id: record.id,
+    activeFileName: record.activeFileName,
+    sizeBytes: record.sizeBytes,
+    sizeFormatted: formatBytes(record.sizeBytes),
+    replacesRegionId: record.replacesRegionId,
+    replacedOldIds: replacedIds,
+    persistedInIdb: record.persistedInIdb,
+    searchIndexStatus: record.searchIndexStatus,
+    searchIndexedZoom: record.searchIndexedZoom,
+    searchIndexedTiles: record.searchIndexedTiles,
+    poiCount: record.poiCount,
+    housenumberCount: record.housenumberCount,
+    roadEdgeCount: record.roadEdgeCount,
+    hasHousenumberLayer,
+  });
   return record;
 }
 

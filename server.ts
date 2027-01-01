@@ -483,6 +483,202 @@ app.post('/api/tts', async (req, res) => {
   });
 });
 
+// =====================================================================
+// Phase 1 Offline Regional Extraction Endpoints (Read-only & Allowlisted)
+// Separates visual map tiles (OpenFreeMap) from search/address/POI/routing
+// sources (OpenStreetMap / Geofabrik .osm.pbf). Full Planet is NEVER
+// downloaded to the phone.
+// =====================================================================
+const OFFLINE_ALLOWED_REGION_CATALOG: Record<
+  string,
+  {
+    id: string;
+    name: string;
+    countryCode: string;
+    bbox: [number, number, number, number];
+    zoomRange: [number, number];
+    geofabrikPbfUrl: string;
+  }
+> = {
+  'de-full': {
+    id: 'de-full',
+    name: 'Germany (Full)',
+    countryCode: 'DE',
+    bbox: [5.866, 47.27, 15.042, 55.058],
+    zoomRange: [5, 14],
+    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany-latest.osm.pbf',
+  },
+  'de-nw': {
+    id: 'de-nw',
+    name: 'North Rhine-Westphalia (Nordrhein-Westfalen)',
+    countryCode: 'DE',
+    bbox: [5.866, 50.323, 9.461, 52.531],
+    zoomRange: [6, 14],
+    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/nordrhein-westfalen-latest.osm.pbf',
+  },
+  'de-by': {
+    id: 'de-by',
+    name: 'Bavaria (Bayern)',
+    countryCode: 'DE',
+    bbox: [8.976, 47.27, 13.84, 50.564],
+    zoomRange: [6, 14],
+    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/bayern-latest.osm.pbf',
+  },
+  'de-bw': {
+    id: 'de-bw',
+    name: 'Baden-Württemberg',
+    countryCode: 'DE',
+    bbox: [7.511, 47.532, 10.495, 49.791],
+    zoomRange: [6, 14],
+    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf',
+  },
+  'de-ni': {
+    id: 'de-ni',
+    name: 'Lower Saxony (Niedersachsen)',
+    countryCode: 'DE',
+    bbox: [6.654, 51.295, 11.598, 53.894],
+    zoomRange: [6, 14],
+    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/niedersachsen-latest.osm.pbf',
+  },
+};
+
+const OFFLINE_ALLOWED_HOSTS = new Set(['tiles.openfreemap.org', 'download.geofabrik.de']);
+
+function serverLonLatToTile(lon: number, lat: number, z: number): { x: number; y: number } {
+  const n = Math.pow(2, z);
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const latRad = (clampedLat * Math.PI) / 180;
+  return {
+    x: Math.floor(((lon + 180) / 360) * n),
+    y: Math.floor(((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n),
+  };
+}
+
+function serverCountTilesByZoom(
+  bbox: [number, number, number, number],
+  zoomRange: [number, number]
+): { byZoom: Record<number, number>; total: number } {
+  const byZoom: Record<number, number> = {};
+  let total = 0;
+  const [w, s, e, n] = bbox;
+  for (let z = zoomRange[0]; z <= zoomRange[1]; z++) {
+    const nw = serverLonLatToTile(w, n, z);
+    const se = serverLonLatToTile(e, s, z);
+    const c = (Math.abs(se.x - nw.x) + 1) * (Math.abs(se.y - nw.y) + 1);
+    byZoom[z] = c;
+    total += c;
+  }
+  return { byZoom, total };
+}
+
+async function probeAllowlistedUpstream(
+  rawUrl: string
+): Promise<{ ok: boolean; status?: number; contentLength?: number; lastModified?: string; error?: string }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: 'Invalid URL' };
+  }
+  if (parsed.protocol !== 'https:' || !OFFLINE_ALLOWED_HOSTS.has(parsed.hostname)) {
+    return { ok: false, error: 'Host not in verified offline source allowlist' };
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const r = await fetch(parsed.toString(), { method: 'HEAD', signal: ctrl.signal, redirect: 'manual' });
+    const lenHeader = r.headers.get('content-length');
+    return {
+      ok: r.status >= 200 && r.status < 400,
+      status: r.status,
+      contentLength: lenHeader ? Number(lenHeader) : undefined,
+      lastModified: r.headers.get('last-modified') ?? undefined,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get('/api/offline/sources', (_req, res) => {
+  res.json({
+    ok: true,
+    architecture: 'separated-visual-and-osm-data',
+    downloadsPlanetToPhone: false,
+    sources: {
+      visualMap: {
+        provider: 'OpenFreeMap',
+        planetTileJsonUrl: 'https://tiles.openfreemap.org/planet',
+        officialSiteUrl: 'https://openfreemap.org/',
+        githubUrl: 'https://github.com/hyperknot/openfreemap',
+        formats: ['pmtiles', 'mbtiles', 'btrfs'],
+        extractionMethod: 'Regional bbox extract via `pmtiles extract` on server/desktop; never full planet download on phone.',
+      },
+      searchAndRouting: {
+        provider: 'OpenStreetMap / Geofabrik',
+        osmUrl: 'https://www.openstreetmap.org/',
+        geofabrikRootUrl: 'https://download.geofabrik.de/',
+        planetUrl: 'https://planet.openstreetmap.org/',
+        format: 'osm.pbf',
+        datasets: ['addresses (addr:*)', 'POIs & commercial services', 'road ways/nodes/relations/turn restrictions'],
+      },
+    },
+    supportedRegionIds: Object.keys(OFFLINE_ALLOWED_REGION_CATALOG),
+  });
+});
+
+app.get('/api/offline/region-plan', async (req, res) => {
+  const regionId = String(req.query.regionId || '').trim();
+  const region = OFFLINE_ALLOWED_REGION_CATALOG[regionId];
+  if (!region) {
+    res.status(400).json({
+      ok: false,
+      error: `Unsupported regionId. Allowed values: ${Object.keys(OFFLINE_ALLOWED_REGION_CATALOG).join(', ')}`,
+    });
+    return;
+  }
+
+  const counts = serverCountTilesByZoom(region.bbox, region.zoomRange);
+  const [visualProbe, osmProbe] = await Promise.all([
+    probeAllowlistedUpstream('https://tiles.openfreemap.org/planet'),
+    probeAllowlistedUpstream(region.geofabrikPbfUrl),
+  ]);
+
+  const bboxStr = region.bbox.map((v) => v.toFixed(4)).join(',');
+  const slug = region.id.replace(/[^a-z0-9_-]/gi, '_');
+  const pbfFile = region.geofabrikPbfUrl.split('/').pop() || `${slug}-latest.osm.pbf`;
+
+  res.json({
+    ok: true,
+    region: {
+      id: region.id,
+      name: region.name,
+      countryCode: region.countryCode,
+      bbox: region.bbox,
+      zoomRange: region.zoomRange,
+    },
+    coverage: {
+      fullCoverageTileCountsByZoom: counts.byZoom,
+      totalFullCoverageTiles: counts.total,
+      browserTileScrapingComplete: false,
+    },
+    upstreamChecks: {
+      openFreeMapPlanetTileJson: visualProbe,
+      geofabrikOsmPbf: osmProbe,
+    },
+    pipeline: {
+      downloadsPlanetToPhone: false,
+      serverNativeExtractorsImplemented: false,
+      note: 'Phase 1 provides verified source metadata, exact bbox tile counts, and separated extraction plans. Native `.osm.pbf` / Planet PMTiles binary extraction requires installing `pmtiles` and `osmium` CLI tools in a server worker (deferred to next phase).',
+      visualMapExtractCmd: `pmtiles extract <openfreemap-planet.pmtiles> ${slug}.pmtiles --bbox=${bboxStr} --minzoom=${region.zoomRange[0]} --maxzoom=${region.zoomRange[1]}`,
+      addressesExtractCmd: `osmium tags-filter ${pbfFile} nwr/addr:housenumber nwr/addr:street -o ${slug}-addresses.osm.pbf`,
+      poisExtractCmd: `osmium tags-filter ${pbfFile} nwr/amenity nwr/shop nwr/craft nwr/office nwr/healthcare nwr/tourism nwr/leisure nwr/public_transport -o ${slug}-pois.osm.pbf`,
+      routingExtractCmd: `osmium tags-filter ${pbfFile} w/highway w/route=ferry r/type=restriction r/type=route -o ${slug}-routing.osm.pbf`,
+    },
+  });
+});
+
 async function startServer() {
   const publicDir = path.join(__dirname, 'public');
   app.use(

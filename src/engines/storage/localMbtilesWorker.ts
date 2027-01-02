@@ -35,6 +35,23 @@ export interface LocalMbtilesSummary {
   storageBackend: 'opfs-sahpool' | 'memory';
 }
 
+export type MbtilesTileEncoding = 'empty' | 'gzip' | 'zlib' | 'zstd' | 'raw-pbf';
+
+export interface SampledTileCheckResult {
+  zoom: number;
+  column: number;
+  tmsRow: number;
+  encoding: MbtilesTileEncoding;
+  magicHex: string;
+  rawBytes: number;
+  decodedBytes: number;
+  isEmptyTile: boolean;
+  parsedOk: boolean;
+  layers: Record<string, number>;
+  featureCount: number;
+  error?: string;
+}
+
 export interface LocalMbtilesIntegrityReport {
   regionId: string;
   ok: boolean;
@@ -45,6 +62,10 @@ export interface LocalMbtilesIntegrityReport {
   maxZoom: number;
   boundsValid: boolean;
   sampleTileOk: boolean;
+  detectedEncoding: MbtilesTileEncoding | 'mixed' | 'unknown';
+  sampledTiles: SampledTileCheckResult[];
+  validNonEmptySamples: number;
+  emptySamples: number;
   placesCount: number;
   streetsCount: number;
   failureReasons: string[];
@@ -145,20 +166,165 @@ async function readIdbChunk(pkgKey: string, chunkIndex: number): Promise<Uint8Ar
   }
 }
 
-async function decompressIfGzip(bytes: Uint8Array): Promise<ArrayBuffer> {
-  if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-    if (typeof DecompressionStream !== 'undefined') {
-      const ds = new DecompressionStream('gzip');
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const stream = new Blob([copy]).stream().pipeThrough(ds);
-      return await new Response(stream).arrayBuffer();
+function cloneBlobBytes(value: unknown): Uint8Array | null {
+  if (value instanceof Uint8Array) {
+    const copy = new Uint8Array(value.byteLength);
+    copy.set(value);
+    return copy;
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value.slice(0));
+  }
+  return null;
+}
+
+function getMagicHex(bytes: Uint8Array, maxBytes = 4): string {
+  const len = Math.min(bytes.byteLength, maxBytes);
+  let hex = '';
+  for (let i = 0; i < len; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex || 'none';
+}
+
+function detectTileEncoding(bytes: Uint8Array): MbtilesTileEncoding {
+  if (bytes.byteLength === 0) return 'empty';
+  if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) return 'gzip';
+  if (bytes.byteLength >= 2 && bytes[0] === 0x78 && (bytes[1] === 0x01 || bytes[1] === 0x5e || bytes[1] === 0x9c || bytes[1] === 0xda)) {
+    return 'zlib';
+  }
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x28 &&
+    bytes[1] === 0xb5 &&
+    bytes[2] === 0x2f &&
+    bytes[3] === 0xfd
+  ) {
+    return 'zstd';
+  }
+  return 'raw-pbf';
+}
+
+async function decompressTileBytes(
+  bytes: Uint8Array
+): Promise<{ encoding: MbtilesTileEncoding; data: ArrayBuffer }> {
+  const encoding = detectTileEncoding(bytes);
+  if (encoding === 'empty') {
+    return { encoding, data: new ArrayBuffer(0) };
+  }
+  if (encoding === 'gzip') {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('Gzip DecompressionStream is unavailable in this runtime.');
     }
-    throw new Error('Gzip DecompressionStream is unavailable in this runtime.');
+    const ds = new DecompressionStream('gzip');
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const stream = new Blob([copy]).stream().pipeThrough(ds);
+    return { encoding, data: await new Response(stream).arrayBuffer() };
+  }
+  if (encoding === 'zlib') {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('Deflate DecompressionStream is unavailable in this runtime.');
+    }
+    const ds = new DecompressionStream('deflate');
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const stream = new Blob([copy]).stream().pipeThrough(ds);
+    return { encoding, data: await new Response(stream).arrayBuffer() };
+  }
+  if (encoding === 'zstd') {
+    throw new Error(`Unsupported Zstd-compressed tile_data (magic=${getMagicHex(bytes)}).`);
   }
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  return copy.buffer;
+  return { encoding: 'raw-pbf', data: copy.buffer };
+}
+
+async function inspectVectorTile(
+  bytes: Uint8Array,
+  zoom: number,
+  column: number,
+  tmsRow: number
+): Promise<SampledTileCheckResult> {
+  const magicHex = getMagicHex(bytes);
+  const detected = detectTileEncoding(bytes);
+  try {
+    const { encoding, data } = await decompressTileBytes(bytes);
+    if (data.byteLength === 0) {
+      return {
+        zoom,
+        column,
+        tmsRow,
+        encoding,
+        magicHex,
+        rawBytes: bytes.byteLength,
+        decodedBytes: 0,
+        isEmptyTile: true,
+        parsedOk: true,
+        layers: {},
+        featureCount: 0,
+      };
+    }
+
+    const vt = new VectorTile(new PbfReader(new Uint8Array(data)));
+    const layers: Record<string, number> = {};
+    let featureCount = 0;
+    const layerNames = Object.keys(vt.layers || {});
+    for (const name of layerNames) {
+      const layer = vt.layers[name];
+      const count = layer?.length ?? 0;
+      layers[name] = count;
+      featureCount += count;
+    }
+
+    if (layerNames.length === 0) {
+      return {
+        zoom,
+        column,
+        tmsRow,
+        encoding,
+        magicHex,
+        rawBytes: bytes.byteLength,
+        decodedBytes: data.byteLength,
+        isEmptyTile: false,
+        parsedOk: false,
+        layers,
+        featureCount: 0,
+        error: `Tile z${zoom}/${column}/${tmsRow} decoded ${data.byteLength}B (${encoding}, magic=${magicHex}) but contains zero vector layers.`,
+      };
+    }
+
+    return {
+      zoom,
+      column,
+      tmsRow,
+      encoding,
+      magicHex,
+      rawBytes: bytes.byteLength,
+      decodedBytes: data.byteLength,
+      isEmptyTile: false,
+      parsedOk: true,
+      layers,
+      featureCount,
+    };
+  } catch (err) {
+    return {
+      zoom,
+      column,
+      tmsRow,
+      encoding: detected,
+      magicHex,
+      rawBytes: bytes.byteLength,
+      decodedBytes: 0,
+      isEmptyTile: false,
+      parsedOk: false,
+      layers: {},
+      featureCount: 0,
+      error: `Tile z${zoom}/${column}/${tmsRow} (${detected}, magic=${magicHex}, ${bytes.byteLength}B): ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    };
+  }
 }
 
 function getTableSet(db: Database): Set<string> {
@@ -499,11 +665,12 @@ async function handleGetTile(payload: {
     bind: [z, x, tmsRow],
     rowMode: 'array',
     callback: (row) => {
-      if (row[0] instanceof Uint8Array) blob = row[0];
+      blob = cloneBlobBytes(row[0]);
     },
   });
   if (!blob) return null;
-  return await decompressIfGzip(blob);
+  const { data } = await decompressTileBytes(blob);
+  return data.byteLength > 0 ? data : null;
 }
 
 function parseAddressQuery(raw: string): ParsedAddressQuery {
@@ -577,12 +744,13 @@ async function decodeHousenumbersFromZ14Tile(
     bind: [tmsCol, tmsRow],
     rowMode: 'array',
     callback: (row) => {
-      if (row[0] instanceof Uint8Array) blob = row[0];
+      blob = cloneBlobBytes(row[0]);
     },
   });
   if (!blob) return [];
 
-  const rawPbf = await decompressIfGzip(blob);
+  const { data: rawPbf } = await decompressTileBytes(blob);
+  if (rawPbf.byteLength === 0) return [];
   const vt = new VectorTile(new PbfReader(new Uint8Array(rawPbf)));
   const addrLayer = vt.layers.addresses;
   if (!addrLayer) return [];
@@ -860,9 +1028,13 @@ async function handleVerifyIntegrity(regionId: string): Promise<LocalMbtilesInte
       maxZoom: 0,
       boundsValid: false,
       sampleTileOk: false,
+      detectedEncoding: 'unknown',
+      sampledTiles: [],
+      validNonEmptySamples: 0,
+      emptySamples: 0,
       placesCount: 0,
       streetsCount: 0,
-      failureReasons: ['MBTiles database is not stored locally.'],
+      failureReasons: ['MBTiles database is not stored locally in OPFS SAHPool.'],
     };
   }
 
@@ -879,43 +1051,116 @@ async function handleVerifyIntegrity(regionId: string): Promise<LocalMbtilesInte
     quickCheckOk = res.length === 1 && res[0].toLowerCase() === 'ok';
     if (!quickCheckOk) failureReasons.push(`PRAGMA quick_check failed: ${res.join(', ')}`);
   } catch (err) {
-    failureReasons.push(err instanceof Error ? err.message : 'PRAGMA quick_check error');
+    failureReasons.push(`PRAGMA quick_check error: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   const tables = getTableSet(db);
   const tablesOk = tables.has('tiles') && tables.has('metadata');
-  if (!tablesOk) failureReasons.push('Missing required MBTiles tables (tiles / metadata).');
+  if (!tablesOk) {
+    failureReasons.push(
+      `Missing required MBTiles tables (has tiles=${tables.has('tiles')}, metadata=${tables.has('metadata')}).`
+    );
+  }
 
   const summary = readSummary(db, regionId, `${regionId}.mbtiles`, dbBackends.get(regionId) ?? 'opfs-sahpool');
   dbSummaries.set(regionId, summary);
 
-  if (summary.tileCount <= 0) failureReasons.push('MBTiles archive has 0 tiles.');
+  if (summary.tileCount <= 0) failureReasons.push('MBTiles archive contains 0 rows in tiles table.');
   const boundsValid =
     summary.bounds.every((n) => Number.isFinite(n)) &&
     summary.bounds[0] < summary.bounds[2] &&
     summary.bounds[1] < summary.bounds[3];
-  if (!boundsValid) failureReasons.push('MBTiles bounds metadata is invalid.');
+  if (!boundsValid) {
+    failureReasons.push(`Invalid MBTiles bounds metadata: [${summary.bounds.join(', ')}].`);
+  }
 
-  let sampleTileOk = false;
+  const sampledTiles: SampledTileCheckResult[] = [];
+  const encodingsSeen = new Set<MbtilesTileEncoding>();
+
   if (tables.has('tiles') && summary.tileCount > 0) {
-    let sample: Uint8Array | null = null;
+    const availableZooms: number[] = [];
     db.exec({
-      sql: 'SELECT tile_data FROM tiles LIMIT 1',
+      sql: 'SELECT DISTINCT zoom_level FROM tiles ORDER BY zoom_level DESC',
       rowMode: 'array',
       callback: (row) => {
-        if (row[0] instanceof Uint8Array) sample = row[0];
+        const z = Number(row[0]);
+        if (Number.isInteger(z)) availableZooms.push(z);
       },
     });
-    if (sample) {
-      try {
-        const dec = await decompressIfGzip(sample);
-        sampleTileOk = dec.byteLength > 0;
-      } catch (err) {
-        failureReasons.push(`Sample tile decompression failed: ${err instanceof Error ? err.message : String(err)}`);
+
+    // Pick representative zoom levels across the real archive (prioritize high/mid zooms with data + 1 low zoom)
+    const chosenZooms: number[] = [];
+    for (const targetZ of [14, 13, 12, 10, 8, 6]) {
+      if (availableZooms.includes(targetZ) && !chosenZooms.includes(targetZ)) {
+        chosenZooms.push(targetZ);
+      }
+    }
+    if (chosenZooms.length < 4) {
+      for (const z of availableZooms) {
+        if (!chosenZooms.includes(z)) chosenZooms.push(z);
+        if (chosenZooms.length >= 6) break;
+      }
+    }
+
+    for (const z of chosenZooms) {
+      // Sample the richest tile at this zoom level so sparse empty border/overview tiles don't mask real data
+      let picked: { z: number; col: number; row: number; bytes: Uint8Array } | null = null;
+      db.exec({
+        sql: `SELECT zoom_level, tile_column, tile_row, tile_data
+              FROM tiles
+              WHERE zoom_level = ? AND tile_data IS NOT NULL
+              ORDER BY LENGTH(tile_data) DESC
+              LIMIT 1`,
+        bind: [z],
+        rowMode: 'array',
+        callback: (row) => {
+          const bytes = cloneBlobBytes(row[3]);
+          if (bytes) {
+            picked = {
+              z: Number(row[0]),
+              col: Number(row[1]),
+              row: Number(row[2]),
+              bytes,
+            };
+          }
+        },
+      });
+      if (!picked) continue;
+      const p = picked as { z: number; col: number; row: number; bytes: Uint8Array };
+      const check = await inspectVectorTile(p.bytes, p.z, p.col, p.row);
+      sampledTiles.push(check);
+      encodingsSeen.add(check.encoding);
+      if (!check.parsedOk && check.error) {
+        failureReasons.push(check.error);
       }
     }
   }
-  if (!sampleTileOk) failureReasons.push('Sample vector tile could not be decoded.');
+
+  const validNonEmptySamples = sampledTiles.filter((t) => t.parsedOk && !t.isEmptyTile && t.featureCount > 0).length;
+  const emptySamples = sampledTiles.filter((t) => t.parsedOk && t.isEmptyTile).length;
+  const failedSamples = sampledTiles.filter((t) => !t.parsedOk).length;
+
+  const sampleTileOk = validNonEmptySamples > 0 && failedSamples === 0;
+  if (sampledTiles.length === 0) {
+    failureReasons.push('No readable tile_data rows could be loaded from tiles table.');
+  } else if (validNonEmptySamples === 0) {
+    const detail = sampledTiles
+      .map((t) => `z${t.zoom}(${t.encoding},raw=${t.rawBytes}B,dec=${t.decodedBytes}B)`)
+      .join(', ');
+    failureReasons.push(
+      `No non-empty valid MVT vector tiles found across sampled zooms [${detail}].`
+    );
+  }
+
+  const nonEmptyEncodings = Array.from(encodingsSeen).filter((e) => e !== 'empty');
+  const detectedEncoding: LocalMbtilesIntegrityReport['detectedEncoding'] =
+    nonEmptyEncodings.length === 1
+      ? nonEmptyEncodings[0]
+      : nonEmptyEncodings.length > 1
+        ? 'mixed'
+        : encodingsSeen.has('empty')
+          ? 'empty'
+          : 'unknown';
 
   return {
     regionId,
@@ -927,6 +1172,10 @@ async function handleVerifyIntegrity(regionId: string): Promise<LocalMbtilesInte
     maxZoom: summary.maxZoom,
     boundsValid,
     sampleTileOk,
+    detectedEncoding,
+    sampledTiles,
+    validNonEmptySamples,
+    emptySamples,
     placesCount: summary.placesCount,
     streetsCount: summary.streetsCount,
     failureReasons,

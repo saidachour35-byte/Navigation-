@@ -8,6 +8,7 @@ import {
   FileUp,
   FolderOpen,
   HardDrive,
+  MapPin,
   Pause,
   Play,
   RefreshCw,
@@ -470,6 +471,11 @@ export function RegionsDrawer({
     }
   }
   activePmtilesRecords.sort((a, b) => b.installedAt - a.installedAt);
+  const hasLibrescootSection = Boolean(librescootSection);
+  const legacyInstalledRecords = installed.filter(
+    (rec) => rec.sourceType !== 'librescoot-mbtiles' && rec.sourceType !== 'pmtiles-file'
+  );
+  const legacyInstalledCount = legacyInstalledRecords.length;
 
   const toggleExpand = (countryId: string) => {
     setExpandedCountryIds((prev) => ({ ...prev, [countryId]: !prev[countryId] }));
@@ -760,122 +766,190 @@ export function RegionsDrawer({
             </div>
           )}
 
-          {/* Offline-First Map Updates Status Bar */}
-          <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 p-3.5 border border-slate-200/80 dark:border-slate-700/70 flex items-center justify-between gap-3">
-            <div className="min-w-0 space-y-0.5">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                <RefreshCw
-                  className={`w-4 h-4 shrink-0 ${checkingUpdates ? 'animate-spin' : ''}`}
-                  style={{ color: updatesCount > 0 ? '#d97706' : 'var(--ui-interactive)' }}
-                />
-                <span className="truncate">
-                  {!isOnline
-                    ? ul.offlineKeep
-                    : updatesCount > 0
-                      ? ul.updatesAvailable(updatesCount)
-                      : ul.upToDate}
-                </span>
+          {/* Existing installed non-Librescoot/non-PMTiles maps (preserved when Librescoot catalog is active) */}
+          {hasLibrescootSection && legacyInstalledRecords.length > 0 && (
+            <section className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3.5 border border-slate-200/80 dark:border-slate-700/70 space-y-2.5">
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                {lang === 'ar'
+                  ? 'خرائط محلية مثبّتة مسبقاً'
+                  : lang === 'tr'
+                    ? 'Önceden yüklü yerel haritalar'
+                    : lang === 'de'
+                      ? 'Bereits installierte lokale Karten'
+                      : 'Previously installed local maps'}
               </div>
-              {lastCheckedAt && (
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 font-data">
-                  {ul.lastChecked}: {formatMapDate(lastCheckedAt, lang)}
+              <div className="space-y-2">
+                {legacyInstalledRecords.map((rec) => (
+                  <div
+                    key={rec.id}
+                    className="rounded-xl border border-slate-200/80 dark:border-slate-700/70 bg-white dark:bg-slate-900/70 p-2.5 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {rec.name}
+                      </div>
+                      <div className="text-[11px] font-data text-slate-500 dark:text-slate-400">
+                        {formatBytes(rec.sizeBytes)} · {rec.tileCount.toLocaleString(lang === 'de' ? 'de-DE' : 'en-US')} tiles
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onFlyToRegion(rec.bbox);
+                          onClose();
+                        }}
+                        className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        aria-label={
+                          lang === 'ar'
+                            ? 'عرض على الخريطة'
+                            : lang === 'tr'
+                              ? 'Haritada göster'
+                              : lang === 'de'
+                                ? 'Auf Karte zeigen'
+                                : 'View on map'
+                        }
+                      >
+                        <MapPin className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteRegion(rec.id)}
+                        className="p-1.5 rounded-lg bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400"
+                        aria-label={ul.deleteBtn}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Offline-First Map Updates Status Bar (shown for legacy catalog or when legacy maps are installed) */}
+          {(!hasLibrescootSection || legacyInstalledCount > 0) && (
+            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 p-3.5 border border-slate-200/80 dark:border-slate-700/70 flex items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  <RefreshCw
+                    className={`w-4 h-4 shrink-0 ${checkingUpdates ? 'animate-spin' : ''}`}
+                    style={{ color: updatesCount > 0 ? '#d97706' : 'var(--ui-interactive)' }}
+                  />
+                  <span className="truncate">
+                    {!isOnline
+                      ? ul.offlineKeep
+                      : updatesCount > 0
+                        ? ul.updatesAvailable(updatesCount)
+                        : ul.upToDate}
+                  </span>
                 </div>
-              )}
+                {lastCheckedAt && (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 font-data">
+                    {ul.lastChecked}: {formatMapDate(lastCheckedAt, lang)}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={onCheckUpdates}
+                disabled={!isOnline || checkingUpdates || installed.length === 0}
+                className="min-h-[38px] px-3 shrink-0 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
+                <span>{checkingUpdates ? ul.checking : ul.checkNow}</span>
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={onCheckUpdates}
-              disabled={!isOnline || checkingUpdates || installed.length === 0}
-              className="min-h-[38px] px-3 shrink-0 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 flex items-center gap-1.5"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
-              <span>{checkingUpdates ? ul.checking : ul.checkNow}</span>
-            </button>
-          </div>
+          )}
 
-          {/* Priority Countries (Germany, Netherlands) */}
-          <section className="space-y-3">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {t.priorityRegionsTitle}
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                {t.priorityRegionsSubtitle}
-              </p>
-            </div>
+          {/* Legacy REGIONS_CATALOG sections — hidden when unified Librescoot catalog is mounted to avoid duplicate countries/states */}
+          {!hasLibrescootSection && (
+            <>
+              {/* Priority Countries (Germany, Netherlands) */}
+              <section className="space-y-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {t.priorityRegionsTitle}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                    {t.priorityRegionsSubtitle}
+                  </p>
+                </div>
 
-            <div className="divide-y divide-slate-200 dark:divide-slate-800 border-y border-slate-200 dark:border-slate-800">
-              {priorityCountries.map((country) => (
-                <CountryDownloadCard
-                  key={country.id}
-                  country={country}
-                  childrenRegions={getChildRegions(country.id)}
-                  expanded={Boolean(expandedCountryIds[country.id])}
-                  onToggleExpand={() => toggleExpand(country.id)}
-                  lang={lang}
-                  isOnline={isOnline}
-                  installedMap={installedMap}
-                  replacedByPmtilesMap={replacedByPmtilesMap}
-                  progressMap={progressMap}
-                  serverSizesMap={serverSizesMap}
-                  updatesMap={updatesMap}
-                  onUpdateRegion={onUpdateRegion}
-                  onRepairRegion={onRepairRegion}
-                  onStartDownload={onStartDownloadRegion}
-                  onPause={onPauseDownload}
-                  onResume={onResumeDownload}
-                  onDelete={onDeleteRegion}
-                  onFlyTo={(bbox) => {
-                    onFlyToRegion(bbox);
-                    onClose();
-                  }}
-                  onImportPmtilesClick={triggerImportPmtiles}
-                />
-              ))}
-            </div>
-          </section>
+                <div className="divide-y divide-slate-200 dark:divide-slate-800 border-y border-slate-200 dark:border-slate-800">
+                  {priorityCountries.map((country) => (
+                    <CountryDownloadCard
+                      key={country.id}
+                      country={country}
+                      childrenRegions={getChildRegions(country.id)}
+                      expanded={Boolean(expandedCountryIds[country.id])}
+                      onToggleExpand={() => toggleExpand(country.id)}
+                      lang={lang}
+                      isOnline={isOnline}
+                      installedMap={installedMap}
+                      replacedByPmtilesMap={replacedByPmtilesMap}
+                      progressMap={progressMap}
+                      serverSizesMap={serverSizesMap}
+                      updatesMap={updatesMap}
+                      onUpdateRegion={onUpdateRegion}
+                      onRepairRegion={onRepairRegion}
+                      onStartDownload={onStartDownloadRegion}
+                      onPause={onPauseDownload}
+                      onResume={onResumeDownload}
+                      onDelete={onDeleteRegion}
+                      onFlyTo={(bbox) => {
+                        onFlyToRegion(bbox);
+                        onClose();
+                      }}
+                      onImportPmtilesClick={triggerImportPmtiles}
+                    />
+                  ))}
+                </div>
+              </section>
 
-          {/* Other European Countries */}
-          <section className="space-y-3 pb-6">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-                {t.europeRegionsTitle}
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                {t.fullPackBrowserNote}
-              </p>
-            </div>
+              {/* Other European Countries */}
+              <section className="space-y-3 pb-6">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                    {t.europeRegionsTitle}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                    {t.fullPackBrowserNote}
+                  </p>
+                </div>
 
-            <div className="divide-y divide-slate-200 dark:divide-slate-800 border-y border-slate-200 dark:border-slate-800">
-              {otherEuropeCountries.map((country) => (
-                <CountryDownloadCard
-                  key={country.id}
-                  country={country}
-                  childrenRegions={getChildRegions(country.id)}
-                  expanded={Boolean(expandedCountryIds[country.id])}
-                  onToggleExpand={() => toggleExpand(country.id)}
-                  lang={lang}
-                  isOnline={isOnline}
-                  installedMap={installedMap}
-                  replacedByPmtilesMap={replacedByPmtilesMap}
-                  progressMap={progressMap}
-                  serverSizesMap={serverSizesMap}
-                  updatesMap={updatesMap}
-                  onUpdateRegion={onUpdateRegion}
-                  onRepairRegion={onRepairRegion}
-                  onStartDownload={onStartDownloadRegion}
-                  onPause={onPauseDownload}
-                  onResume={onResumeDownload}
-                  onDelete={onDeleteRegion}
-                  onFlyTo={(bbox) => {
-                    onFlyToRegion(bbox);
-                    onClose();
-                  }}
-                  onImportPmtilesClick={triggerImportPmtiles}
-                />
-              ))}
-            </div>
-          </section>
+                <div className="divide-y divide-slate-200 dark:divide-slate-800 border-y border-slate-200 dark:border-slate-800">
+                  {otherEuropeCountries.map((country) => (
+                    <CountryDownloadCard
+                      key={country.id}
+                      country={country}
+                      childrenRegions={getChildRegions(country.id)}
+                      expanded={Boolean(expandedCountryIds[country.id])}
+                      onToggleExpand={() => toggleExpand(country.id)}
+                      lang={lang}
+                      isOnline={isOnline}
+                      installedMap={installedMap}
+                      replacedByPmtilesMap={replacedByPmtilesMap}
+                      progressMap={progressMap}
+                      serverSizesMap={serverSizesMap}
+                      updatesMap={updatesMap}
+                      onUpdateRegion={onUpdateRegion}
+                      onRepairRegion={onRepairRegion}
+                      onStartDownload={onStartDownloadRegion}
+                      onPause={onPauseDownload}
+                      onResume={onResumeDownload}
+                      onDelete={onDeleteRegion}
+                      onFlyTo={(bbox) => {
+                        onFlyToRegion(bbox);
+                        onClose();
+                      }}
+                      onImportPmtilesClick={triggerImportPmtiles}
+                    />
+                  ))}
+                </div>
+              </section>
+            </>
+          )}
         </div>
       </aside>
     </div>

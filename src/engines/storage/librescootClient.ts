@@ -269,12 +269,41 @@ export async function downloadAndInstallLibrescootRegion(
       }
 
       if (res.status !== 206 && res.status !== 200) {
-        throw new Error(`HTTP ${res.status} downloading ${assetName}`);
+        throw new Error(`HTTP ${res.status} downloading ${assetName} at byte offset ${offset}`);
+      }
+
+      let expectedChunkBytes = rangeEnd - offset + 1;
+      if (res.status === 206) {
+        const cr = res.headers.get('content-range') || '';
+        const crMatch = cr.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+        if (!crMatch) {
+          throw new Error(`HTTP 206 missing or invalid Content-Range header ("${cr}") at offset ${offset}.`);
+        }
+        const start = Number(crMatch[1]);
+        const end = Number(crMatch[2]);
+        const reportedTotal = crMatch[3] === '*' ? null : Number(crMatch[3]);
+        if (start !== offset) {
+          throw new Error(`HTTP 206 offset mismatch: requested byte ${offset}, server returned start=${start} (${cr}).`);
+        }
+        if (end < start) {
+          throw new Error(`HTTP 206 invalid byte range: ${cr}.`);
+        }
+        if (reportedTotal !== null && reportedTotal !== totalExpected) {
+          throw new Error(
+            `Remote file size changed during download: expected ${totalExpected} bytes, server reported ${reportedTotal} bytes.`
+          );
+        }
+        expectedChunkBytes = end - start + 1;
       }
 
       const buf = new Uint8Array(await res.arrayBuffer());
       if (buf.byteLength === 0) {
-        throw new Error('Server returned an empty byte slice.');
+        throw new Error(`Server returned an empty byte slice at offset ${offset}.`);
+      }
+      if (res.status === 206 && buf.byteLength !== expectedChunkBytes) {
+        throw new Error(
+          `Truncated HTTP 206 chunk at offset ${offset}: expected ${expectedChunkBytes} bytes, received ${buf.byteLength} bytes.`
+        );
       }
 
       // If server returned full 200 instead of 206, restart clean from 0
@@ -317,7 +346,20 @@ export async function downloadAndInstallLibrescootRegion(
       });
 
       // Full body returned in one response
-      if (res.status === 200) break;
+      if (res.status === 200) {
+        if (offset !== totalExpected) {
+          throw new Error(
+            `Full HTTP 200 body size mismatch for ${assetName}: expected ${totalExpected} bytes, received ${offset} bytes.`
+          );
+        }
+        break;
+      }
+    }
+
+    if (offset !== totalExpected) {
+      throw new Error(
+        `Incomplete download for ${assetName}: got ${offset} bytes, expected ${totalExpected} bytes.`
+      );
     }
 
     if (opfsWritable) {
@@ -453,11 +495,19 @@ export async function downloadAndInstallLibrescootRegion(
   // Clean up IDB chunk staging once safely inside SAHPool
   await deleteMetaAndChunks(pkgKey, chunkCount);
 
-  // Phase 4: Verify live SQLite integrity + sample tile decompression
+  // Phase 4: Verify live SQLite integrity + multi-zoom real VectorTile/PBF parsing
   const integrity = await verifyLocalMbtilesIntegrity(region.id);
   if (!integrity.ok) {
     await deleteLocalMbtilesDatabase(region.id);
-    throw new Error(`MBTiles integrity check failed: ${integrity.failureReasons.join('; ')}`);
+    const sampleSummary = integrity.sampledTiles
+      .map(
+        (t) =>
+          `z${t.zoom}:${t.encoding}${t.isEmptyTile ? '(empty)' : t.parsedOk ? `(${t.featureCount}f)` : '(ERR)'}`
+      )
+      .join(', ');
+    throw new Error(
+      `MBTiles integrity check failed [encoding=${integrity.detectedEncoding}, tiles=${integrity.tileCount}, samples=${sampleSummary || 'none'}]: ${integrity.failureReasons.join('; ')}`
+    );
   }
 
   // Phase 5: Activate inside `achour-offline://` tile protocol

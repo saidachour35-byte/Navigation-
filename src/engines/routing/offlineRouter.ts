@@ -97,18 +97,92 @@ interface EdgeSnapCandidate {
   edgeName?: string;
 }
 
+function computeVehicleWeakComponents(
+  graph: StoredRoadGraph,
+  prefs: RoutingPreferences
+): { compId: Int32Array; compSize: Map<number, number> } {
+  const n = graph.nodes.length;
+  const revAdj: number[][] = Array.from({ length: n }, () => []);
+  for (let u = 0; u < n; u++) {
+    const edges = graph.adj[u];
+    if (!edges) continue;
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      if (!edgeAllowsVehicle(e, prefs)) continue;
+      if (e.to >= 0 && e.to < n) {
+        revAdj[e.to].push(u);
+      }
+    }
+  }
+
+  const compId = new Int32Array(n);
+  const compSize = new Map<number, number>();
+  const queue: number[] = [];
+  let currentComp = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (compId[i] !== 0) continue;
+    const outEdges = graph.adj[i];
+    let hasAllowed = revAdj[i].length > 0;
+    if (!hasAllowed && outEdges) {
+      for (let j = 0; j < outEdges.length; j++) {
+        if (edgeAllowsVehicle(outEdges[j], prefs)) {
+          hasAllowed = true;
+          break;
+        }
+      }
+    }
+    if (!hasAllowed) continue;
+
+    currentComp++;
+    compId[i] = currentComp;
+    queue.length = 0;
+    queue.push(i);
+    let head = 0;
+    while (head < queue.length) {
+      const u = queue[head++];
+      const edges = graph.adj[u];
+      if (edges) {
+        for (let j = 0; j < edges.length; j++) {
+          const e = edges[j];
+          if (!edgeAllowsVehicle(e, prefs)) continue;
+          const v = e.to;
+          if (v >= 0 && v < n && compId[v] === 0) {
+            compId[v] = currentComp;
+            queue.push(v);
+          }
+        }
+      }
+      const inc = revAdj[u];
+      for (let j = 0; j < inc.length; j++) {
+        const v = inc[j];
+        if (compId[v] === 0) {
+          compId[v] = currentComp;
+          queue.push(v);
+        }
+      }
+    }
+    compSize.set(currentComp, queue.length);
+  }
+
+  return { compId, compSize };
+}
+
 /**
  * True edge-segment snap-to-road projection: projects `pt` perpendicularly onto all
  * nearby accessible road edges `(u -> v)` instead of jumping up to 500m to vertices.
+ * Preserves connected-component diversity so small isolated driveways never crowd out
+ * the main navigable street network.
  */
 function findSnappedEdgeCandidates(
   graph: StoredRoadGraph,
   pt: GeoPoint,
   prefs: RoutingPreferences,
   role: 'origin' | 'destination',
-  maxCandidates = 6,
+  maxCandidates = 16,
   maxSnapDist = 2500,
-  originHeading?: number
+  originHeading?: number,
+  components?: { compId: Int32Array; compSize: Map<number, number> }
 ): EdgeSnapCandidate[] {
   const latDegPad = Math.max(0.008, (maxSnapDist / 110574) * 1.35);
   const cosLat = Math.max(0.25, Math.cos((pt.lat * Math.PI) / 180));
@@ -152,13 +226,17 @@ function findSnappedEdgeCandidates(
       // for destination along driven edge (u -> v), arriving at `u` stops directly at the target projection.
       const primaryNodeId = role === 'origin' ? e.to : u;
       const deg = graph.adj[primaryNodeId]?.length ?? 0;
+      const cId = components?.compId[primaryNodeId] ?? 0;
+      const cSz = cId > 0 ? components?.compSize.get(cId) ?? 0 : 0;
+      const tinyIslandPenalty = cSz > 0 && cSz < 12 ? 30 : 0;
+
       let headingPenalty = 0;
       if (role === 'origin' && typeof originHeading === 'number' && Number.isFinite(originHeading)) {
         const brg = bearingDegrees({ lat: a.lat, lon: a.lon }, { lat: b.lat, lon: b.lon });
         const hd = Math.abs(angleDelta(originHeading, brg));
         headingPenalty = hd > 75 ? (hd - 75) * 0.65 : hd * 0.14;
       }
-      const score = proj.dist + (deg >= 2 ? 0 : 8) + headingPenalty;
+      const score = proj.dist + (deg >= 2 ? 0 : 8) + tinyIslandPenalty + headingPenalty;
 
       raw.push({
         nodeId: primaryNodeId,
@@ -181,7 +259,7 @@ function findSnappedEdgeCandidates(
           snappedPoint: proj.closest,
           dist: proj.dist,
           edgeName: e.name,
-          score: proj.dist + (hasReverse ? 2 : 12) + (role === 'origin' ? headingPenalty * 0.75 : 0),
+          score: proj.dist + (hasReverse ? 2 : 12) + tinyIslandPenalty + (role === 'origin' ? headingPenalty * 0.75 : 0),
         });
       }
     }
@@ -191,9 +269,16 @@ function findSnappedEdgeCandidates(
 
   const picked: EdgeSnapCandidate[] = [];
   const seenNodes = new Set<number>();
+  const perCompCount = new Map<number, number>();
+  const maxPerComp = components ? 3 : maxCandidates;
+
   for (const cand of raw) {
     if (seenNodes.has(cand.nodeId)) continue;
+    const cid = components ? components.compId[cand.nodeId] : 0;
+    const used = perCompCount.get(cid) ?? 0;
+    if (components && cid > 0 && used >= maxPerComp) continue;
     seenNodes.add(cand.nodeId);
+    perCompCount.set(cid, used + 1);
     picked.push({
       nodeId: cand.nodeId,
       fromId: cand.fromId,
@@ -553,18 +638,43 @@ function solveWithinGraph(
   startSnapDist: number;
   goalSnapDist: number;
 } | null {
-  const startMaxSnap = Math.min(maxSnapDist, 75);
+  const components = computeVehicleWeakComponents(graph, preferences);
   const startOpts = findSnappedEdgeCandidates(
     graph,
     origin,
     preferences,
     'origin',
-    6,
-    startMaxSnap,
-    originHeading
+    18,
+    maxSnapDist,
+    originHeading,
+    components
   );
-  const goalOpts = findSnappedEdgeCandidates(graph, destination, preferences, 'destination', 6, maxSnapDist);
+  const goalOpts = findSnappedEdgeCandidates(
+    graph,
+    destination,
+    preferences,
+    'destination',
+    18,
+    maxSnapDist,
+    undefined,
+    components
+  );
   if (startOpts.length === 0 || goalOpts.length === 0) return null;
+
+  // Prefer (origin, destination) candidate pairs sharing the same reachable road component
+  const paired: { s: EdgeSnapCandidate; t: EdgeSnapCandidate; snapSum: number; sameComp: boolean }[] = [];
+  for (const s of startOpts) {
+    const cs = components.compId[s.nodeId];
+    for (const t of goalOpts) {
+      const ct = components.compId[t.nodeId];
+      const sameComp = cs > 0 && cs === ct;
+      paired.push({ s, t, snapSum: s.dist + t.dist, sameComp });
+    }
+  }
+  paired.sort((a, b) => {
+    if (a.sameComp !== b.sameComp) return a.sameComp ? -1 : 1;
+    return a.snapSum - b.snapSum;
+  });
 
   let bestSolution: {
     res: NonNullable<ReturnType<typeof runAStar>>;
@@ -573,35 +683,38 @@ function solveWithinGraph(
     score: number;
   } | null = null;
 
-  for (const s of startOpts) {
-    for (const t of goalOpts) {
-      if (s.nodeId === t.nodeId) {
-        // Same-edge or immediate segment direct snap
-        const dist = haversineMeters(s.snappedPoint, t.snappedPoint);
-        const directRes: NonNullable<ReturnType<typeof runAStar>> = {
-          nodePath: [s.nodeId],
-          edges: [],
-          totalDist: Math.max(1, dist),
-          totalSec: Math.max(1, dist / 8.3),
-          hasToll: false,
-          hasFerry: false,
-        };
-        const score = s.dist + t.dist + dist / 8.3;
-        if (!bestSolution || score < bestSolution.score) {
-          bestSolution = { res: directRes, start: s, goal: t, score };
-        }
-        continue;
+  let attempts = 0;
+  for (const { s, t, sameComp } of paired) {
+    if (!sameComp && bestSolution) break;
+    if (!sameComp) continue;
+    if (attempts++ >= 24) break;
+
+    if (s.nodeId === t.nodeId) {
+      const dist = haversineMeters(s.snappedPoint, t.snappedPoint);
+      const directRes: NonNullable<ReturnType<typeof runAStar>> = {
+        nodePath: [s.nodeId],
+        edges: [],
+        totalDist: Math.max(1, dist),
+        totalSec: Math.max(1, dist / 8.3),
+        hasToll: false,
+        hasFerry: false,
+      };
+      const score = s.dist + t.dist + dist / 8.3;
+      if (!bestSolution || score < bestSolution.score) {
+        bestSolution = { res: directRes, start: s, goal: t, score };
       }
-      const res = runAStar(graph, s.nodeId, t.nodeId, preferences);
-      if (res) {
-        const snapPenaltySec = (s.dist + t.dist) / 4;
-        const score = res.totalSec + snapPenaltySec;
-        if (!bestSolution || score < bestSolution.score) {
-          bestSolution = { res, start: s, goal: t, score };
-        }
-      }
+      continue;
     }
-    if (bestSolution && s.dist <= 25) break;
+
+    const res = runAStar(graph, s.nodeId, t.nodeId, preferences);
+    if (res) {
+      const snapPenaltySec = (s.dist + t.dist) / 4;
+      const score = res.totalSec + snapPenaltySec;
+      if (!bestSolution || score < bestSolution.score) {
+        bestSolution = { res, start: s, goal: t, score };
+      }
+      if (s.dist + t.dist <= 45) break;
+    }
   }
 
   if (!bestSolution) return null;
@@ -682,9 +795,9 @@ export function getLastOfflineRouteDiagnostic(): OfflineRouteDiagnostic {
 }
 
 /**
- * Extracts a high-detail local urban street graph (`z13`/`z14`) directly from the
- * imported PMTiles archive along the `origin -> destination` corridor when stored
- * regional graphs lack residential/minor streets (`snapDist > 45m` or no graph).
+ * Extracts a local urban & corridor street graph directly from the imported PMTiles/MBTiles
+ * archive along `origin -> destination`, adaptively scaling zoom (`z14 -> z13 -> z12 -> z11`)
+ * for longer trips while adding high-detail `z14` 3x3 endpoint patches when `baseZoom < 14`.
  */
 async function buildLocalPmtilesCorridorGraph(
   origin: GeoPoint,
@@ -695,24 +808,35 @@ async function buildLocalPmtilesCorridorGraph(
     return { graph: null, stage: 'corridor_empty', reason: 'No local vector PMTiles/MBTiles archive loaded.' };
   }
 
-  const z = Math.min(14, Math.max(12, pmSummary.maxZoom || 13));
-  const padLat = 0.014;
-  const padLon = 0.020;
+  const maxAvailZoom = Math.min(14, Math.max(11, pmSummary.maxZoom || 13));
+  const padLat = 0.016;
+  const padLon = 0.022;
   const minLat = Math.min(origin.lat, destination.lat) - padLat;
   const maxLat = Math.max(origin.lat, destination.lat) + padLat;
   const minLon = Math.min(origin.lon, destination.lon) - padLon;
   const maxLon = Math.max(origin.lon, destination.lon) + padLon;
 
-  const tMin = lonLatToTile(minLon, maxLat, z);
-  const tMax = lonLatToTile(maxLon, minLat, z);
-  const minX = Math.min(tMin.x, tMax.x);
-  const maxX = Math.max(tMin.x, tMax.x);
-  const minY = Math.min(tMin.y, tMax.y);
-  const maxY = Math.max(tMin.y, tMax.y);
-  const tileCount = (maxX - minX + 1) * (maxY - minY + 1);
+  const computeBounds = (zoom: number) => {
+    const tMin = lonLatToTile(minLon, maxLat, zoom);
+    const tMax = lonLatToTile(maxLon, minLat, zoom);
+    const minX = Math.min(tMin.x, tMax.x);
+    const maxX = Math.max(tMin.x, tMax.x);
+    const minY = Math.min(tMin.y, tMax.y);
+    const maxY = Math.max(tMin.y, tMax.y);
+    const tileCount = (maxX - minX + 1) * (maxY - minY + 1);
+    return { minX, maxX, minY, maxY, tileCount };
+  };
 
-  if (tileCount <= 0 || tileCount > 45) {
-    const reason = `PMTiles corridor at z${z} spans ${tileCount} tiles (limit: 45). Long trips require a regional SQLite routing DB built from OSM .osm.pbf.`;
+  let z = maxAvailZoom;
+  let grid = computeBounds(z);
+  const maxTilesAtZoom = (zoom: number) => (zoom >= 13 ? 64 : 84);
+  while (grid.tileCount > maxTilesAtZoom(z) && z > 10) {
+    z--;
+    grid = computeBounds(z);
+  }
+
+  if (grid.tileCount <= 0 || grid.tileCount > 96) {
+    const reason = `PMTiles corridor at z${z} spans ${grid.tileCount} tiles (limit: 96). Long trips require a regional SQLite routing DB built from OSM .osm.pbf.`;
     console.warn('[Routing:offline]', reason);
     return { graph: null, stage: 'corridor_too_large', reason };
   }
@@ -727,9 +851,12 @@ async function buildLocalPmtilesCorridorGraph(
     isPriorityState: true,
   });
 
+  const ingestedKeys = new Set<string>();
   let decodedTiles = 0;
-  for (let x = minX; x <= maxX; x++) {
-    for (let y = minY; y <= maxY; y++) {
+  for (let x = grid.minX; x <= grid.maxX; x++) {
+    for (let y = grid.minY; y <= grid.maxY; y++) {
+      const k = `${z}/${x}/${y}`;
+      ingestedKeys.add(k);
       const bytes = await getLocalDecodedVectorTile(z, x, y);
       if (bytes) {
         builder.ingestTile({ z, x, y }, bytes);
@@ -737,6 +864,29 @@ async function buildLocalPmtilesCorridorGraph(
       }
     }
   }
+
+  // If corridor spine stepped down below z14, enrich origin & destination with 3x3 z14 local street tiles
+  if (z < maxAvailZoom && maxAvailZoom >= 13) {
+    const detailZoom = maxAvailZoom;
+    for (const pt of [origin, destination]) {
+      const centerTile = lonLatToTile(pt.lon, pt.lat, detailZoom);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const tx = centerTile.x + dx;
+          const ty = centerTile.y + dy;
+          const dk = `${detailZoom}/${tx}/${ty}`;
+          if (ingestedKeys.has(dk)) continue;
+          ingestedKeys.add(dk);
+          const bytes = await getLocalDecodedVectorTile(detailZoom, tx, ty);
+          if (bytes) {
+            builder.ingestTile({ z: detailZoom, x: tx, y: ty }, bytes);
+            decodedTiles++;
+          }
+        }
+      }
+    }
+  }
+
   if (decodedTiles === 0) {
     return { graph: null, stage: 'corridor_empty', reason: `No vector tiles found along corridor at z${z}.` };
   }
@@ -828,7 +978,7 @@ export async function computeOfflineRoutes(
         origin,
         destination,
         preferences,
-        900,
+        1500,
         originHeading
       );
       if (corridorSolved) {

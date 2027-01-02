@@ -1267,6 +1267,312 @@ export class MvtRegionDataBuilder {
     return this.places;
   }
 
+  /**
+   * Nodes T-junctions (side-street endpoints ending within <=4.5m of an arterial interior)
+   * and ground-level X-intersections across vector tile seams while respecting bridge/tunnel
+   * grade masks (`flags & 128` bridge, `flags & 256` tunnel) so overpasses never merge falsely.
+   */
+  private runPlanarNoding(): void {
+    const origNodeCount = this.nodes.length;
+    if (origNodeCount < 2 || origNodeCount > 150000) return;
+
+    interface SegmentPair {
+      a: number;
+      b: number;
+      gradeMask: number;
+      fwdEdges: GraphEdge[];
+      bwdEdges: GraphEdge[];
+    }
+
+    const pairs: SegmentPair[] = [];
+    const pairIndexByKey = new Map<number, number>();
+    const nodeGradeMask = new Uint16Array(origNodeCount);
+    const directNeighbors: Set<number>[] = Array.from({ length: origNodeCount }, () => new Set<number>());
+    const KEY_STRIDE = 2097152; // 2^21 (>150k), keeps key < Number.MAX_SAFE_INTEGER
+
+    for (let u = 0; u < origNodeCount; u++) {
+      const edges = this.adj[u];
+      if (!edges || edges.length === 0) continue;
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        const v = e.to;
+        if (u === v || v < 0 || v >= origNodeCount) continue;
+        const g = (e.flags & (128 | 256)) || 1;
+        nodeGradeMask[u] |= g;
+        nodeGradeMask[v] |= g;
+        directNeighbors[u].add(v);
+        directNeighbors[v].add(u);
+
+        const a = u < v ? u : v;
+        const b = u < v ? v : u;
+        const key = a * KEY_STRIDE + b;
+        let pIdx = pairIndexByKey.get(key);
+        if (pIdx === undefined) {
+          pIdx = pairs.length;
+          pairIndexByKey.set(key, pIdx);
+          pairs.push({ a, b, gradeMask: g, fwdEdges: [], bwdEdges: [] });
+        } else {
+          pairs[pIdx].gradeMask |= g;
+        }
+        if (u === a) {
+          pairs[pIdx].fwdEdges.push(e);
+        } else {
+          pairs[pIdx].bwdEdges.push(e);
+        }
+      }
+    }
+
+    if (pairs.length === 0) return;
+
+    const CELL_LAT = 0.0005; // ~55m
+    const CELL_LON = CELL_LAT / this.cosLat;
+    const PAD_LAT = 0.00005; // ~5.5m ensures <=4.5m T-junction hits single node cell
+    const PAD_LON = PAD_LAT / this.cosLat;
+    const spatialCells = new Map<string, number[]>();
+
+    for (let pIdx = 0; pIdx < pairs.length; pIdx++) {
+      const { a, b } = pairs[pIdx];
+      const A = this.nodes[a];
+      const B = this.nodes[b];
+      const minLat = Math.min(A.lat, B.lat) - PAD_LAT;
+      const maxLat = Math.max(A.lat, B.lat) + PAD_LAT;
+      const minLon = Math.min(A.lon, B.lon) - PAD_LON;
+      const maxLon = Math.max(A.lon, B.lon) + PAD_LON;
+      const x0 = Math.floor(minLon / CELL_LON);
+      const x1 = Math.floor(maxLon / CELL_LON);
+      const y0 = Math.floor(minLat / CELL_LAT);
+      const y1 = Math.floor(maxLat / CELL_LAT);
+      if ((x1 - x0 + 1) * (y1 - y0 + 1) > 180) continue;
+
+      for (let gx = x0; gx <= x1; gx++) {
+        for (let gy = y0; gy <= y1; gy++) {
+          const cellKey = `${gx}_${gy}`;
+          let list = spatialCells.get(cellKey);
+          if (!list) {
+            list = [];
+            spatialCells.set(cellKey, list);
+          }
+          list.push(pIdx);
+        }
+      }
+    }
+
+    const mLat = 110574;
+    const mLon = 111320 * this.cosLat;
+    const T_THRESH_M2 = 4.5 * 4.5;
+    const splitsByPair = new Map<number, { t: number; nodeId: number }[]>();
+    const recordSplit = (pIdx: number, t: number, nodeId: number) => {
+      let arr = splitsByPair.get(pIdx);
+      if (!arr) {
+        arr = [];
+        splitsByPair.set(pIdx, arr);
+      }
+      arr.push({ t, nodeId });
+    };
+
+    // Pass 1: Snap T-junctions where node w falls within <= 4.5m of segment interior
+    for (let w = 0; w < origNodeCount; w++) {
+      const wGrade = nodeGradeMask[w];
+      if (wGrade === 0) continue;
+      const W = this.nodes[w];
+      const gx = Math.floor(W.lon / CELL_LON);
+      const gy = Math.floor(W.lat / CELL_LAT);
+      const list = spatialCells.get(`${gx}_${gy}`);
+      if (!list || list.length === 0) continue;
+      const wNeighbors = directNeighbors[w];
+
+      for (let k = 0; k < list.length; k++) {
+        const pIdx = list[k];
+        const pair = pairs[pIdx];
+        if (w === pair.a || w === pair.b) continue;
+        if ((pair.gradeMask & wGrade) === 0) continue;
+        if (wNeighbors.has(pair.a) || wNeighbors.has(pair.b)) continue;
+
+        const A = this.nodes[pair.a];
+        const B = this.nodes[pair.b];
+        if (
+          W.lat < Math.min(A.lat, B.lat) - PAD_LAT ||
+          W.lat > Math.max(A.lat, B.lat) + PAD_LAT ||
+          W.lon < Math.min(A.lon, B.lon) - PAD_LON ||
+          W.lon > Math.max(A.lon, B.lon) + PAD_LON
+        ) {
+          continue;
+        }
+
+        const dx = (B.lon - A.lon) * mLon;
+        const dy = (B.lat - A.lat) * mLat;
+        const len2 = dx * dx + dy * dy;
+        if (len2 < 4) continue;
+        const px = (W.lon - A.lon) * mLon;
+        const py = (W.lat - A.lat) * mLat;
+        const t = (px * dx + py * dy) / len2;
+        if (t <= 0.005 || t >= 0.995) continue;
+        const qx = t * dx - px;
+        const qy = t * dy - py;
+        if (qx * qx + qy * qy <= T_THRESH_M2) {
+          recordSplit(pIdx, t, w);
+        }
+      }
+    }
+
+    // Pass 2: Split ground-level X-intersections (strictly !isBridge && !isTunnel on both segments)
+    const IX_CELL_LAT = 0.000025; // ~2.8m deduplication for shared multi-way crossings
+    const IX_CELL_LON = IX_CELL_LAT / this.cosLat;
+    const ixBuckets = new Map<string, number[]>();
+    const checkedPairs = new Set<number>();
+
+    const getOrCreateIxNode = (lon: number, lat: number): number => {
+      const ix = Math.floor(lon / IX_CELL_LON);
+      const iy = Math.floor(lat / IX_CELL_LAT);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const cand = ixBuckets.get(`${ix + dx}_${iy + dy}`);
+          if (!cand) continue;
+          for (const id of cand) {
+            const n = this.nodes[id];
+            const dl = (n.lon - lon) * mLon;
+            const dt = (n.lat - lat) * mLat;
+            if (dl * dl + dt * dt <= 9) return id;
+          }
+        }
+      }
+      const id = this.nodes.length;
+      this.nodes.push({
+        id,
+        lat: Number(lat.toFixed(6)),
+        lon: Number(lon.toFixed(6)),
+      });
+      this.adj.push([]);
+      const key = `${ix}_${iy}`;
+      let arr = ixBuckets.get(key);
+      if (!arr) {
+        arr = [];
+        ixBuckets.set(key, arr);
+      }
+      arr.push(id);
+      return id;
+    };
+
+    for (const list of spatialCells.values()) {
+      const len = Math.min(list.length, 64);
+      if (len < 2) continue;
+      for (let i = 0; i < len; i++) {
+        const p1Idx = list[i];
+        const p1 = pairs[p1Idx];
+        if (p1.gradeMask !== 1) continue;
+        const A1 = this.nodes[p1.a];
+        const B1 = this.nodes[p1.b];
+        const minLat1 = Math.min(A1.lat, B1.lat);
+        const maxLat1 = Math.max(A1.lat, B1.lat);
+        const minLon1 = Math.min(A1.lon, B1.lon);
+        const maxLon1 = Math.max(A1.lon, B1.lon);
+
+        for (let j = i + 1; j < len; j++) {
+          const p2Idx = list[j];
+          const p2 = pairs[p2Idx];
+          if (p2.gradeMask !== 1) continue;
+          if (p1.a === p2.a || p1.a === p2.b || p1.b === p2.a || p1.b === p2.b) continue;
+
+          const low = p1Idx < p2Idx ? p1Idx : p2Idx;
+          const high = p1Idx < p2Idx ? p2Idx : p1Idx;
+          const crossKey = low * KEY_STRIDE + high;
+          if (checkedPairs.has(crossKey)) continue;
+          checkedPairs.add(crossKey);
+
+          const A2 = this.nodes[p2.a];
+          const B2 = this.nodes[p2.b];
+          if (
+            maxLat1 < Math.min(A2.lat, B2.lat) ||
+            minLat1 > Math.max(A2.lat, B2.lat) ||
+            maxLon1 < Math.min(A2.lon, B2.lon) ||
+            minLon1 > Math.max(A2.lon, B2.lon)
+          ) {
+            continue;
+          }
+
+          const d1x = B1.lon - A1.lon;
+          const d1y = B1.lat - A1.lat;
+          const d2x = B2.lon - A2.lon;
+          const d2y = B2.lat - A2.lat;
+          const denom = d1x * d2y - d1y * d2x;
+          if (Math.abs(denom) < 1e-13) continue;
+
+          const rx = A2.lon - A1.lon;
+          const ry = A2.lat - A1.lat;
+          const t1 = (rx * d2y - ry * d2x) / denom;
+          const t2 = (rx * d1y - ry * d1x) / denom;
+          if (t1 <= 0.02 || t1 >= 0.98 || t2 <= 0.02 || t2 >= 0.98) continue;
+
+          const ixLon = A1.lon + t1 * d1x;
+          const ixLat = A1.lat + t1 * d1y;
+          const ixNode = getOrCreateIxNode(ixLon, ixLat);
+          recordSplit(p1Idx, t1, ixNode);
+          recordSplit(p2Idx, t2, ixNode);
+        }
+      }
+    }
+
+    // Pass 3: Rebuild adjacency list cleanly with split segments
+    for (let i = 0; i < this.adj.length; i++) {
+      this.adj[i] = [];
+    }
+
+    const addUniqueEdge = (from: number, edge: GraphEdge) => {
+      if (from === edge.to || edge.dist <= 0) return;
+      const bucket = this.adj[from];
+      for (let idx = 0; idx < bucket.length; idx++) {
+        const existing = bucket[idx];
+        if (existing.to === edge.to) {
+          const newCar = (edge.flags & 64) !== 0;
+          const oldCar = (existing.flags & 64) !== 0;
+          if ((newCar && !oldCar) || (newCar === oldCar && edge.speedCar > existing.speedCar)) {
+            bucket[idx] = edge;
+          }
+          return;
+        }
+      }
+      bucket.push(edge);
+    };
+
+    for (let pIdx = 0; pIdx < pairs.length; pIdx++) {
+      const pair = pairs[pIdx];
+      const splits = splitsByPair.get(pIdx);
+      if (!splits || splits.length === 0) {
+        for (let k = 0; k < pair.fwdEdges.length; k++) {
+          addUniqueEdge(pair.a, pair.fwdEdges[k]);
+        }
+        for (let k = 0; k < pair.bwdEdges.length; k++) {
+          addUniqueEdge(pair.b, pair.bwdEdges[k]);
+        }
+        continue;
+      }
+
+      splits.sort((x, y) => x.t - y.t);
+      const chain: number[] = [pair.a];
+      for (let k = 0; k < splits.length; k++) {
+        const nid = splits[k].nodeId;
+        if (nid !== chain[chain.length - 1] && nid !== pair.b) {
+          chain.push(nid);
+        }
+      }
+      if (chain[chain.length - 1] !== pair.b) {
+        chain.push(pair.b);
+      }
+
+      for (let k = 0; k < chain.length - 1; k++) {
+        const u = chain[k];
+        const v = chain[k + 1];
+        const subDist = Math.max(0.5, Math.round(haversineMeters(this.nodes[u], this.nodes[v]) * 10) / 10);
+        for (let j = 0; j < pair.fwdEdges.length; j++) {
+          addUniqueEdge(u, { ...pair.fwdEdges[j], to: v, dist: subDist });
+        }
+        for (let j = 0; j < pair.bwdEdges.length; j++) {
+          addUniqueEdge(v, { ...pair.bwdEdges[j], to: u, dist: subDist });
+        }
+      }
+    }
+  }
+
   finalize(): {
     graph: StoredRoadGraph;
     edgeCount: number;
@@ -1274,6 +1580,9 @@ export class MvtRegionDataBuilder {
     shields: TrafficSignItem[];
     stats: ExtractionStats;
   } {
+    // Node T-junctions & same-grade intersections across vector tile seams before serializing adjacency
+    this.runPlanarNoding();
+
     // Resolve nearest city AFTER all zoom levels & tiles were ingested so towns like Dormagen
     // are always matched before distant earlier cities like Neuss.
     for (const p of this.deferredCityPlaces) {

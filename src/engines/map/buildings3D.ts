@@ -471,18 +471,16 @@ export function extractVectorTileBuildings(
 
       const props = (f.properties ?? {}) as Record<string, unknown>;
       if (props.hide_3d === 'yes' || props.hide_3d === true) continue;
-      const rawH =
-        typeof props.render_height === 'number'
-          ? props.render_height
-          : typeof props.height === 'number'
-            ? props.height
-            : null;
-      const rawMinH =
-        typeof props.render_min_height === 'number'
-          ? props.render_min_height
-          : typeof props.min_height === 'number'
-            ? props.min_height
-            : 0;
+      const toNum = (v: unknown): number | null => {
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+        if (typeof v === 'string' && v.trim() !== '') {
+          const parsed = Number(v);
+          if (Number.isFinite(parsed)) return parsed;
+        }
+        return null;
+      };
+      const rawH = toNum(props.render_height) ?? toNum(props.height);
+      const rawMinH = toNum(props.render_min_height) ?? toNum(props.min_height) ?? 0;
       // Never spawn detached floating upper sub-parts hovering above rooftops
       if (rawMinH > 0.5) continue;
       const hasTileH = rawH !== null && rawH > 0;

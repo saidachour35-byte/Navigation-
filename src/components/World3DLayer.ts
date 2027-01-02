@@ -28,6 +28,7 @@ import {
   JunctionGuideBatch,
 } from '../engines/map/junctionGuide3D';
 import { bearingDegrees, haversineMeters } from '../utils/geo';
+import { hasLocalAerialCoverAt } from '../engines/storage/tileProtocol';
 
 interface GpuMesh {
   posBuf: WebGLBuffer;
@@ -57,6 +58,7 @@ interface AmbientCar {
 
 export interface World3DLayerState {
   carPosition: GeoPoint | null;
+  followCar?: boolean;
   carHeading: number;
   vehicleIconId: VehicleIconId;
   vehicleColor: string;
@@ -281,6 +283,7 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
 
   private state: World3DLayerState = {
     carPosition: null,
+    followCar: true,
     carHeading: 0,
     vehicleIconId: 'car-crossover',
     vehicleColor: '#0284c7',
@@ -311,6 +314,7 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
       this.structureNeedsRefresh = true;
       if (e.sourceId === 'achour_vec' || e.sourceId === 'achour_dem') {
         this.buildingsNeedRefresh = true;
+        this.map?.triggerRepaint();
       }
     }
   };
@@ -334,6 +338,7 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
     const carMoved =
       next.carPosition?.lat !== prev.carPosition?.lat ||
       next.carPosition?.lon !== prev.carPosition?.lon ||
+      next.followCar !== prev.followCar ||
       next.carHeading !== prev.carHeading ||
       next.vehicleIconId !== prev.vehicleIconId ||
       next.vehicleColor !== prev.vehicleColor ||
@@ -811,12 +816,14 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
     show3DBuildings: boolean,
     nowMs: number
   ): void {
-    const hasAerialImagery = this.state.isOnline || this.state.hasOfflineAerial;
+    const hasAerialImagery =
+      this.state.isOnline ||
+      (this.state.hasOfflineAerial && hasLocalAerialCoverAt(focus.lat, focus.lon));
     const isPhotorealisticAerial =
       hasAerialImagery &&
       (this.state.visualStyle === 'photorealistic' || this.state.visualStyle === 'night-vision');
 
-    // At close street/house zoom in photorealistic aerial mode (when aerial tiles actually exist), keep roofs unobstructed
+    // At close street/house zoom in photorealistic aerial mode (when aerial tiles actually exist at focus), keep roofs unobstructed
     if (isPhotorealisticAerial && zoom >= 16.4) {
       if (this.buildingsGpuMesh) {
         this.disposeMesh(gl, this.buildingsGpuMesh);
@@ -832,7 +839,20 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
       return;
     }
 
-    if (!this.map || !show3DBuildings || qualityTier === 'lite' || zoom < 13.8) {
+    const maxRadius = qualityTier === 'ultra' ? 820 : 600;
+    const hasNearbyOsmBuildings =
+      this.state.osmBuildings.length > 0 &&
+      this.state.osmBuildings.some(
+        (b) =>
+          Math.abs(b.centerLat - focus.lat) <= 0.012 &&
+          Math.abs(b.centerLon - focus.lon) <= 0.018 &&
+          haversineMeters(focus, { lat: b.centerLat, lon: b.centerLon }) <= maxRadius * 1.15
+      );
+
+    // Offline or outside detailed Overpass building patches: keep MapLibre's native GPU `achour-3d-buildings`
+    // active across the entire viewport (full horizon, no 600m cutoff or max-210 limit) instead of replacing
+    // it with a partial flat copy.
+    if (!this.map || !show3DBuildings || qualityTier === 'lite' || zoom < 13.8 || !hasNearbyOsmBuildings) {
       if (this.buildingsGpuMesh) {
         this.disposeMesh(gl, this.buildingsGpuMesh);
         this.buildingsGpuMesh = null;
@@ -847,7 +867,6 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
       return;
     }
 
-    const maxRadius = qualityTier === 'ultra' ? 820 : 600;
     const maxCount = qualityTier === 'ultra' ? 300 : 210;
     const cellLat = Math.round(focus.lat * 320);
     const cellLon = Math.round(focus.lon * 320);
@@ -865,38 +884,33 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
     if (nowMs - this.lastBuildingsBuildMs < 550) return;
 
     this.lastBuildingsBuildMs = nowMs;
-    // Keep refresh pending if terrain DEM elevation is not yet decoded at focus
     this.buildingsNeedRefresh = hasTerrain && focusDemElev === null;
     this.buildingsCacheKey = nextKey;
 
     let combined = this.state.osmBuildings;
     const vecBuildings = extractVectorTileBuildings(this.map, focus.lat, focus.lon, maxRadius);
     if (vecBuildings.length > 0) {
-      if (combined.length === 0) {
-        combined = vecBuildings;
-      } else {
-        const extra = vecBuildings.filter((vb) => {
-          const vbRad = Math.sqrt(vb.areaSqM) * 0.55;
-          for (const ob of combined) {
-            const obRad = Math.sqrt(ob.areaSqM) * 0.62;
-            const threshold = Math.max(12, Math.max(vbRad, obRad));
-            if (
-              Math.abs(vb.centerLat - ob.centerLat) > 0.0009 ||
-              Math.abs(vb.centerLon - ob.centerLon) > 0.0014
-            ) {
-              continue;
-            }
-            const d = haversineMeters(
-              { lat: vb.centerLat, lon: vb.centerLon },
-              { lat: ob.centerLat, lon: ob.centerLon }
-            );
-            if (d < threshold) return false;
+      const extra = vecBuildings.filter((vb) => {
+        const vbRad = Math.sqrt(vb.areaSqM) * 0.55;
+        for (const ob of combined) {
+          const obRad = Math.sqrt(ob.areaSqM) * 0.62;
+          const threshold = Math.max(12, Math.max(vbRad, obRad));
+          if (
+            Math.abs(vb.centerLat - ob.centerLat) > 0.0009 ||
+            Math.abs(vb.centerLon - ob.centerLon) > 0.0014
+          ) {
+            continue;
           }
-          return true;
-        });
-        if (extra.length > 0) {
-          combined = [...combined, ...extra];
+          const d = haversineMeters(
+            { lat: vb.centerLat, lon: vb.centerLon },
+            { lat: ob.centerLat, lon: ob.centerLon }
+          );
+          if (d < threshold) return false;
         }
+        return true;
+      });
+      if (extra.length > 0) {
+        combined = [...combined, ...extra];
       }
     }
 
@@ -990,10 +1004,14 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
     const maxPropsDrawn = qualityTier === 'ultra' ? 95 : qualityTier === 'balanced' ? 42 : 0;
     const nightLights = isDark ? 1.0 : 0.0;
 
-    const focus = carPosition ?? {
+    const mapCenter = {
       lat: this.map.getCenter().lat,
       lon: this.map.getCenter().lng,
     };
+    const focus =
+      carPosition && (this.state.followCar !== false || haversineMeters(carPosition, mapCenter) <= 150)
+        ? carPosition
+        : mapCenter;
 
     // Update batched real 3D bridges, tunnel portals, detailed OSM buildings & junction arrows
     this.maybeUpdateStructuresBatch(gl, focus, zoom, isDark, qualityTier, now);
@@ -1034,9 +1052,11 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
       );
     }
 
-    // 0b. Detailed Architectural OSM 3D Buildings (fades out at close zoom only when aerial imagery is present)
+    // 0b. Detailed Architectural OSM 3D Buildings (fades out at close zoom only when aerial imagery is present at focus)
     if (this.buildingsGpuMesh && this.buildingsBatch) {
-      const hasAerialImagery = this.state.isOnline || this.state.hasOfflineAerial;
+      const hasAerialImagery =
+        this.state.isOnline ||
+        (this.state.hasOfflineAerial && hasLocalAerialCoverAt(focus.lat, focus.lon));
       const isPhotorealisticAerial =
         hasAerialImagery &&
         (this.state.visualStyle === 'photorealistic' || this.state.visualStyle === 'night-vision');

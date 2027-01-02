@@ -334,7 +334,29 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       source: 'achour_vec',
       'source-layer': useLibrescoot ? 'land' : 'landuse',
       filter: useLibrescoot || useProtomaps
-        ? ['in', ['get', 'kind'], ['literal', ['residential', 'commercial', 'industrial', 'retail', 'allotments', 'cemetery']]]
+        ? [
+            'in',
+            ['get', 'kind'],
+            [
+              'literal',
+              [
+                'residential',
+                'commercial',
+                'industrial',
+                'retail',
+                'allotments',
+                'cemetery',
+                'education',
+                'schoolyard',
+                'religious',
+                'garages',
+                'brownfield',
+                'construction',
+                'sports_centre',
+                'stadium',
+              ],
+            ],
+          ]
         : ['in', ['get', 'class'], ['literal', ['residential', 'commercial', 'industrial', 'retail', 'suburb']]],
       minzoom: 10.5,
       paint: {
@@ -374,7 +396,24 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
             filter: [
               'in',
               ['get', 'kind'],
-              ['literal', ['park', 'nature_reserve', 'national_park', 'garden', 'golf_course', 'recreation_ground', 'pitch']],
+              [
+                'literal',
+                [
+                  'park',
+                  'nature_reserve',
+                  'national_park',
+                  'garden',
+                  'golf_course',
+                  'recreation_ground',
+                  'pitch',
+                  'playground',
+                  'village_green',
+                  'common',
+                  'greenfield',
+                  'flowerbed',
+                  'miniature_golf',
+                ],
+              ],
             ] as maplibregl.FilterSpecification,
           }
         : {}),
@@ -389,7 +428,11 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       source: 'achour_vec',
       'source-layer': useLibrescoot ? 'land' : useProtomaps ? 'landuse' : 'landcover',
       filter: useLibrescoot || useProtomaps
-        ? ['in', ['get', 'kind'], ['literal', ['forest', 'wood', 'grass', 'meadow', 'farmland', 'scrub', 'heath', 'wetland']]]
+        ? [
+            'in',
+            ['get', 'kind'],
+            ['literal', ['forest', 'wood', 'grass', 'grassland', 'meadow', 'farmland', 'scrub', 'heath', 'wetland', 'orchard', 'shrubbery']],
+          ]
         : ['in', ['get', 'class'], ['literal', ['wood', 'forest', 'grass']]],
       paint: {
         'fill-color': isNight ? '#174032' : '#366f42',

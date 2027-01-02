@@ -989,6 +989,17 @@ export function getLocalPmtilesSummary(): LocalPmtilesSummary {
   };
 }
 
+export function hasLocalAerialCoverAt(lat: number, lon: number): boolean {
+  for (const entry of localPmtilesRegistry.values()) {
+    if (entry.rasterKind !== 'aerial') continue;
+    const [west, south, east, north] = entry.bounds;
+    if (lon >= west && lon <= east && lat >= south && lat <= north) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function subscribeLocalPmtilesChange(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -1298,39 +1309,9 @@ export function registerMapProtocols(): void {
     }
   );
 
-  // Generates a theme-matching fallback raster tile when exact and ancestor tiles are missing
-  const generateFallbackColorTile = async (kind: 'aerial' | 'dem'): Promise<ArrayBuffer> => {
-    const outSize = 256;
-    const mimeType = kind === 'aerial' ? 'image/jpeg' : 'image/png';
-    const bgColor = '#ebe8e1';
-    try {
-      if (typeof OffscreenCanvas !== 'undefined') {
-        const canvas = new OffscreenCanvas(outSize, outSize);
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.fillStyle = bgColor;
-          ctx.fillRect(0, 0, outSize, outSize);
-          const blob = await canvas.convertToBlob({ type: mimeType, quality: 0.85 });
-          return await blob.arrayBuffer();
-        }
-      }
-      if (typeof document !== 'undefined') {
-        const canvas = document.createElement('canvas');
-        canvas.width = outSize;
-        canvas.height = outSize;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.fillStyle = bgColor;
-          ctx.fillRect(0, 0, outSize, outSize);
-          const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mimeType, 0.85));
-          if (blob) return await blob.arrayBuffer();
-        }
-      }
-    } catch {
-      // Ignore canvas errors
-    }
-    return new ArrayBuffer(0);
-  };
+  // Note: missing aerial & DEM tiles intentionally fall through to HTTP 404 so
+  // missing aerial imagery remains transparent (revealing Achour vector parks/woods/landuse)
+  // and missing DEM tiles do not inject spurious elevation spikes.
 
   // Upscale exact sub-quadrant from a locally cached/offline ancestor raster tile
   // so zooming in during navigation (e.g. Start auto-zoom 17.6–18.0) keeps photorealistic
@@ -1535,13 +1516,7 @@ export function registerMapProtocols(): void {
         }
       }
 
-      // 6. Fallback theme-matching raster tile instead of 404/white void
-      const fallbackTile = await generateFallbackColorTile(kind);
-      if (fallbackTile && fallbackTile.byteLength > 0) {
-        memCache.set(memKey, fallbackTile);
-        return { data: fallbackTile.slice(0) };
-      }
-
+      // 6. Signal 404 cleanly so missing aerial tiles stay transparent over Achour vector landuse/parks
       throw makeNotFoundError(`Raster tile unavailable: ${kind}/${z}/${x}/${y}`, params.url);
     }
   );

@@ -1605,6 +1605,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
         const activeRoute = r.find((item) => item.id === sId) ?? r[0] ?? null;
         worldLayerRef.current?.updateState({
           carPosition: cp,
+          followCar: fc,
           carHeading: ch,
           vehicleIconId: vId,
           vehicleColor: vCol,
@@ -1664,6 +1665,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       map.on('moveend', () => {
         const c = map.getCenter();
         latestPropsRef.current.onViewportMoveEnd?.({ lat: c.lat, lon: c.lng });
+        map.triggerRepaint();
       });
 
       map.on('mousemove', (e: maplibregl.MapMouseEvent) => {
@@ -2000,6 +2002,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       const isDark = effectiveTheme === 'night' || mapPrefs.visualStyle === 'night-vision';
       layer.updateState({
         carPosition,
+        followCar,
         carHeading,
         vehicleIconId,
         vehicleColor,
@@ -2018,6 +2021,7 @@ export const MapViewport = forwardRef<MapViewportHandle, MapViewportProps>(
       });
     }, [
       carPosition,
+      followCar,
       carHeading,
       vehicleIconId,
       vehicleColor,

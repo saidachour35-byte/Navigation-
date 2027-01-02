@@ -1,4 +1,5 @@
 import * as maplibregl from 'maplibre-gl';
+import maplibreWorkerSource from 'maplibre-gl/dist/maplibre-gl-worker.mjs?raw';
 import { Compression, PMTiles, Protocol, RangeResponse, Source, TileType } from 'pmtiles';
 import {
   StoredPmtilesFile,
@@ -1084,19 +1085,42 @@ export function ensureLocalPmtilesHydrated(): Promise<void> {
  * 3) `achour-raster://` protocol that serves aerial orthophotos & Terrarium DEM tiles
  *    from imported raster PMTiles archives or IndexedDB `raster_tiles`.
  */
+let cachedMaplibreWorkerUrl: string | null = null;
+
+function resolveMaplibreWorkerUrl(): string {
+  if (cachedMaplibreWorkerUrl) return cachedMaplibreWorkerUrl;
+  if (
+    typeof Blob !== 'undefined' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function' &&
+    typeof maplibreWorkerSource === 'string' &&
+    maplibreWorkerSource.length > 0
+  ) {
+    const cleanSource = maplibreWorkerSource
+      .replace(/\/\/#\s*sourceMappingURL=.*$/gm, '')
+      .replace(/export\s*\{\s*[A-Za-z0-9_$]+\s+as\s+default\s*\}\s*;?\s*$/m, '')
+      .trim();
+    const blob = new Blob([cleanSource], { type: 'text/javascript' });
+    cachedMaplibreWorkerUrl = URL.createObjectURL(blob);
+    return cachedMaplibreWorkerUrl;
+  }
+  const base = typeof window !== 'undefined' ? window.location.origin : '';
+  cachedMaplibreWorkerUrl =
+    base && base !== 'null'
+      ? `${base}/maplibre-gl-worker.js`
+      : './maplibre-gl-worker.js';
+  return cachedMaplibreWorkerUrl;
+}
+
 export function registerMapProtocols(): void {
   if (initialized) return;
   initialized = true;
 
-  // Point MapLibre GL v6 to the self-contained module worker served from /public
-  // so Vite's .vite/deps pre-bundling never breaks the relative worker URL.
+  // Serve MapLibre GL v6's self-contained worker from an in-memory Blob URL so
+  // authenticated preview proxies, iframes, Vite dev pre-bundling, and offline
+  // Capacitor WebViews never fail to fetch the worker script.
   if (typeof window !== 'undefined') {
-    const base = window.location.origin;
-    const workerUrl =
-      base && base !== 'null'
-        ? `${base}/maplibre-gl-worker.js`
-        : './maplibre-gl-worker.js';
-    maplibregl.setWorkerUrl(workerUrl);
+    maplibregl.setWorkerUrl(resolveMaplibreWorkerUrl());
   }
 
   const pmtilesProtocol = new Protocol();

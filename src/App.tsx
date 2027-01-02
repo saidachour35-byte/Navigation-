@@ -33,6 +33,16 @@ import { resolveQualityTier, useSettings } from './hooks/useSettings';
 import { MapViewport, MapViewportHandle } from './components/MapViewport';
 import { SearchDrawer } from './components/SearchDrawer';
 import { RegionsDrawer } from './components/RegionsDrawer';
+import { LibrescootMapsSection } from './components/LibrescootMapsSection';
+import {
+  LibrescootLiveRegion,
+  fetchLibrescootCatalog,
+} from './engines/storage/librescootCatalog';
+import {
+  checkLibrescootUpdates,
+  deleteLibrescootRegion,
+  downloadAndInstallLibrescootRegion,
+} from './engines/storage/librescootClient';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { RouteStepsDrawer } from './components/RouteStepsDrawer';
 import { HighwaySignBanner } from './components/HighwaySignBanner';
@@ -185,6 +195,14 @@ export default function App() {
   >(new Map());
   const serverDownloadAbortRef = useRef<Map<string, AbortController>>(new Map());
   const serverPackagesHydratedRef = useRef(false);
+  const librescootAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const [librescootRegions, setLibrescootRegions] = useState<LibrescootLiveRegion[]>([]);
+  const [librescootReleaseTag, setLibrescootReleaseTag] = useState<string | null>(null);
+  const [librescootLoading, setLibrescootLoading] = useState(false);
+  const [librescootError, setLibrescootError] = useState<string | null>(null);
+  const [librescootUpdatesMap, setLibrescootUpdatesMap] = useState<
+    Record<string, { availableTag: string; availableDate: string; fileSizeBytes: number | null }>
+  >({});
 
   // Search selection & routing state
   const [selectedPlace, setSelectedPlace] = useState<PlaceResult | null>(null);
@@ -452,6 +470,144 @@ export default function App() {
   useEffect(() => {
     void refreshRegions();
   }, [refreshRegions]);
+
+  const refreshLibrescootCatalog = useCallback(async () => {
+    setLibrescootLoading(true);
+    setLibrescootError(null);
+    try {
+      const cat = await fetchLibrescootCatalog();
+      setLibrescootRegions(cat.regions);
+      setLibrescootReleaseTag(cat.releaseTag);
+      const { updatesByRegionId } = await checkLibrescootUpdates(installedRegions).catch(() => ({
+        catalogRegions: cat.regions,
+        updatesByRegionId: {},
+      }));
+      setLibrescootUpdatesMap(updatesByRegionId);
+    } catch (err) {
+      setLibrescootError(err instanceof Error ? err.message : 'Failed to load Librescoot catalog');
+    } finally {
+      setLibrescootLoading(false);
+    }
+  }, [installedRegions]);
+
+  useEffect(() => {
+    if (drawer === 'regions' && librescootRegions.length === 0 && !librescootLoading) {
+      void refreshLibrescootCatalog();
+    }
+  }, [drawer, librescootRegions.length, librescootLoading, refreshLibrescootCatalog]);
+
+  const handleStartLibrescootDownload = useCallback(
+    async (region: LibrescootLiveRegion, isUpdate = false) => {
+      const prevCtrl = librescootAbortRef.current.get(region.id);
+      if (prevCtrl) prevCtrl.abort();
+      const ctrl = new AbortController();
+      librescootAbortRef.current.set(region.id, ctrl);
+
+      setProgressMap((prev) => ({
+        ...prev,
+        [region.id]: {
+          regionId: region.id,
+          status: 'downloading',
+          phase: 'tiles',
+          progress: 1,
+          downloadedBytes: 0,
+          totalEstimateBytes: region.fileSizeBytes ?? 0,
+          tileDone: 0,
+          tileTotal: 0,
+          isUpdate,
+          activeEndpoint: 'downloads.librescoot.org',
+        },
+      }));
+
+      try {
+        await downloadAndInstallLibrescootRegion({
+          region,
+          lang: settings.language,
+          signal: ctrl.signal,
+          isUpdate,
+          onProgress: (p) => {
+            setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
+          },
+        });
+        setProgressMap((prev) => {
+          const next = { ...prev };
+          delete next[region.id];
+          return next;
+        });
+        setLibrescootUpdatesMap((prev) => {
+          const next = { ...prev };
+          delete next[region.id];
+          return next;
+        });
+        await refreshRegions();
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setProgressMap((prev) => {
+            const cur = prev[region.id];
+            if (!cur) return prev;
+            return { ...prev, [region.id]: { ...cur, status: 'paused' } };
+          });
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        setProgressMap((prev) => ({
+          ...prev,
+          [region.id]: {
+            regionId: region.id,
+            status: 'error',
+            phase: 'tiles',
+            progress: prev[region.id]?.progress ?? 0,
+            downloadedBytes: prev[region.id]?.downloadedBytes ?? 0,
+            totalEstimateBytes: region.fileSizeBytes ?? 0,
+            tileDone: 0,
+            tileTotal: 0,
+            error: msg,
+          },
+        }));
+      } finally {
+        if (librescootAbortRef.current.get(region.id) === ctrl) {
+          librescootAbortRef.current.delete(region.id);
+        }
+      }
+    },
+    [refreshRegions, settings.language]
+  );
+
+  const handlePauseLibrescootDownload = useCallback((regionId: string) => {
+    const ctrl = librescootAbortRef.current.get(regionId);
+    if (ctrl) {
+      ctrl.abort();
+      librescootAbortRef.current.delete(regionId);
+    }
+    setProgressMap((prev) => {
+      const cur = prev[regionId];
+      if (!cur) return prev;
+      return { ...prev, [regionId]: { ...cur, status: 'paused' } };
+    });
+  }, []);
+
+  const handleDeleteLibrescootRegion = useCallback(
+    async (regionId: string, assetName?: string | null) => {
+      const ctrl = librescootAbortRef.current.get(regionId);
+      if (ctrl) {
+        ctrl.abort();
+        librescootAbortRef.current.delete(regionId);
+      }
+      await deleteLibrescootRegion(regionId, assetName);
+      setProgressMap((prev) => {
+        const next = { ...prev };
+        delete next[regionId];
+        return next;
+      });
+      setLibrescootUpdatesMap((prev) => {
+        const next = { ...prev };
+        delete next[regionId];
+        return next;
+      });
+      await refreshRegions();
+    },
+    [refreshRegions]
+  );
 
   // Transient offline toast notification state (shows for ~2 seconds then auto-hides)
   const [offlineToastVisible, setOfflineToastVisible] = useState(false);
@@ -3229,6 +3385,25 @@ export default function App() {
         onFlyToRegion={handleFlyToRegion}
         onDownloadVisibleArea={handleDownloadVisibleArea}
         onImportPmtiles={handleImportPmtiles}
+        librescootSection={
+          <LibrescootMapsSection
+            lang={settings.language}
+            isOnline={isOnline}
+            regions={librescootRegions}
+            releaseTag={librescootReleaseTag}
+            loading={librescootLoading}
+            error={librescootError}
+            installed={installedRegions}
+            progressMap={progressMap}
+            updatesMap={librescootUpdatesMap}
+            onRefreshCatalog={() => void refreshLibrescootCatalog()}
+            onStartDownload={(region, isUpdate) => void handleStartLibrescootDownload(region, isUpdate)}
+            onPauseDownload={handlePauseLibrescootDownload}
+            onResumeDownload={(region) => void handleStartLibrescootDownload(region, false)}
+            onDeleteRegion={(rid, assetName) => void handleDeleteLibrescootRegion(rid, assetName)}
+            onFlyToRegion={handleFlyToRegion}
+          />
+        }
       />
 
       <SettingsDrawer

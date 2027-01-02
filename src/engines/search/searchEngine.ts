@@ -8,6 +8,7 @@ import { tileXYToLonLat } from '../storage/mvtExtractor';
 import { getSavedPlaces } from '../storage/savedPlacesStore';
 import { getLocalDecodedVectorTile, getLocalPmtilesSummary } from '../storage/tileProtocol';
 import { searchLocalSqlite } from '../storage/localSqliteClient';
+import { searchLocalMbtilesAddresses } from '../storage/localMbtilesClient';
 
 export interface SearchOptions {
   query: string;
@@ -1129,9 +1130,9 @@ export async function searchPlaces(
   signal?: AbortSignal
 ): Promise<SearchResponse> {
   const pmSummary = getLocalPmtilesSummary();
-  const pmtilesHasHouseNumberLayerMeta = pmSummary.archives.some((a) =>
-    a.vectorLayers.includes('housenumber')
-  );
+  const pmtilesHasHouseNumberLayerMeta =
+    pmSummary.vectorSchema === 'librescoot' ||
+    pmSummary.archives.some((a) => a.vectorLayers.includes('housenumber') || a.vectorLayers.includes('addresses'));
   const parsedAddress = parseStreetAndHouseNumber(options.query);
   const queryHasHouseNumber = Boolean(parsedAddress.houseNumber) || queryRequestsHouseNumber(options.query);
 
@@ -1172,7 +1173,7 @@ export async function searchPlaces(
       ? rawLocal.filter((p) => activeRegionIds.has(p.regionId))
       : rawLocal;
 
-  const [offlineIndexResults, localSqliteResp] = await Promise.all([
+  const [offlineIndexResults, localSqliteResp, localMbtilesResp] = await Promise.all([
     searchOfflinePlaces(options, allLocal),
     searchLocalSqlite({
       query: options.query,
@@ -1181,9 +1182,18 @@ export async function searchPlaces(
       limit: options.limit ?? 20,
       activeRegionIds: activeRegionIds.size > 0 ? Array.from(activeRegionIds) : undefined,
     }),
+    !options.category || options.category === 'all'
+      ? searchLocalMbtilesAddresses({
+          query: options.query,
+          near: options.near,
+          limit: options.limit ?? 20,
+        })
+      : Promise.resolve({ results: [] as PlaceResult[], dbCount: 0, streetsTotal: 0, placesTotal: 0 }),
   ]);
   const localHouseNumbersCount =
-    allLocal.reduce((n, p) => n + (p.houseNumber ? 1 : 0), 0) + localSqliteResp.houseNumbersTotal;
+    allLocal.reduce((n, p) => n + (p.houseNumber ? 1 : 0), 0) +
+    localSqliteResp.houseNumbersTotal +
+    localMbtilesResp.streetsTotal;
 
   // Only skip online when explicitly instructed via offlineOnly: true
   const explicitOfflineOnly = options.offlineOnly === true;
@@ -1286,8 +1296,16 @@ export async function searchPlaces(
   const pmtilesHasHouseNumberLayer =
     pmtilesHasHouseNumberLayerMeta || onDemand.tileHasHouseNumberLayer;
 
-  // Combine offline sources: local SQLite DB (full addresses/POIs/places) + on-demand PMTiles + IndexedDB places + saved places
-  const combinedOffline: PlaceResult[] = [...localSqliteResp.results];
+  // Combine offline sources: local Librescoot MBTiles (places/streets/postcodes + z14 housenumbers) + local SQLite DB + on-demand PMTiles + IndexedDB places
+  const combinedOffline: PlaceResult[] = [...localMbtilesResp.results];
+  for (const sqItem of localSqliteResp.results) {
+    const duplicate = combinedOffline.some(
+      (ex) =>
+        ex.name.toLowerCase() === sqItem.name.toLowerCase() &&
+        haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: sqItem.lat, lon: sqItem.lon }) < 80
+    );
+    if (!duplicate) combinedOffline.push(sqItem);
+  }
   for (const pmItem of onDemand.results) {
     const duplicate = combinedOffline.some(
       (ex) =>

@@ -23,6 +23,17 @@ import {
   computeSqliteRoute,
   verifyRouterConstraintsOnSqlite,
 } from './server/offlinePipeline/sqliteRouter.ts';
+import zlib from 'node:zlib';
+import { Readable } from 'node:stream';
+import {
+  getLibrescootCatalog,
+  isAllowedLibrescootRedirectUrl,
+  readServerMbtilesMetadata,
+  readServerMbtilesTileRaw,
+  resolveLibrescootDownloadTarget,
+  resolveSafeMbtilesPath,
+  searchServerLibrescootMbtiles,
+} from './server/librescoot/librescootService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -852,6 +863,203 @@ app.get('/api/offline/packages/:regionId/download/:kind', (req, res) => {
       }
     }
   );
+});
+
+// ============================================================================
+// Librescoot OSM Tiles (.mbtiles) Catalog, Resumable Range Proxy & Local APIs
+// ============================================================================
+app.get('/api/librescoot/catalog', async (req, res) => {
+  try {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const catalog = await getLibrescootCatalog(forceRefresh);
+    res.json(catalog);
+  } catch (err) {
+    res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to fetch Librescoot catalog.',
+    });
+  }
+});
+
+app.get('/api/librescoot/proxy/:regionId', async (req, res) => {
+  const regionId = String(req.params.regionId || '').trim();
+  const target = await resolveLibrescootDownloadTarget(regionId).catch(() => null);
+  if (!target || !target.available || !target.assetName || !target.downloadUrl) {
+    res.status(404).json({ ok: false, error: 'Librescoot MBTiles asset unavailable for this region.' });
+    return;
+  }
+
+  if (target.sha256) {
+    res.setHeader('X-Librescoot-Sha256', target.sha256);
+  }
+  if (target.releaseTag) {
+    res.setHeader('X-Librescoot-Release', target.releaseTag);
+  }
+  if (target.fileSizeBytes) {
+    res.setHeader('X-Librescoot-Size', String(target.fileSizeBytes));
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  // 1. Serve instantaneously from server-cached `.mbtiles` if already present
+  const localPath = resolveSafeMbtilesPath(target.assetName);
+  if (localPath) {
+    res.setHeader('Content-Type', 'application/vnd.sqlite3');
+    res.setHeader('X-Librescoot-Source', 'server-cache');
+    res.sendFile(
+      localPath,
+      { acceptRanges: true, etag: true, lastModified: true, cacheControl: true, maxAge: 3600_000 },
+      (err) => {
+        if (err && !res.headersSent) {
+          res.status(500).json({ ok: false, error: 'Failed to stream cached MBTiles file.' });
+        }
+      }
+    );
+    return;
+  }
+
+  // 2. Otherwise stream with HTTP Range pass-through from official GitHub Release CDN
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+  const validRange = /^bytes=\d*-\d*$/i.test(rangeHeader) ? rangeHeader : '';
+
+  const abortCtrl = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) abortCtrl.abort();
+  };
+  req.on('close', onClose);
+
+  try {
+    let currentUrl = target.downloadUrl;
+    let upstream: Response | null = null;
+    for (let hops = 0; hops < 5; hops++) {
+      if (!isAllowedLibrescootRedirectUrl(currentUrl)) {
+        res.status(502).json({ ok: false, error: 'Blocked disallowed redirect target.' });
+        return;
+      }
+      const headers: Record<string, string> = {
+        'User-Agent': 'AchourNavigation/1.0',
+      };
+      if (validRange) headers.Range = validRange;
+      const resp = await fetch(currentUrl, {
+        headers,
+        redirect: 'manual',
+        signal: abortCtrl.signal,
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (!loc) {
+          res.status(502).json({ ok: false, error: 'Redirect missing Location header.' });
+          return;
+        }
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+      upstream = resp;
+      break;
+    }
+
+    if (!upstream || (!upstream.ok && upstream.status !== 206)) {
+      res.status(upstream?.status === 416 ? 416 : 502).json({
+        ok: false,
+        error: `Upstream Librescoot download failed with status ${upstream?.status ?? 'unknown'}.`,
+      });
+      return;
+    }
+
+    res.status(upstream.status);
+    res.setHeader('Content-Type', 'application/vnd.sqlite3');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('X-Librescoot-Source', 'github-release');
+    for (const h of ['content-length', 'content-range', 'etag', 'last-modified']) {
+      const val = upstream.headers.get(h);
+      if (val) res.setHeader(h, val);
+    }
+
+    if (!upstream.body) {
+      res.end();
+      return;
+    }
+    const nodeStream = Readable.fromWeb(upstream.body as unknown as import('node:stream/web').ReadableStream);
+    nodeStream.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
+    nodeStream.pipe(res);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Proxy download failed.',
+      });
+    }
+  } finally {
+    req.off('close', onClose);
+  }
+});
+
+app.get('/api/librescoot/local/:regionId/metadata', async (req, res) => {
+  const regionId = String(req.params.regionId || '').trim();
+  const target = await resolveLibrescootDownloadTarget(regionId).catch(() => null);
+  if (!target || !target.assetName) {
+    res.status(404).json({ ok: false, error: 'Region not found.' });
+    return;
+  }
+  const meta = readServerMbtilesMetadata(target.assetName);
+  if (!meta) {
+    res.status(404).json({ ok: false, error: 'MBTiles file is not cached on server.' });
+    return;
+  }
+  res.json({ ok: true, regionId, assetName: target.assetName, metadata: meta });
+});
+
+app.get('/api/librescoot/local/:regionId/tile/:z/:x/:y.pbf', async (req, res) => {
+  const regionId = String(req.params.regionId || '').trim();
+  const z = Number(req.params.z);
+  const x = Number(req.params.x);
+  const y = Number(req.params.y);
+  const target = await resolveLibrescootDownloadTarget(regionId).catch(() => null);
+  if (!target || !target.assetName) {
+    res.status(404).end();
+    return;
+  }
+  const raw = readServerMbtilesTileRaw(target.assetName, z, x, y);
+  if (!raw || raw.byteLength === 0) {
+    res.status(404).end();
+    return;
+  }
+  try {
+    const isGzip = raw.byteLength >= 2 && raw[0] === 0x1f && raw[1] === 0x8b;
+    const out = isGzip ? zlib.gunzipSync(raw) : Buffer.from(raw);
+    res.setHeader('Content-Type', 'application/x-protobuf');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(out);
+  } catch {
+    res.status(500).end();
+  }
+});
+
+app.get('/api/librescoot/local/:regionId/search', async (req, res) => {
+  const regionId = String(req.params.regionId || '').trim();
+  const q = String(req.query.q || '').trim();
+  if (!q || q.length > 120) {
+    res.status(400).json({ ok: false, error: 'Query parameter q must be 1..120 characters.' });
+    return;
+  }
+  const rawLimit = Number(req.query.limit ?? 15);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 15;
+  const target = await resolveLibrescootDownloadTarget(regionId).catch(() => null);
+  if (!target || !target.assetName || !resolveSafeMbtilesPath(target.assetName)) {
+    res.status(404).json({ ok: false, error: 'MBTiles file is not cached on server.' });
+    return;
+  }
+  try {
+    const results = searchServerLibrescootMbtiles(target.assetName, q, limit);
+    res.json({ ok: true, regionId, query: q, count: results.length, results });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Server MBTiles search failed.',
+    });
+  }
 });
 
 async function startServer() {

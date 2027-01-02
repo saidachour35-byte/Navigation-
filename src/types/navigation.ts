@@ -330,10 +330,10 @@ export interface DownloadedRegionRecord {
   verificationReport?: VerificationReport;
   storageTarget?: StorageTarget;
   aerialSourceName?: string;
-  sourceType: 'osm-bundle' | 'custom-area' | 'pmtiles-file';
+  sourceType: 'osm-bundle' | 'custom-area' | 'pmtiles-file' | 'librescoot-mbtiles';
   /** Metadata extracted from imported PMTiles archives (persisted across restarts) */
   pmtilesTileType?: 'mvt' | 'mlt' | 'png' | 'jpeg' | 'webp' | 'avif' | 'unknown';
-  pmtilesSchema?: 'openmaptiles' | 'protomaps' | 'unknown';
+  pmtilesSchema?: 'openmaptiles' | 'protomaps' | 'librescoot' | 'unknown';
   pmtilesZoomRange?: [number, number];
   pmtilesLayers?: string[];
   /** Explicit active source & replacement tracking (so imported PMTiles cleanly supersedes partial bundles) */
@@ -349,7 +349,7 @@ export interface DownloadedRegionRecord {
   searchIndexedTiles?: number;
   housenumberCount?: number;
   /** Phase 1 extraction mode & coverage honesty flags */
-  extractionMode?: 'regional-pmtiles' | 'osm-pbf-backend' | 'browser-tile-preview';
+  extractionMode?: 'regional-pmtiles' | 'osm-pbf-backend' | 'browser-tile-preview' | 'librescoot-mbtiles';
   coverageComplete?: boolean;
 }
 

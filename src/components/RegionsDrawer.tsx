@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -67,6 +67,7 @@ interface RegionsDrawerProps {
   onFlyToRegion: (bbox: BBox) => void;
   onDownloadVisibleArea: () => void;
   onImportPmtiles: (file: File) => void;
+  librescootSection?: ReactNode;
 }
 
 function getUnknownSizeLabel(lang: SupportedLanguage): string {
@@ -411,6 +412,7 @@ export function RegionsDrawer({
   onFlyToRegion,
   onDownloadVisibleArea,
   onImportPmtiles,
+  librescootSection,
 }: RegionsDrawerProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [folderStatus, setFolderStatus] = useState<string | null>(null);
@@ -514,6 +516,7 @@ export function RegionsDrawer({
         </div>
 
         <div className="flex-1 overflow-y-auto panel-scroll px-5 py-4 space-y-6">
+          {librescootSection}
           {/* Storage Usage */}
           <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 p-4 border border-slate-200/80 dark:border-slate-700/70 space-y-3">
             <div className="flex items-center justify-between gap-2 text-sm">

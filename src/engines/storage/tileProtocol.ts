@@ -10,9 +10,14 @@ import {
 } from './offlineDb';
 import { BBox } from '../../types/navigation';
 import { lonLatToTile } from '../../utils/geo';
+import {
+  LocalMbtilesSummary,
+  getLocalMbtilesTile,
+  listLocalMbtilesDatabases,
+} from './localMbtilesClient';
 
 export type LocalPmtilesTileType = 'mvt' | 'mlt' | 'png' | 'jpeg' | 'webp' | 'avif' | 'unknown';
-export type LocalPmtilesSchema = 'openmaptiles' | 'protomaps' | 'unknown';
+export type LocalPmtilesSchema = 'openmaptiles' | 'protomaps' | 'librescoot' | 'unknown';
 export type LocalPmtilesCompression = 'unknown' | 'none' | 'gzip' | 'brotli' | 'zstd';
 
 export interface RegisteredLocalPmtiles {
@@ -149,6 +154,7 @@ let cachedDbHasDem = false;
 
 let explicitActiveVectorArchiveId: string | null = null;
 const localPmtilesRegistry = new Map<string, RegisteredLocalPmtiles>();
+const localMbtilesRegistry = new Map<string, LocalMbtilesSummary>();
 const listeners = new Set<() => void>();
 
 function notifyRegistryChange(): void {
@@ -864,6 +870,24 @@ export function getRegisteredLocalPmtiles(regionId: string): RegisteredLocalPmti
   return localPmtilesRegistry.get(regionId);
 }
 
+export function registerLocalMbtilesRegion(summary: LocalMbtilesSummary): void {
+  localMbtilesRegistry.set(summary.regionId, summary);
+  resetTileDiagnosticFlags();
+  notifyRegistryChange();
+}
+
+export function unregisterLocalMbtilesRegion(regionId: string): void {
+  const removed = localMbtilesRegistry.delete(regionId);
+  if (removed) {
+    resetTileDiagnosticFlags();
+    notifyRegistryChange();
+  }
+}
+
+export function getRegisteredLocalMbtilesRegions(): LocalMbtilesSummary[] {
+  return Array.from(localMbtilesRegistry.values());
+}
+
 /**
  * Reads and decompresses a single local vector tile (`.pbf`) directly from
  * imported PMTiles archives or cached IndexedDB `STORE_TILES` (strictly offline,
@@ -875,6 +899,14 @@ export async function getLocalDecodedVectorTile(
   y: number
 ): Promise<ArrayBuffer | null> {
   await ensureLocalPmtilesHydrated();
+  for (const mb of localMbtilesRegistry.values()) {
+    if (z < mb.minZoom || z > mb.maxZoom) continue;
+    if (!tileIntersectsBounds(z, x, y, mb.bounds)) continue;
+    const data = await getLocalMbtilesTile(mb.regionId, z, x, y);
+    if (data && data.byteLength > 0) {
+      return data;
+    }
+  }
   const archives = getSortedArchives();
   for (const entry of archives) {
     if (!isVectorTileType(entry.tileType)) continue;
@@ -901,6 +933,7 @@ export async function getLocalDecodedVectorTile(
 }
 
 export function getLocalPmtilesSummary(): LocalPmtilesSummary {
+  const mbtilesList = Array.from(localMbtilesRegistry.values());
   const archives = getSortedArchives();
   const vectorArchives = archives.filter((a) => isVectorTileType(a.tileType));
   const rasterAerial = archives.some((a) => a.rasterKind === 'aerial') || cachedDbHasAerial;
@@ -910,7 +943,11 @@ export function getLocalPmtilesSummary(): LocalPmtilesSummary {
   let maxZoom = 14;
   let vectorSchema: LocalPmtilesSchema = 'openmaptiles';
 
-  if (vectorArchives.length > 0) {
+  if (mbtilesList.length > 0) {
+    minZoom = Math.min(...mbtilesList.map((m) => m.minZoom));
+    maxZoom = Math.max(...mbtilesList.map((m) => m.maxZoom));
+    vectorSchema = 'librescoot';
+  } else if (vectorArchives.length > 0) {
     minZoom = Math.min(...vectorArchives.map((a) => a.minZoom));
     maxZoom = Math.max(...vectorArchives.map((a) => a.maxZoom));
     const primary = vectorArchives[0];
@@ -927,20 +964,21 @@ export function getLocalPmtilesSummary(): LocalPmtilesSummary {
     }
   }
 
+  const primaryMbtiles = mbtilesList[0] ?? null;
   const primaryVector = vectorArchives[0] ?? null;
   return {
     version: registryVersion,
-    count: archives.length,
-    hasVectorArchive: vectorArchives.length > 0,
+    count: archives.length + mbtilesList.length,
+    hasVectorArchive: mbtilesList.length > 0 || vectorArchives.length > 0,
     hasRasterAerial: rasterAerial,
     hasRasterDem: rasterDem,
     minZoom,
     maxZoom,
     vectorSchema,
-    primaryVectorArchiveId: primaryVector?.id ?? null,
-    primaryVectorArchiveName: primaryVector?.name ?? null,
+    primaryVectorArchiveId: primaryMbtiles?.regionId ?? primaryVector?.id ?? null,
+    primaryVectorArchiveName: primaryMbtiles?.fileName ?? primaryVector?.name ?? null,
     primaryVectorArchiveSizeBytes: primaryVector?.sizeBytes ?? 0,
-    primaryVectorArchivePersisted: Boolean(primaryVector?.persistedInIdb),
+    primaryVectorArchivePersisted: primaryMbtiles ? true : Boolean(primaryVector?.persistedInIdb),
     archives,
   };
 }
@@ -974,15 +1012,21 @@ export function ensureLocalPmtilesHydrated(): Promise<void> {
   if (hydrationPromise) return hydrationPromise;
   hydrationPromise = (async () => {
     try {
-      const [files, hasAerial, hasDem] = await Promise.all([
+      const [files, hasAerial, hasDem, mbtilesList] = await Promise.all([
         getAllPmtilesFiles(),
         hasAnyRasterTile('aerial'),
         hasAnyRasterTile('dem'),
+        listLocalMbtilesDatabases(true).catch(() => [] as LocalMbtilesSummary[]),
       ]);
       cachedDbHasAerial = hasAerial;
       cachedDbHasDem = hasDem;
 
       let loadedAny = false;
+      for (const mb of mbtilesList) {
+        if (!mb?.regionId || localMbtilesRegistry.has(mb.regionId)) continue;
+        localMbtilesRegistry.set(mb.regionId, mb);
+        loadedAny = true;
+      }
       for (const file of files) {
         if (!file?.id || !file?.blob || localPmtilesRegistry.has(file.id)) continue;
         try {
@@ -1084,6 +1128,23 @@ export function registerMapProtocols(): void {
       await ensureLocalPmtilesHydrated();
       if (signal?.aborted) throw makeAbortError();
 
+      // 0. Serve FIRST from installed local Librescoot MBTiles archives (OPFS SAHPool)
+      for (const mb of localMbtilesRegistry.values()) {
+        if (z < mb.minZoom || z > mb.maxZoom) continue;
+        if (!tileIntersectsBounds(z, x, y, mb.bounds)) continue;
+        try {
+          const data = await getLocalMbtilesTile(mb.regionId, z, x, y);
+          if (signal?.aborted) throw makeAbortError();
+          if (data && data.byteLength > 0) {
+            return { data: data.slice(0) };
+          }
+        } catch (err) {
+          if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            throw makeAbortError();
+          }
+        }
+      }
+
       // 1. Serve from imported local vector PMTiles archives (newest first)
       const archives = getSortedArchives();
       const missReasons: string[] = [];
@@ -1138,7 +1199,10 @@ export function registerMapProtocols(): void {
             z <= entry.maxZoom &&
             tileIntersectsBounds(z, x, y, entry.bounds)
         );
-      if (!coveredByActivePmtiles) {
+      const coveredByLocalMbtiles = Array.from(localMbtilesRegistry.values()).some(
+        (mb) => z >= mb.minZoom && z <= mb.maxZoom && tileIntersectsBounds(z, x, y, mb.bounds)
+      );
+      if (!coveredByActivePmtiles && !coveredByLocalMbtiles) {
         try {
           const cached = await getVectorTile(z, x, y);
           if (signal?.aborted) throw makeAbortError();

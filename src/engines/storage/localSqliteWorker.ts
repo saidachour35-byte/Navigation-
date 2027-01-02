@@ -1629,9 +1629,7 @@ async function computeLocalRoutes(req: LocalSqliteRouteRequest): Promise<RouteOp
       }
       pairs.sort((a, b) => a.snapSum - b.snapSum);
 
-      let pairAttempts = 0;
       for (const pair of pairs) {
-        if (pairAttempts++ >= 6) break;
         const candidateRes = runStateAStar({
           graph,
           startNodeId: pair.s.nodeId,

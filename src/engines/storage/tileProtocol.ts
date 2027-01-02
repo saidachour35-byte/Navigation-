@@ -487,6 +487,9 @@ function isRasterTileType(t: LocalPmtilesTileType): boolean {
 function detectVectorSchema(layers: string[]): LocalPmtilesSchema {
   if (layers.length === 0) return 'unknown';
   const set = new Set(layers);
+  if (set.has('streets') || set.has('street_labels')) {
+    return 'librescoot';
+  }
   if (
     set.has('transportation') ||
     set.has('transportation_name') ||
@@ -1536,15 +1539,27 @@ export function registerMapProtocols(): void {
       if (!match) {
         throw makeNotFoundError('Invalid glyph URL', params.url);
       }
-      const [, fontstack, range] = match;
-      const memKey = `${fontstack}/${range}`;
+      const [, rawFontstack, range] = match;
+      let canonicalFontstack = rawFontstack;
+      try {
+        canonicalFontstack = rawFontstack
+          .split(',')
+          .map((part) => encodeURIComponent(decodeURIComponent(part.trim())))
+          .join(',');
+      } catch {
+        canonicalFontstack = rawFontstack;
+      }
+      const memKey = `${canonicalFontstack}/${range}`;
+      const legacyKey = `${rawFontstack}/${range}`;
 
-      const memHit = memGlyphCache.get(memKey);
+      const memHit = memGlyphCache.get(memKey) ?? (legacyKey !== memKey ? memGlyphCache.get(legacyKey) : undefined);
       if (memHit && memHit.byteLength > 0) {
         return { data: memHit.slice(0) };
       }
 
-      const idbHit = await getGlyphBytes(memKey);
+      const idbHit =
+        (await getGlyphBytes(memKey)) ??
+        (legacyKey !== memKey ? await getGlyphBytes(legacyKey) : null);
       if (signal?.aborted) throw makeAbortError();
       if (idbHit && idbHit.byteLength > 0) {
         memGlyphCache.set(memKey, idbHit);
@@ -1553,11 +1568,12 @@ export function registerMapProtocols(): void {
 
       if (canAttemptNetwork()) {
         const upstreamUrl = OPENFREEMAP_FONTS_TEMPLATE
-          .replace('{fontstack}', fontstack)
+          .replace('{fontstack}', canonicalFontstack)
           .replace('{range}', range);
         try {
           const res = await fetchWithTimeout(upstreamUrl, META_FETCH_TIMEOUT_MS, signal);
-          if (res.ok) {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (res.ok && !ct.includes('text/html')) {
             const buf = await res.arrayBuffer();
             if (signal?.aborted) throw makeAbortError();
             if (buf.byteLength > 0) {
@@ -1716,24 +1732,47 @@ export function buildOfflineVectorStyle(theme: 'day' | 'night', show3DBuildings:
     });
   }
 
-  layers.push({
-    id: 'place-labels-offline',
-    type: 'symbol',
-    source: 'offline_osm',
-    'source-layer': 'place',
-    layout: {
-      'text-field': ['coalesce', ['get', 'name:latin'], ['get', 'name']],
-      'text-size': ['interpolate', ['linear'], ['zoom'], 6, 11, 14, 15],
+  layers.push(
+    {
+      id: 'road-labels-offline',
+      type: 'symbol',
+      source: 'offline_osm',
+      'source-layer': 'transportation_name',
+      minzoom: 12,
+      layout: {
+        'symbol-placement': 'line',
+        'symbol-spacing': 220,
+        'text-font': ['Noto Sans Regular'],
+        'text-field': ['coalesce', ['get', 'name:latin'], ['get', 'name']],
+        'text-size': ['interpolate', ['linear'], ['zoom'], 12, 10.5, 16, 13],
+      },
+      paint: {
+        'text-color': labelColor,
+        'text-halo-color': labelHalo,
+        'text-halo-width': 1.8,
+      },
     },
-    paint: {
-      'text-color': labelColor,
-      'text-halo-color': labelHalo,
-      'text-halo-width': 1.5,
-    },
-  });
+    {
+      id: 'place-labels-offline',
+      type: 'symbol',
+      source: 'offline_osm',
+      'source-layer': 'place',
+      layout: {
+        'text-font': ['Noto Sans Regular'],
+        'text-field': ['coalesce', ['get', 'name:latin'], ['get', 'name']],
+        'text-size': ['interpolate', ['linear'], ['zoom'], 6, 11, 14, 15],
+      },
+      paint: {
+        'text-color': labelColor,
+        'text-halo-color': labelHalo,
+        'text-halo-width': 1.5,
+      },
+    }
+  );
 
   return {
     version: 8,
+    glyphs: 'achour-glyphs://{fontstack}/{range}.pbf',
     sources: {
       offline_osm: {
         type: 'vector',

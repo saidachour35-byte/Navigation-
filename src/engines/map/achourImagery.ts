@@ -687,6 +687,102 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
     }
   );
 
+  // Seamless OpenMapTiles fallback layers when Librescoot schema is active so panning outside
+  // an installed MBTiles region (or mixing PMTiles/OpenFreeMap tiles) never drops roads/water.
+  // Layer names between Librescoot (`streets`, `water_polygons`, `street_labels`) and OpenMapTiles
+  // (`transportation`, `water`, `transportation_name`, `place`) are disjoint — zero duplicate rendering.
+  if (useLibrescoot) {
+    layers.push(
+      {
+        id: 'achour-water-fill-omt',
+        type: 'fill',
+        source: 'achour_vec',
+        'source-layer': 'water',
+        paint: {
+          'fill-color': isNight ? '#0e2842' : '#1b4f6e',
+          'fill-opacity': isHybrid ? 0.68 : isNight ? 0.58 : 0.52,
+        },
+      },
+      {
+        id: 'achour-waterway-line-omt',
+        type: 'line',
+        source: 'achour_vec',
+        'source-layer': 'waterway',
+        minzoom: 10,
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-color': isNight ? '#103152' : '#1d5373',
+          'line-width': [
+            'interpolate',
+            ['linear'],
+            ['zoom'],
+            10,
+            ['match', ['get', 'class'], 'river', 1.8, 'canal', 1.2, 0.7],
+            15,
+            ['match', ['get', 'class'], 'river', 6.0, 'canal', 3.8, 1.8],
+            19,
+            ['match', ['get', 'class'], 'river', 11.5, 'canal', 7.0, 3.2],
+          ],
+          'line-opacity': isHybrid ? 0.64 : isNight ? 0.56 : 0.48,
+        },
+      },
+      {
+        id: 'achour-road-minor-omt',
+        type: 'line',
+        source: 'achour_vec',
+        'source-layer': 'transportation',
+        filter: [
+          'all',
+          ['!=', ['get', 'brunnel'], 'tunnel'],
+          ['in', ['get', 'class'], ['literal', ['minor', 'service', 'track', 'street', 'residential', 'living_street', 'pedestrian']]],
+        ],
+        minzoom: 11.5,
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-color': roadMinorCore,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11.5, 0.8, 13, 1.2, 16, 5.2, 18, 11, 19.6, 16],
+          'line-opacity': roadOpacity * 0.86,
+        },
+      },
+      {
+        id: 'achour-road-major-omt',
+        type: 'line',
+        source: 'achour_vec',
+        'source-layer': 'transportation',
+        filter: [
+          'all',
+          ['!=', ['get', 'brunnel'], 'tunnel'],
+          ['in', ['get', 'class'], ['literal', ['primary', 'primary_link', 'secondary', 'secondary_link', 'tertiary', 'tertiary_link', 'trunk', 'trunk_link']]],
+        ],
+        minzoom: 9,
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-color': roadMajorCore,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 9, 1.5, 14, 5.5, 16, 10.5, 18, 20, 19.6, 28],
+          'line-opacity': roadOpacity,
+        },
+      },
+      {
+        id: 'achour-motorway-core-omt',
+        type: 'line',
+        source: 'achour_vec',
+        'source-layer': 'transportation',
+        filter: [
+          'all',
+          ['!=', ['get', 'brunnel'], 'tunnel'],
+          ['in', ['get', 'class'], ['literal', ['motorway', 'motorway_link']]],
+        ],
+        minzoom: 5,
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-color': motorwayCore,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1.2, 12, 4.4, 16, 13, 18, 25],
+          'line-opacity': isHybrid ? 0.96 : 0.94,
+        },
+      }
+    );
+  }
+
   // Crisp architectural building footprints + height-graded 3D extrusions (ALWAYS visible, never fades to 0!)
   const buildingSourceLayer = useLibrescoot || useProtomaps ? 'buildings' : 'building';
   const buildingHeightExpr: maplibregl.ExpressionSpecification = useLibrescoot || useProtomaps
@@ -763,32 +859,87 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
     });
   }
 
-  // Crisp street, motorway ref & city labels (real OSM names) with unified glyphs & strong halos
+  // Crisp street, motorway ref & city labels (real OSM names) with unified glyphs & strong halos.
+  // CRITICAL MapLibre GL Rule: Symbol collision placement executes in REVERSE `layers` order (top-most
+  // layer in `layers[]` places FIRST). Therefore `achour-ls-suburb-labels`, `achour-housenumbers`,
+  // and `achour-vec-pois-layer` MUST sit BELOW `achour-road-labels`, `achour-motorway-shields`, and
+  // `achour-place-labels` so dense address/postcode points never collide out street names!
   const poiSourceLayer = useProtomaps ? 'pois' : 'poi';
   const poiClassExpr: maplibregl.ExpressionSpecification = ['get', useProtomaps ? 'kind' : 'class'];
   const placeSourceLayer = useProtomaps ? 'places' : 'place';
   const placeClassExpr: maplibregl.ExpressionSpecification = ['get', useProtomaps ? 'kind' : 'class'];
+  const roadLabelSortKey: maplibregl.ExpressionSpecification = [
+    'match',
+    ['get', useLibrescoot || useProtomaps ? 'kind' : 'class'],
+    'motorway',
+    1,
+    'trunk',
+    1,
+    'highway',
+    1,
+    'primary',
+    2,
+    'major_road',
+    2,
+    'secondary',
+    2,
+    'tertiary',
+    3,
+    'residential',
+    4,
+    'minor',
+    4,
+    'minor_road',
+    4,
+    'street',
+    4,
+    'living_street',
+    4,
+    'unclassified',
+    4,
+    'service',
+    6,
+    'pedestrian',
+    6,
+    8,
+  ];
 
-  layers.push({
-    id: 'achour-road-labels',
-    type: 'symbol',
-    source: 'achour_vec',
-    'source-layer': roadNameSourceLayer,
-    minzoom: 12.5,
-    layout: {
-      'symbol-placement': 'line',
-      'text-font': ['Noto Sans Regular'],
-      'text-field': ['coalesce', ['get', 'name:latin'], ['get', 'name']],
-      'text-size': ['interpolate', ['linear'], ['zoom'], 12.5, 10.5, 16, 13, 19.6, 15],
-      'text-max-angle': 32,
-    },
-    paint: {
-      'text-color': isNight ? '#f8fafc' : '#0f172a',
-      'text-halo-color': isNight ? 'rgba(9, 17, 30, 0.92)' : 'rgba(255, 255, 255, 0.94)',
-      'text-halo-width': 2.1,
-    },
-  });
+  // 1. Lowest symbol priority: sparse Librescoot postcode + suburb/city context (placed ONLY in open gaps)
+  if (useLibrescoot) {
+    layers.push({
+      id: 'achour-ls-suburb-labels',
+      type: 'symbol',
+      source: 'achour_vec',
+      'source-layer': 'addresses',
+      minzoom: 14,
+      filter: [
+        'all',
+        ['any', ['has', 'city'], ['has', 'suburb']],
+        ['any', ['has', 'postcode'], ['has', 'suburb'], ['has', 'city']],
+      ],
+      layout: {
+        'text-font': ['Noto Sans Regular'],
+        'text-field': [
+          'case',
+          ['all', ['has', 'postcode'], ['has', 'suburb']],
+          ['concat', ['get', 'postcode'], ' ', ['get', 'suburb']],
+          ['all', ['has', 'postcode'], ['has', 'city']],
+          ['concat', ['get', 'postcode'], ' ', ['get', 'city']],
+          ['coalesce', ['get', 'suburb'], ['get', 'city']],
+        ],
+        'text-size': 10.5,
+        'text-padding': 96,
+        'text-optional': true,
+      },
+      paint: {
+        'text-color': isNight ? '#cbd5e1' : '#334155',
+        'text-halo-color': isNight ? 'rgba(9, 17, 30, 0.92)' : 'rgba(255, 255, 255, 0.94)',
+        'text-halo-width': 1.8,
+      },
+    });
+  }
 
+  // 2. Low symbol priority: house numbers (z16+ for Librescoot, z16.4+ for OpenMapTiles; yields to street names)
   if (useLibrescoot) {
     layers.push({
       id: 'achour-housenumbers',
@@ -796,13 +947,13 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
       source: 'achour_vec',
       'source-layer': 'addresses',
       filter: ['has', 'housenumber'],
-      minzoom: 14.5,
+      minzoom: 16.0,
       layout: {
         'text-font': ['Noto Sans Regular'],
         'text-field': ['to-string', ['get', 'housenumber']],
-        'text-size': ['interpolate', ['linear'], ['zoom'], 14.5, 9.0, 17, 11.0, 19.6, 13],
+        'text-size': ['interpolate', ['linear'], ['zoom'], 16.0, 9.5, 17.5, 11.0, 19.6, 13],
         'text-anchor': 'center',
-        'text-padding': 4,
+        'text-padding': 6,
       },
       paint: {
         'text-color': isNight ? '#ffffff' : '#1e293b',
@@ -823,7 +974,7 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         'text-field': ['to-string', ['get', 'housenumber']],
         'text-size': ['interpolate', ['linear'], ['zoom'], 16.4, 9.5, 18.2, 11.5, 19.6, 13],
         'text-anchor': 'center',
-        'text-padding': 4,
+        'text-padding': 6,
       },
       paint: {
         'text-color': isNight ? '#ffffff' : '#1e293b',
@@ -833,64 +984,9 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
     });
   }
 
-  layers.push(
-    {
-      id: 'achour-motorway-shields',
-      type: 'symbol',
-      source: 'achour_vec',
-      'source-layer': roadNameSourceLayer,
-      filter: useLibrescoot
-        ? ['all', ['has', 'ref'], ['in', ['get', 'kind'], ['literal', ['motorway', 'trunk', 'primary']]]]
-        : useProtomaps
-          ? ['all', ['has', 'ref'], ['in', ['get', 'kind'], ['literal', ['highway', 'major_road']]]]
-          : ['all', ['has', 'ref'], ['in', ['get', 'class'], ['literal', ['motorway', 'trunk', 'primary']]]],
-      minzoom: 7,
-      layout: {
-        'symbol-placement': 'line',
-        'symbol-spacing': 320,
-        'text-font': ['Noto Sans Regular'],
-        'text-field': ['get', 'ref'],
-        'text-size': ['interpolate', ['linear'], ['zoom'], 7, 9.5, 14, 11.5],
-        'text-rotation-alignment': 'viewport',
-      },
-      paint: {
-        'text-color': '#ffffff',
-        'text-halo-color': '#0b4da2',
-        'text-halo-width': 3.6,
-      },
-    },
-    ...(useLibrescoot
-      ? ([
-          {
-            id: 'achour-ls-suburb-labels',
-            type: 'symbol',
-            source: 'achour_vec',
-            'source-layer': 'addresses',
-            minzoom: 14,
-            filter: ['any', ['has', 'city'], ['has', 'suburb']],
-            layout: {
-              'text-font': ['Noto Sans Regular'],
-              'text-field': [
-                'case',
-                ['all', ['has', 'postcode'], ['has', 'suburb']],
-                ['concat', ['get', 'postcode'], ' ', ['get', 'suburb']],
-                ['all', ['has', 'postcode'], ['has', 'city']],
-                ['concat', ['get', 'postcode'], ' ', ['get', 'city']],
-                ['coalesce', ['get', 'suburb'], ['get', 'city']],
-              ],
-              'text-size': 10.5,
-              'symbol-spacing': 420,
-              'text-padding': 40,
-            },
-            paint: {
-              'text-color': isNight ? '#cbd5e1' : '#334155',
-              'text-halo-color': isNight ? 'rgba(9, 17, 30, 0.92)' : 'rgba(255, 255, 255, 0.94)',
-              'text-halo-width': 1.8,
-            },
-          },
-        ] as maplibregl.LayerSpecification[])
-      : ([
-    {
+  // 3. Vector POIs (below street names so busy shop labels never hide street names)
+  if (!useLibrescoot) {
+    layers.push({
       id: 'achour-vec-pois-layer',
       type: 'symbol',
       source: 'achour_vec',
@@ -998,6 +1094,114 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         'text-halo-color': isNight ? 'rgba(9, 17, 30, 0.94)' : 'rgba(255, 255, 255, 0.95)',
         'text-halo-width': 2.0,
       },
+    });
+  }
+
+  // 4. HIGH PRIORITY: Primary street names (plus fallback companion layer for mixed OMT/Librescoot tiles)
+  layers.push({
+    id: 'achour-road-labels',
+    type: 'symbol',
+    source: 'achour_vec',
+    'source-layer': roadNameSourceLayer,
+    filter: ['any', ['has', 'name:latin'], ['has', 'name']],
+    minzoom: 12,
+    layout: {
+      'symbol-placement': 'line',
+      'symbol-spacing': 220,
+      'text-font': ['Noto Sans Regular'],
+      'text-field': ['coalesce', ['get', 'name:latin'], ['get', 'name']],
+      'text-size': ['interpolate', ['linear'], ['zoom'], 12, 10.5, 14, 11.5, 16, 13, 19.6, 15],
+      'text-max-angle': 38,
+      'text-padding': 2,
+      'symbol-sort-key': roadLabelSortKey,
+    },
+    paint: {
+      'text-color': isNight ? '#f8fafc' : '#0f172a',
+      'text-halo-color': isNight ? 'rgba(9, 17, 30, 0.92)' : 'rgba(255, 255, 255, 0.94)',
+      'text-halo-width': 2.1,
+    },
+  });
+
+  if (useLibrescoot || !useProtomaps) {
+    layers.push({
+      id: useLibrescoot ? 'achour-road-labels-omt' : 'achour-road-labels-ls',
+      type: 'symbol',
+      source: 'achour_vec',
+      'source-layer': useLibrescoot ? 'transportation_name' : 'street_labels',
+      filter: ['any', ['has', 'name:latin'], ['has', 'name']],
+      minzoom: 12,
+      layout: {
+        'symbol-placement': 'line',
+        'symbol-spacing': 220,
+        'text-font': ['Noto Sans Regular'],
+        'text-field': ['coalesce', ['get', 'name:latin'], ['get', 'name']],
+        'text-size': ['interpolate', ['linear'], ['zoom'], 12, 10.5, 14, 11.5, 16, 13, 19.6, 15],
+        'text-max-angle': 38,
+        'text-padding': 2,
+        'symbol-sort-key': [
+          'match',
+          ['get', useLibrescoot ? 'class' : 'kind'],
+          'motorway',
+          1,
+          'trunk',
+          1,
+          'primary',
+          2,
+          'secondary',
+          2,
+          'tertiary',
+          3,
+          'residential',
+          4,
+          'minor',
+          4,
+          'street',
+          4,
+          'living_street',
+          4,
+          'unclassified',
+          4,
+          'service',
+          6,
+          'pedestrian',
+          6,
+          8,
+        ],
+      },
+      paint: {
+        'text-color': isNight ? '#f8fafc' : '#0f172a',
+        'text-halo-color': isNight ? 'rgba(9, 17, 30, 0.92)' : 'rgba(255, 255, 255, 0.94)',
+        'text-halo-width': 2.1,
+      },
+    });
+  }
+
+  // 5. Highest symbol priority: motorway shields + city/town place names (OMT / Protomaps)
+  layers.push(
+    {
+      id: 'achour-motorway-shields',
+      type: 'symbol',
+      source: 'achour_vec',
+      'source-layer': roadNameSourceLayer,
+      filter: useLibrescoot
+        ? ['all', ['has', 'ref'], ['in', ['get', 'kind'], ['literal', ['motorway', 'trunk', 'primary']]]]
+        : useProtomaps
+          ? ['all', ['has', 'ref'], ['in', ['get', 'kind'], ['literal', ['highway', 'major_road']]]]
+          : ['all', ['has', 'ref'], ['in', ['get', 'class'], ['literal', ['motorway', 'trunk', 'primary']]]],
+      minzoom: 7,
+      layout: {
+        'symbol-placement': 'line',
+        'symbol-spacing': 320,
+        'text-font': ['Noto Sans Regular'],
+        'text-field': ['get', 'ref'],
+        'text-size': ['interpolate', ['linear'], ['zoom'], 7, 9.5, 14, 11.5],
+        'text-rotation-alignment': 'viewport',
+      },
+      paint: {
+        'text-color': '#ffffff',
+        'text-halo-color': '#0b4da2',
+        'text-halo-width': 3.6,
+      },
     },
     {
       id: 'achour-place-labels',
@@ -1027,7 +1231,6 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
         'text-halo-width': 2.2,
       },
     }
-    ] as maplibregl.LayerSpecification[]))
   );
 
   const style: maplibregl.StyleSpecification = {

@@ -709,27 +709,28 @@ function isSafeDirectLibrescootUrl(rawUrl: string): boolean {
  * when running standalone (e.g. inside the Android APK where no localhost Express server exists).
  */
 export async function fetchLibrescootCatalog(): Promise<LibrescootCatalogResponse> {
-  try {
-    const res = await fetch('/api/librescoot/catalog');
-    if (res.ok) {
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      if (contentType.includes('application/json')) {
-        return (await res.json()) as LibrescootCatalogResponse;
+  const {
+    fetchLibrescootJsonViaBridge,
+    isNativeCapacitorRuntime,
+  } = await import('./librescootRangeHelper');
+
+  const isNative = isNativeCapacitorRuntime();
+  if (!isNative) {
+    try {
+      const res = await fetch('/api/librescoot/catalog');
+      if (res.ok) {
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (contentType.includes('application/json')) {
+          return (await res.json()) as LibrescootCatalogResponse;
+        }
       }
+    } catch {
+      // Fall through to direct GitHub Releases API
     }
-  } catch {
-    // Fall through to direct GitHub Releases API for standalone APK runtime
   }
 
-  const ghRes = await fetch(`https://api.github.com/repos/${LIBRESCOOT_GITHUB_REPO}/releases/latest`, {
-    headers: {
-      Accept: 'application/vnd.github+json',
-    },
-  });
-  if (!ghRes.ok) {
-    throw new Error(`HTTP ${ghRes.status} fetching Librescoot catalog directly from GitHub Releases`);
-  }
-  const rel = (await ghRes.json()) as {
+  const ghUrl = `https://api.github.com/repos/${LIBRESCOOT_GITHUB_REPO}/releases/latest`;
+  const rel = await fetchLibrescootJsonViaBridge<{
     tag_name?: string;
     published_at?: string;
     assets?: Array<{
@@ -738,7 +739,12 @@ export async function fetchLibrescootCatalog(): Promise<LibrescootCatalogRespons
       digest?: string | null;
       browser_download_url: string;
     }>;
-  };
+  }>(ghUrl, {
+    stage: 'catalog',
+    headers: {
+      Accept: 'application/vnd.github+json',
+    },
+  });
   const assetsByName = new Map<string, { size: number; sha256: string | null; url: string }>();
   for (const a of rel.assets || []) {
     if (!a.name.endsWith('.mbtiles')) continue;

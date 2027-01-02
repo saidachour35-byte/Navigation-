@@ -15,15 +15,20 @@ import {
   unregisterLocalMbtilesRegion,
 } from './tileProtocol';
 import {
+  LibrescootRequestError,
   fetchSliceWithProxyFallback,
+  getLibrescootNetworkDiagnostics,
   isAbortError,
+  isNativeCapacitorRuntime,
   isSafeDirectLibrescootUrl,
   shouldFallbackToDirectLibrescootStatus,
   validateRangeSliceResponse,
 } from './librescootRangeHelper';
 
 export {
+  LibrescootRequestError,
   fetchSliceWithProxyFallback,
+  getLibrescootNetworkDiagnostics,
   isAbortError,
   isSafeDirectLibrescootUrl,
   shouldFallbackToDirectLibrescootStatus,
@@ -35,7 +40,8 @@ const IDB_VERSION = 1;
 const STORE_CHUNKS = 'chunks';
 const STORE_META = 'meta';
 const OPFS_DIR = 'achour-mbtiles';
-const CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB HTTP Range slices
+const WEB_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB HTTP Range slices on web/preview
+const NATIVE_CHUNK_BYTES = 1 * 1024 * 1024; // 1 MB HTTP Range slices across Android Capacitor bridge
 
 interface ResumableMeta {
   pkgKey: string;
@@ -151,6 +157,17 @@ async function getOpfsDir(): Promise<FileSystemDirectoryHandle | null> {
   }
 }
 
+function supportsMainThreadOpfsWritable(): boolean {
+  try {
+    return (
+      typeof FileSystemFileHandle !== 'undefined' &&
+      typeof (FileSystemFileHandle.prototype as unknown as { createWritable?: unknown }).createWritable === 'function'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function clearLibrescootStaging(regionId: string, assetName?: string | null): Promise<void> {
   const pkgKey = `ls:${regionId}`;
   try {
@@ -205,8 +222,18 @@ export async function downloadAndInstallLibrescootRegion(
   const pkgKey = `ls:${region.id}`;
   const proxyUrl = `/api/librescoot/proxy/${encodeURIComponent(region.id)}`;
   let usingDirectFallback = false;
+  let resolvedDirectUrl: string | null = null;
   const fetchImpl = opts.fetchFn ?? fetch;
+  const isNative = isNativeCapacitorRuntime();
+  const sliceChunkBytes = isNative && !opts.fetchFn ? NATIVE_CHUNK_BYTES : WEB_CHUNK_BYTES;
+
+  // Ask Android WebView / browser for persistent storage quota best-effort without blocking download
+  if (typeof navigator !== 'undefined' && typeof navigator.storage?.persist === 'function') {
+    void navigator.storage.persist().catch(() => false);
+  }
+
   const opfsDir = await getOpfsDir();
+  const opfsWritableSupported = Boolean(opfsDir) && supportsMainThreadOpfsWritable();
 
   let meta = await getMeta(pkgKey);
   // Reset partial state if a newer release replaced the target file or expected SHA changed
@@ -220,29 +247,59 @@ export async function downloadAndInstallLibrescootRegion(
     meta = null;
   }
 
-  const storage: 'opfs' | 'idb-chunks' = meta?.storage ?? (opfsDir ? 'opfs' : 'idb-chunks');
+  let storage: 'opfs' | 'idb-chunks' = meta?.storage ?? (opfsWritableSupported ? 'opfs' : 'idb-chunks');
   let offset = meta?.downloadedBytes ?? 0;
   let chunkCount = meta?.chunkCount ?? 0;
 
   let opfsWritable: FileSystemWritableFileStream | null = null;
   if (storage === 'opfs' && opfsDir) {
-    const fileHandle = await opfsDir.getFileHandle(assetName, { create: true });
-    let existingSize = 0;
-    if (offset > 0) {
-      const existingFile = await fileHandle.getFile();
-      existingSize = existingFile.size;
-      if (existingSize < offset) {
-        offset = existingSize;
+    try {
+      const fileHandle = await opfsDir.getFileHandle(assetName, { create: true });
+      if (typeof (fileHandle as unknown as { createWritable?: unknown }).createWritable !== 'function') {
+        throw new Error('FileSystemFileHandle.createWritable is unavailable in this WebView');
+      }
+      let existingSize = 0;
+      if (offset > 0) {
+        const existingFile = await fileHandle.getFile();
+        existingSize = existingFile.size;
+        if (existingSize < offset) {
+          offset = existingSize;
+        }
+      }
+      opfsWritable = await fileHandle.createWritable({ keepExistingData: offset > 0 });
+      if (offset > 0) {
+        if (existingSize > offset) {
+          await opfsWritable.truncate(offset);
+        }
+        await opfsWritable.seek(offset);
+      }
+    } catch (opfsErr) {
+      if (opfsWritable) {
+        await opfsWritable.close().catch(() => undefined);
+        opfsWritable = null;
+      }
+      // On Android WebView builds where OPFS getDirectory exists but createWritable is disabled,
+      // fall back cleanly to chunked IndexedDB staging (if no OPFS bytes were already committed).
+      if (offset === 0) {
+        console.warn('[LibrescootClient] OPFS createWritable unavailable, falling back to IDB chunk staging:', opfsErr);
+        await opfsDir.removeEntry(assetName).catch(() => undefined);
+        storage = 'idb-chunks';
+      } else {
+        throw new LibrescootRequestError({
+          stage: 'storage',
+          transport: isNative ? 'capacitor-native-http' : 'web-fetch',
+          url: region.downloadUrl || proxyUrl,
+          errorType: opfsErr instanceof Error ? opfsErr.name : 'OpfsResumeError',
+          detail: `Failed to resume OPFS staging for ${assetName} at offset ${offset}: ${
+            opfsErr instanceof Error ? opfsErr.message : String(opfsErr)
+          }`,
+          cause: opfsErr,
+        });
       }
     }
-    opfsWritable = await fileHandle.createWritable({ keepExistingData: offset > 0 });
-    if (offset > 0) {
-      if (existingSize > offset) {
-        await opfsWritable.truncate(offset);
-      }
-      await opfsWritable.seek(offset);
-    }
-  } else {
+  }
+
+  if (storage === 'idb-chunks') {
     // Recompute exact downloaded bytes from stored IDB chunks if resuming
     if (chunkCount > 0) {
       let verifiedBytes = 0;
@@ -279,10 +336,11 @@ export async function downloadAndInstallLibrescootRegion(
       if (signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
-      const rangeEnd = Math.min(totalExpected - 1, offset + CHUNK_BYTES - 1);
+      const rangeEnd = Math.min(totalExpected - 1, offset + sliceChunkBytes - 1);
       const sliceAttempt = await fetchSliceWithProxyFallback({
         proxyUrl,
         directUrl: region.downloadUrl,
+        resolvedDirectUrl,
         offset,
         rangeEnd,
         usingDirectFallback,
@@ -291,6 +349,7 @@ export async function downloadAndInstallLibrescootRegion(
       });
       const res = sliceAttempt.res;
       usingDirectFallback = sliceAttempt.usingDirectFallback;
+      resolvedDirectUrl = sliceAttempt.resolvedDirectUrl;
 
       const hdrSha = res.headers.get('x-librescoot-sha256');
       if (hdrSha && /^[a-f0-9]{64}$/i.test(hdrSha.trim())) {
@@ -331,10 +390,14 @@ export async function downloadAndInstallLibrescootRegion(
       await saveMeta(meta);
 
       const pct = Math.min(82, Math.round((offset / totalExpected) * 82));
-      const endpointLabel =
+      const endpointHost =
         usingDirectFallback && isSafeDirectLibrescootUrl(region.downloadUrl)
-          ? new URL(region.downloadUrl!).hostname
+          ? new URL(resolvedDirectUrl || region.downloadUrl!).hostname
           : 'downloads.librescoot.org';
+      const endpointLabel =
+        sliceAttempt.transport === 'capacitor-native-http'
+          ? `${endpointHost} (Android Native)`
+          : endpointHost;
       onProgress({
         regionId: region.id,
         status: 'downloading',

@@ -109,6 +109,7 @@ async function getPoolUtil(): Promise<SAHPoolUtil | null> {
         return pool;
       } catch (err) {
         console.warn('[LocalMBTiles] OPFS SAHPool unavailable, falling back to in-memory for small files:', err);
+        poolPromise = null;
         return null;
       }
     })();

@@ -277,9 +277,9 @@ export function buildAchourMapStyle(opts: AchourStyleOptions): maplibregl.StyleS
   const roadMinorCore = isNight ? '#1e293b' : '#475569';
   const roadOpacity = isHybrid ? 0.90 : isNight ? 0.92 : 0.88;
 
-  const buildingColorDay = '#e0cfb7';
-  const buildingColorMidDay = '#c6d1de';
-  const buildingColorHighDay = '#6489b0';
+  const buildingColorDay = '#b5aea2';
+  const buildingColorMidDay = '#98a9bc';
+  const buildingColorHighDay = '#5d81a8';
   const buildingColorNight = '#304769';
   const buildingColorHighNight = '#4d73a8';
 

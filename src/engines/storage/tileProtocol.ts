@@ -989,11 +989,39 @@ export function getLocalPmtilesSummary(): LocalPmtilesSummary {
   };
 }
 
+const MAX_SERVED_AERIAL_TRACK = 900;
+const servedAerialTiles = new Set<string>();
+
+function recordServedAerialTile(z: number, x: number, y: number): void {
+  const key = `${z}/${x}/${y}`;
+  if (servedAerialTiles.has(key)) {
+    servedAerialTiles.delete(key);
+  } else if (servedAerialTiles.size >= MAX_SERVED_AERIAL_TRACK) {
+    const oldest = servedAerialTiles.keys().next().value;
+    if (oldest !== undefined) {
+      servedAerialTiles.delete(oldest);
+    }
+  }
+  servedAerialTiles.add(key);
+}
+
 export function hasLocalAerialCoverAt(lat: number, lon: number): boolean {
   for (const entry of localPmtilesRegistry.values()) {
     if (entry.rasterKind !== 'aerial') continue;
     const [west, south, east, north] = entry.bounds;
     if (lon >= west && lon <= east && lat >= south && lat <= north) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasAerialImageryAt(lat: number, lon: number): boolean {
+  if (hasLocalAerialCoverAt(lat, lon)) return true;
+  if (servedAerialTiles.size === 0) return false;
+  for (let z = 19; z >= 10; z--) {
+    const coord = lonLatToTile(lon, lat, z);
+    if (servedAerialTiles.has(`${z}/${coord.x}/${coord.y}`)) {
       return true;
     }
   }
@@ -1468,6 +1496,7 @@ export function registerMapProtocols(): void {
       const archives = getSortedArchives();
       const localExact = await findLocalRasterTileExact(kind, z, x, y, archives, memCache, signal);
       if (localExact) {
+        if (kind === 'aerial') recordServedAerialTile(z, x, y);
         return { data: localExact };
       }
 
@@ -1484,8 +1513,12 @@ export function registerMapProtocols(): void {
             if (signal?.aborted) throw makeAbortError();
             if (buf.byteLength > 0) {
               memCache.set(memKey, buf);
-              if (kind === 'aerial') cachedDbHasAerial = true;
-              else cachedDbHasDem = true;
+              if (kind === 'aerial') {
+                cachedDbHasAerial = true;
+                recordServedAerialTile(z, x, y);
+              } else {
+                cachedDbHasDem = true;
+              }
               void saveLiveCachedRasterTile(kind, z, x, y, buf).catch(() => {});
               return { data: buf.slice(0) };
             }
@@ -1512,6 +1545,7 @@ export function registerMapProtocols(): void {
         const upscaled = await cropAndUpscaleRasterTile(parentBuf, dz, dx, dy, kind, signal);
         if (upscaled && upscaled.byteLength > 0) {
           memCache.set(memKey, upscaled);
+          if (kind === 'aerial') recordServedAerialTile(z, x, y);
           return { data: upscaled.slice(0) };
         }
       }

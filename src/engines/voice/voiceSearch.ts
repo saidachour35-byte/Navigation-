@@ -102,9 +102,11 @@ function startCapacitorNativeVoiceListening(
 
   let cancelled = false;
   let delivered = false;
+  let startSettled = false;
   let latestPartial = '';
   let silenceTimer: number | null = null;
   let sessionTimer: number | null = null;
+  let stopGraceTimer: number | null = null;
   let removePartial: (() => Promise<void>) | null = null;
   let removeState: (() => Promise<void>) | null = null;
 
@@ -116,6 +118,10 @@ function startCapacitorNativeVoiceListening(
     if (sessionTimer !== null) {
       window.clearTimeout(sessionTimer);
       sessionTimer = null;
+    }
+    if (stopGraceTimer !== null) {
+      window.clearTimeout(stopGraceTimer);
+      stopGraceTimer = null;
     }
   };
 
@@ -147,6 +153,20 @@ function startCapacitorNativeVoiceListening(
       options.onError('no-speech');
     }
     options.onEnd?.();
+  };
+
+  const pickBestMatch = (matches?: string[]): { text: string; isConfirmVerdict: boolean } => {
+    const candidates = (matches ?? []).map((m) => m.trim()).filter(Boolean);
+    if (candidates.length === 0) return { text: '', isConfirmVerdict: false };
+    if (mode === 'confirm') {
+      for (const candidate of candidates) {
+        const yn = parseYesNoResponse(candidate);
+        if (yn === 'yes' || yn === 'no') {
+          return { text: candidate, isConfirmVerdict: true };
+        }
+      }
+    }
+    return { text: candidates[0], isConfirmVerdict: false };
   };
 
   const resetSilenceTimer = (currentText: string) => {
@@ -185,20 +205,20 @@ function startCapacitorNativeVoiceListening(
         }
       }
 
+      await SpeechRecognition.removeAllListeners().catch(() => {});
+      if (cancelled) return;
+
       const pHandle = await SpeechRecognition.addListener('partialResults', (data) => {
         if (cancelled || delivered) return;
-        const first = data.matches?.[0]?.trim() ?? '';
-        if (first) {
-          latestPartial = first;
-          options.onInterim?.(first);
-          if (mode === 'confirm') {
-            const yn = parseYesNoResponse(first);
-            if (yn === 'yes' || yn === 'no') {
-              finishWithText(first);
-              return;
-            }
+        const picked = pickBestMatch(data.matches);
+        if (picked.text) {
+          latestPartial = picked.text;
+          options.onInterim?.(picked.text);
+          if (picked.isConfirmVerdict) {
+            finishWithText(picked.text);
+            return;
           }
-          resetSilenceTimer(first);
+          resetSilenceTimer(picked.text);
         }
       });
       removePartial = () => pHandle.remove();
@@ -206,7 +226,19 @@ function startCapacitorNativeVoiceListening(
       const sHandle = await SpeechRecognition.addListener('listeningState', (data) => {
         if (cancelled || delivered) return;
         if (data.status === 'stopped') {
-          finishWithText(latestPartial);
+          if (latestPartial.trim()) {
+            finishWithText(latestPartial);
+          } else if (startSettled) {
+            finishWithText('');
+          } else if (stopGraceTimer === null) {
+            // Android often emits 'stopped' right before SpeechRecognition.start resolves with matches
+            stopGraceTimer = window.setTimeout(() => {
+              stopGraceTimer = null;
+              if (!delivered && !cancelled) {
+                finishWithText(latestPartial);
+              }
+            }, 450);
+          }
         }
       });
       removeState = () => sHandle.remove();
@@ -223,13 +255,23 @@ function startCapacitorNativeVoiceListening(
         partialResults: true,
         popup: false,
       });
+      startSettled = true;
+      if (stopGraceTimer !== null) {
+        window.clearTimeout(stopGraceTimer);
+        stopGraceTimer = null;
+      }
 
       if (cancelled || delivered) return;
-      const directMatch = res?.matches?.[0]?.trim();
-      if (directMatch) {
-        finishWithText(directMatch);
+      const directPicked = pickBestMatch(res?.matches);
+      if (directPicked.text) {
+        finishWithText(directPicked.text);
+      } else if (latestPartial.trim()) {
+        finishWithText(latestPartial);
+      } else {
+        finishWithText('');
       }
     } catch (err) {
+      startSettled = true;
       if (cancelled || delivered) return;
       await cleanup();
       const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
@@ -366,7 +408,7 @@ export function startVoiceListening(
     rec = new Ctor();
     rec.lang = BCP47_DEFAULT[lang];
     rec.interimResults = true;
-    rec.maxAlternatives = 1;
+    rec.maxAlternatives = mode === 'confirm' ? 3 : 1;
     // Keep continuous listening enabled so natural pauses between street and house number don't abort recognition
     rec.continuous = true;
 
@@ -374,6 +416,7 @@ export function startVoiceListening(
       if (aborted || delivered) return;
       let interim = '';
       let chunkFinal = '';
+      const altTexts: string[] = [];
       for (let i = 0; i < event.results.length; i++) {
         const r = event.results[i];
         const txt = r?.[0]?.transcript ?? '';
@@ -381,6 +424,13 @@ export function startVoiceListening(
           chunkFinal += ' ' + txt;
         } else {
           interim += ' ' + txt;
+        }
+        if (mode === 'confirm' && r) {
+          const altLen = (r as unknown as { length?: number }).length ?? 1;
+          for (let a = 0; a < altLen; a++) {
+            const altTxt = (r as unknown as Record<number, SpeechRecognitionAlternativeLike | undefined>)[a]?.transcript?.trim();
+            if (altTxt) altTexts.push(altTxt);
+          }
         }
       }
       if (chunkFinal.trim()) {
@@ -392,11 +442,14 @@ export function startVoiceListening(
         options.onInterim?.(combined);
       }
 
-      if (mode === 'confirm' && combined) {
-        const yn = parseYesNoResponse(combined);
-        if (yn === 'yes' || yn === 'no') {
-          finishWithResult(combined);
-          return;
+      if (mode === 'confirm') {
+        const candidates = [combined, ...altTexts].filter(Boolean);
+        for (const cand of candidates) {
+          const yn = parseYesNoResponse(cand);
+          if (yn === 'yes' || yn === 'no') {
+            finishWithResult(cand);
+            return;
+          }
         }
       }
 
@@ -477,16 +530,169 @@ export async function speakAndWait(
   await speakTextWithStatus(text, lang, volume, preferredVoiceName);
 }
 
-const YES_WORDS = [
+const VOICE_COMMAND_PREFIXES: string[] = [
+  // German
+  'starte navigation nach',
+  'starte navigation zu',
+  'navigation starten nach',
+  'navigation starten zu',
+  'navigiere mich nach',
+  'navigiere mich zu',
+  'navigiere nach',
+  'navigiere zu',
+  'navigation nach',
+  'navigation zu',
+  'fahre mich nach',
+  'fahre mich zu',
+  'fahr mich nach',
+  'fahr mich zu',
+  'fahre nach',
+  'fahre zu',
+  'fahr nach',
+  'fahr zu',
+  'route nach',
+  'route zu',
+  'suche nach',
+  'suche',
+  'adresse',
+  'ziel',
+  'bitte',
+  // Arabic
+  'ابدأ الملاحة إلى',
+  'ابدأ الملاحة الى',
+  'ابدا الملاحة إلى',
+  'ابدا الملاحة الى',
+  'الملاحة إلى',
+  'الملاحة الى',
+  'توجه إلى',
+  'توجه الى',
+  'اتجه إلى',
+  'اتجه الى',
+  'اذهب إلى',
+  'اذهب الى',
+  'خذني إلى',
+  'خذني الى',
+  'وديني إلى',
+  'وديني الى',
+  'وديني على',
+  'روح إلى',
+  'روح الى',
+  'روح على',
+  'ابحث عن',
+  'العنوان',
+  // Turkish
+  'navigasyonu başlat',
+  'navigasyonu baslat',
+  'rotayı başlat',
+  'rotayi baslat',
+  'beni götür',
+  'beni gotur',
+  'götür',
+  'gotur',
+  'git',
+  'ara',
+  // English
+  'start navigation to',
+  'navigate me to',
+  'navigate to',
+  'navigation to',
+  'drive me to',
+  'drive to',
+  'take me to',
+  'directions to',
+  'route to',
+  'go to',
+  'search for',
+  'find',
+].sort((a, b) => b.length - a.length);
+
+/**
+ * Strips spoken assistant command prefixes ("navigiere zu ...", "اذهب إلى ...")
+ * while keeping the clean destination string (street, house number, city).
+ */
+export function extractVoiceSearchQuery(raw: string): string {
+  let text = raw
+    .replace(/[“”"'`«»]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return '';
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const lower = text.toLowerCase();
+    for (const prefix of VOICE_COMMAND_PREFIXES) {
+      if (lower === prefix) break;
+      if (lower.startsWith(prefix + ' ') || lower.startsWith(prefix + ':') || lower.startsWith(prefix + ',')) {
+        const candidate = text.slice(prefix.length).replace(/^[:,\-–—.\s]+/, '').trim();
+        if (candidate.replace(/\s+/g, '').length >= 2) {
+          text = candidate;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  return text.replace(/^[.,!?:;\s]+|[.,!?;:\s]+$/g, '').trim();
+}
+
+const YES_PHRASES = [
+  'los gehts',
+  'los geht s',
+  'auf gehts',
+  'auf geht s',
+  'route starten',
+  'navigation starten',
+  'alles klar',
+  'ja bitte',
+  'ja starten',
+  'ja genau',
+  'ja klar',
+  'ja sicher',
+  'sehr gerne',
+  'على بركة الله',
+  'توكل على الله',
+  'ابدأ الملاحة',
+  'ابدا الملاحة',
+  'نعم ابدأ',
+  'نعم ابدا',
+  'ايوه ابدأ',
+  'ايوه ابدا',
+];
+
+const NO_PHRASES = [
+  'nein danke',
+  'nicht starten',
+  'navigation abbrechen',
+  'route abbrechen',
+  'auf keinen fall',
+  'lieber nicht',
+  'لا شكرا',
+  'لا شكراً',
+  'الغاء الملاحة',
+  'إلغاء الملاحة',
+  'مش عايز',
+];
+
+const YES_WORDS = new Set([
   'نعم',
   'اي',
   'إي',
   'ايه',
   'ايوه',
   'أيوه',
+  'أيوة',
+  'ايوا',
+  'أيوا',
   'آه',
   'اه',
   'أجل',
+  'اجل',
+  'بلى',
+  'حسنا',
+  'حسناً',
+  'طيب',
+  'هيا',
   'ابدأ',
   'ابدا',
   'انطلق',
@@ -504,7 +710,24 @@ const YES_WORDS = [
   'olur',
   'git',
   'ja',
+  'jawohl',
+  'jupp',
+  'jap',
+  'jo',
+  'genau',
+  'richtig',
+  'stimmt',
+  'klar',
+  'sicher',
+  'natürlich',
+  'natuerlich',
+  'einverstanden',
+  'bitte',
+  'mach',
+  'starte',
   'starten',
+  'navigieren',
+  'navigiere',
   'los',
   'ok',
   'okay',
@@ -516,14 +739,17 @@ const YES_WORDS = [
   'go',
   'sure',
   'begin',
-];
+]);
 
-const NO_WORDS = [
+const NO_WORDS = new Set([
   'لا',
+  'لأ',
   'كلا',
   'إلغاء',
   'الغاء',
   'الغي',
+  'الغ',
+  'إلغ',
   'توقف',
   'خلاص',
   'مش',
@@ -533,29 +759,48 @@ const NO_WORDS = [
   'iptal',
   'dur',
   'nein',
+  'nee',
+  'nö',
+  'noe',
+  'ne',
+  'nicht',
+  'abbruch',
   'abbrechen',
+  'falsch',
+  'beenden',
+  'schließen',
+  'schliessen',
   'stopp',
   'no',
   'nope',
   'cancel',
   'stop',
   'never',
-];
+]);
 
 export function parseYesNoResponse(text: string): 'yes' | 'no' | 'unknown' {
   const norm = text
     .toLowerCase()
-    .replace(/[.,!?؟،؛:"'()]/g, ' ')
+    .replace(/ß/g, 'ss')
+    .replace(/[.,!?؟،؛:"'’`()\-–—]/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
-  const tokens = norm.split(/\s+/).filter(Boolean);
+  if (!norm) return 'unknown';
 
+  const padded = ` ${norm} `;
+  for (const phrase of NO_PHRASES) {
+    if (padded.includes(` ${phrase.replace(/ß/g, 'ss')} `)) return 'no';
+  }
+  for (const phrase of YES_PHRASES) {
+    if (padded.includes(` ${phrase.replace(/ß/g, 'ss')} `)) return 'yes';
+  }
+
+  const tokens = norm.split(' ').filter(Boolean);
   for (const tok of tokens) {
-    if (NO_WORDS.includes(tok)) return 'no';
+    if (NO_WORDS.has(tok)) return 'no';
   }
   for (const tok of tokens) {
-    if (YES_WORDS.includes(tok)) return 'yes';
+    if (YES_WORDS.has(tok)) return 'yes';
   }
-  if (NO_WORDS.some((w) => norm === w)) return 'no';
-  if (YES_WORDS.some((w) => norm.includes(w))) return 'yes';
   return 'unknown';
 }

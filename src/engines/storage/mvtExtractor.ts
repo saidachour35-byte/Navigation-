@@ -537,19 +537,19 @@ export function tileXYToLonLat(
 function estimateMvtRoadSpeed(cls: string): number {
   switch (cls) {
     case 'motorway':
-      return 110;
+      return 92;
     case 'trunk':
-      return 90;
+      return 74;
     case 'primary':
-      return 70;
+      return 58;
     case 'secondary':
-      return 55;
+      return 48;
     case 'tertiary':
-      return 45;
+      return 42;
     case 'minor':
-      return 30;
+      return 32;
     case 'service':
-      return 20;
+      return 22;
     case 'track':
       return 15;
     case 'path':
@@ -711,18 +711,18 @@ export class MvtRegionDataBuilder {
     const midLat = (params.bbox[1] + params.bbox[3]) / 2;
     this.cosLat = Math.max(0.35, Math.cos((midLat * Math.PI) / 180));
 
-    // Scale snap radius to tile quantization precision: ~12m at z11+, ~22m at z10, ~38m at z9
+    // Scale snap radius to tile quantization precision: ~20m at z12+, ~24m at z11, ~30m at z10
     const snapDegLat =
       params.graphZoom >= 12
-        ? 0.00010
+        ? 0.00018
         : params.graphZoom === 11
-          ? 0.00014
+          ? 0.00022
           : params.graphZoom === 10
-            ? 0.00021
-            : 0.00036;
-    this.cellLat = snapDegLat * 1.15;
+            ? 0.00028
+            : 0.00038;
+    this.cellLat = snapDegLat * 1.2;
     this.cellLon = this.cellLat / this.cosLat;
-    this.maxSnapD2 = (snapDegLat * 1.15) ** 2;
+    this.maxSnapD2 = (snapDegLat * 1.2) ** 2;
   }
 
   private inPaddedBBox(lon: number, lat: number): boolean {
@@ -1580,8 +1580,8 @@ export class MvtRegionDataBuilder {
     shields: TrafficSignItem[];
     stats: ExtractionStats;
   } {
-    // Node T-junctions & same-grade intersections across vector tile seams before serializing adjacency
-    this.runPlanarNoding();
+    // Preserve authentic road geometry directly from vector tiles without artificial 2D planar splitting
+
 
     // Resolve nearest city AFTER all zoom levels & tiles were ingested so towns like Dormagen
     // are always matched before distant earlier cities like Neuss.

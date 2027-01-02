@@ -48,7 +48,7 @@ interface SearchDrawerProps {
   lang?: SupportedLanguage;
   near: GeoPoint | null;
   isOnline?: boolean;
-  externalQuery?: string;
+  externalQuery?: { text: string; seq: number } | null;
   onSelectPlace: (place: PlaceResult, rawQuery?: string) => void;
   onStartVoiceSearch?: () => void;
   voiceListening?: boolean;
@@ -361,11 +361,22 @@ export function SearchDrawer({
   };
 
   useEffect(() => {
-    if (externalQuery) {
-      handleSearchText(externalQuery, true);
+    if (!externalQuery) return;
+    if (externalQuery.text.trim()) {
+      handleSearchText(externalQuery.text, true);
+    } else {
+      cancelPendingSearch();
+      reqSeqRef.current++;
+      setQuery('');
+      setResults([]);
+      setSearchMeta(null);
+      setActiveCategory(null);
+      setSavingPlaceId(null);
+      setSaveError(null);
+      setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [externalQuery]);
+  }, [externalQuery?.seq, externalQuery?.text]);
 
   const handleCategorySearch = async (category: PoiCategory) => {
     cancelPendingSearch();

@@ -239,7 +239,7 @@ async function computeOnlineOsrmRoutes(
     ? data.waypoints![1].location!
     : null;
 
-  return data.routes.map((r, rIdx) => {
+  const mapped = data.routes.map((r, rIdx) => {
     const leg = r.legs[0];
     const cleanCoords: [number, number][] = (r.geometry?.coordinates ?? []).filter(isValidLonLatCoord);
     if (cleanCoords.length >= 2) {
@@ -366,10 +366,35 @@ async function computeOnlineOsrmRoutes(
       distanceMeters: r.distance,
       durationSeconds: r.duration,
       maneuvers,
-      engine: 'online-osrm',
+      engine: 'online-osrm' as const,
       isPrimary: rIdx === 0,
     };
   });
+
+  if (mapped.length > 1) {
+    const first = mapped[0];
+    let bestShortIdx = 0;
+    for (let i = 1; i < mapped.length; i++) {
+      const cand = mapped[i];
+      if (
+        cand.distanceMeters <= first.distanceMeters * 0.72 &&
+        first.distanceMeters - cand.distanceMeters >= 500 &&
+        cand.durationSeconds <= first.durationSeconds * 1.25 + 90
+      ) {
+        if (bestShortIdx === 0 || cand.distanceMeters < mapped[bestShortIdx].distanceMeters) {
+          bestShortIdx = i;
+        }
+      }
+    }
+    if (bestShortIdx !== 0) {
+      const [promoted] = mapped.splice(bestShortIdx, 1);
+      mapped.unshift(promoted);
+      mapped.forEach((item, idx) => {
+        item.isPrimary = idx === 0;
+      });
+    }
+  }
+  return mapped;
 }
 
 /**

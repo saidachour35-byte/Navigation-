@@ -28,7 +28,7 @@ import {
   JunctionGuideBatch,
 } from '../engines/map/junctionGuide3D';
 import { bearingDegrees, haversineMeters } from '../utils/geo';
-import { hasLocalAerialCoverAt } from '../engines/storage/tileProtocol';
+import { hasAerialImageryAt, hasLocalAerialCoverAt } from '../engines/storage/tileProtocol';
 
 interface GpuMesh {
   posBuf: WebGLBuffer;
@@ -818,13 +818,15 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
   ): void {
     const hasAerialImagery =
       this.state.isOnline ||
+      hasAerialImageryAt(focus.lat, focus.lon) ||
       (this.state.hasOfflineAerial && hasLocalAerialCoverAt(focus.lat, focus.lon));
     const isPhotorealisticAerial =
       hasAerialImagery &&
       (this.state.visualStyle === 'photorealistic' || this.state.visualStyle === 'night-vision');
 
-    // At close street/house zoom in photorealistic aerial mode (when aerial tiles actually exist at focus), keep roofs unobstructed
-    if (isPhotorealisticAerial && zoom >= 16.4) {
+    // At close street/house zoom in photorealistic aerial mode (when online OR cached aerial tiles exist at focus),
+    // keep real aerial roofs unobstructed just like online mode.
+    if (isPhotorealisticAerial && zoom >= 16.35) {
       if (this.buildingsGpuMesh) {
         this.disposeMesh(gl, this.buildingsGpuMesh);
         this.buildingsGpuMesh = null;
@@ -839,20 +841,8 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
       return;
     }
 
-    const maxRadius = qualityTier === 'ultra' ? 820 : 600;
-    const hasNearbyOsmBuildings =
-      this.state.osmBuildings.length > 0 &&
-      this.state.osmBuildings.some(
-        (b) =>
-          Math.abs(b.centerLat - focus.lat) <= 0.012 &&
-          Math.abs(b.centerLon - focus.lon) <= 0.018 &&
-          haversineMeters(focus, { lat: b.centerLat, lon: b.centerLon }) <= maxRadius * 1.15
-      );
-
-    // Offline or outside detailed Overpass building patches: keep MapLibre's native GPU `achour-3d-buildings`
-    // active across the entire viewport (full horizon, no 600m cutoff or max-210 limit) instead of replacing
-    // it with a partial flat copy.
-    if (!this.map || !show3DBuildings || qualityTier === 'lite' || zoom < 13.8 || !hasNearbyOsmBuildings) {
+    const maxRadius = qualityTier === 'ultra' ? 760 : 540;
+    if (!this.map || !show3DBuildings || qualityTier === 'lite' || zoom < 13.8) {
       if (this.buildingsGpuMesh) {
         this.disposeMesh(gl, this.buildingsGpuMesh);
         this.buildingsGpuMesh = null;
@@ -867,7 +857,7 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
       return;
     }
 
-    const maxCount = qualityTier === 'ultra' ? 300 : 210;
+    const maxCount = qualityTier === 'ultra' ? 260 : 180;
     const cellLat = Math.round(focus.lat * 320);
     const cellLon = Math.round(focus.lon * 320);
     const zoomBand = Math.floor(zoom * 2);
@@ -887,30 +877,40 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
     this.buildingsNeedRefresh = hasTerrain && focusDemElev === null;
     this.buildingsCacheKey = nextKey;
 
-    let combined = this.state.osmBuildings;
+    const nearbyOsm = this.state.osmBuildings.filter(
+      (b) =>
+        Math.abs(b.centerLat - focus.lat) <= 0.012 &&
+        Math.abs(b.centerLon - focus.lon) <= 0.018 &&
+        haversineMeters(focus, { lat: b.centerLat, lon: b.centerLon }) <= maxRadius * 1.15
+    );
+    let combined = nearbyOsm;
     const vecBuildings = extractVectorTileBuildings(this.map, focus.lat, focus.lon, maxRadius);
     if (vecBuildings.length > 0) {
-      const extra = vecBuildings.filter((vb) => {
-        const vbRad = Math.sqrt(vb.areaSqM) * 0.55;
-        for (const ob of combined) {
-          const obRad = Math.sqrt(ob.areaSqM) * 0.62;
-          const threshold = Math.max(12, Math.max(vbRad, obRad));
-          if (
-            Math.abs(vb.centerLat - ob.centerLat) > 0.0009 ||
-            Math.abs(vb.centerLon - ob.centerLon) > 0.0014
-          ) {
-            continue;
+      if (combined.length === 0) {
+        combined = vecBuildings;
+      } else {
+        const extra = vecBuildings.filter((vb) => {
+          const vbRad = Math.sqrt(vb.areaSqM) * 0.55;
+          for (const ob of combined) {
+            const obRad = Math.sqrt(ob.areaSqM) * 0.62;
+            const threshold = Math.max(12, Math.max(vbRad, obRad));
+            if (
+              Math.abs(vb.centerLat - ob.centerLat) > 0.0009 ||
+              Math.abs(vb.centerLon - ob.centerLon) > 0.0014
+            ) {
+              continue;
+            }
+            const d = haversineMeters(
+              { lat: vb.centerLat, lon: vb.centerLon },
+              { lat: ob.centerLat, lon: ob.centerLon }
+            );
+            if (d < threshold) return false;
           }
-          const d = haversineMeters(
-            { lat: vb.centerLat, lon: vb.centerLon },
-            { lat: ob.centerLat, lon: ob.centerLon }
-          );
-          if (d < threshold) return false;
+          return true;
+        });
+        if (extra.length > 0) {
+          combined = [...combined, ...extra];
         }
-        return true;
-      });
-      if (extra.length > 0) {
-        combined = [...combined, ...extra];
       }
     }
 
@@ -1052,10 +1052,12 @@ export class World3DLayer implements maplibregl.CustomLayerInterface {
       );
     }
 
-    // 0b. Detailed Architectural OSM 3D Buildings (fades out at close zoom only when aerial imagery is present at focus)
+    // 0b. Detailed Architectural OSM 3D Buildings (fades out at close zoom when aerial imagery is present at focus)
     if (this.buildingsGpuMesh && this.buildingsBatch) {
       const hasAerialImagery =
         this.state.isOnline ||
+        hasAerialImageryAt(focus.lat, focus.lon) ||
+        hasAerialImageryAt(mapCenter.lat, mapCenter.lon) ||
         (this.state.hasOfflineAerial && hasLocalAerialCoverAt(focus.lat, focus.lon));
       const isPhotorealisticAerial =
         hasAerialImagery &&

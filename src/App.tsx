@@ -132,6 +132,7 @@ import {
   unlockAudioPlayback,
 } from './engines/voice/voiceSystem';
 import {
+  extractVoiceSearchQuery,
   parseYesNoResponse,
   speakAndWait,
   startVoiceListening,
@@ -308,6 +309,8 @@ export default function App() {
   const [voiceTargetPlace, setVoiceTargetPlace] = useState<PlaceResult | null>(null);
   const voiceListenRef = useRef<VoiceListenHandle | null>(null);
   const voiceSessionRef = useRef<number>(0);
+  const voiceRoutePromiseRef = useRef<Promise<RouteOption | null> | null>(null);
+  const voiceResolvedRouteRef = useRef<RouteOption | null>(null);
 
   // Real 3D OSM Traffic Signs (offline IndexedDB + live Overpass corridor cache)
   const [osmTrafficSigns, setOsmTrafficSigns] = useState<TrafficSignItem[]>([]);
@@ -1294,6 +1297,10 @@ export default function App() {
       unlockAudioPlayback();
       let activeRoute = routeOverride ?? selectedRoute;
       if (!activeRoute) return;
+      if (routeOverride) {
+        setRoutes((prev) => (prev.some((r) => r.id === routeOverride.id) ? prev : [routeOverride, ...prev]));
+        setSelectedRouteId(routeOverride.id);
+      }
 
       if (!routeOverride) {
         let liveOrigin = gps.position;
@@ -1408,6 +1415,8 @@ export default function App() {
       voiceSessionRef.current += 1;
       voiceListenRef.current?.stop(false);
       voiceListenRef.current = null;
+      voiceRoutePromiseRef.current = null;
+      voiceResolvedRouteRef.current = null;
       stopSpeaking();
       setVoicePhase('idle');
       setVoiceTranscript('');
@@ -1425,9 +1434,9 @@ export default function App() {
                 : 'Navigation cancelled.';
         void speakTextWithStatus(
           cancelMsg,
-          settings.voice.language,
+          settings.language,
           settings.voice.volume,
-          settings.voice.voiceName
+          settings.voice.language === settings.language ? settings.voice.voiceName : undefined
         );
       }
     },
@@ -1450,9 +1459,14 @@ export default function App() {
         cancelVoiceSearch(false);
         return;
       }
+      const pendingPromise = voiceRoutePromiseRef.current;
+      let resolvedRoute = voiceResolvedRouteRef.current;
+
       voiceSessionRef.current += 1;
       voiceListenRef.current?.stop(false);
       voiceListenRef.current = null;
+      voiceRoutePromiseRef.current = null;
+      voiceResolvedRouteRef.current = null;
       stopSpeaking();
       setVoicePhase('idle');
       setVoiceTranscript('');
@@ -1463,15 +1477,27 @@ export default function App() {
       if (settings.voice.enabled) {
         void speakTextWithStatus(
           t.voiceStartingNav,
-          settings.voice.language,
+          settings.language,
           settings.voice.volume,
-          settings.voice.voiceName
+          settings.voice.language === settings.language ? settings.voice.voiceName : undefined
         );
       }
 
-      await startNavigation();
+      if (!resolvedRoute && pendingPromise) {
+        resolvedRoute = await pendingPromise.catch(() => null);
+      }
+      if (!resolvedRoute) {
+        resolvedRoute = await calculateRouteTo(place, undefined, {
+          fitCamera: false,
+          searchQuery: lastSelectedQueryRef.current ?? place.name,
+        });
+      }
+      if (resolvedRoute) {
+        await startNavigation(resolvedRoute);
+      }
     },
     [
+      calculateRouteTo,
       cancelVoiceSearch,
       settings.language,
       settings.voice,
@@ -1490,6 +1516,8 @@ export default function App() {
     const sessionId = ++voiceSessionRef.current;
     voiceListenRef.current?.stop(false);
     voiceListenRef.current = null;
+    voiceRoutePromiseRef.current = null;
+    voiceResolvedRouteRef.current = null;
     stopSpeaking();
     setVoiceTranscript('');
     setVoiceError(null);
@@ -1524,19 +1552,22 @@ export default function App() {
       onResult: async (spokenText) => {
         if (voiceSessionRef.current !== sessionId) return;
         voiceListenRef.current = null;
-        const cleanText = spokenText.trim();
-        if (!cleanText) {
+        const rawClean = spokenText.trim();
+        const searchQuery = extractVoiceSearchQuery(rawClean) || rawClean;
+        if (!searchQuery) {
           setVoiceError(t.voiceNoSpeech);
           setVoicePhase('error');
           return;
         }
 
-        setVoiceTranscript(cleanText);
+        lastSelectedQueryRef.current = searchQuery;
+        setVoiceInjectedQuery((prev) => ({ text: searchQuery, seq: (prev?.seq ?? 0) + 1 }));
+        setVoiceTranscript(searchQuery);
         setVoicePhase('searching');
 
         try {
           const searchRes = await searchPlaces({
-            query: cleanText,
+            query: searchQuery,
             near: gps.position ?? standbyPosition,
             limit: 5,
             offlineOnly: isOnline === false,
@@ -1550,9 +1581,9 @@ export default function App() {
             if (settings.voice.enabled) {
               await speakAndWait(
                 t.voiceNotFound,
-                settings.voice.language,
+                settings.language,
                 settings.voice.volume,
-                settings.voice.voiceName
+                settings.voice.language === settings.language ? settings.voice.voiceName : undefined
               );
             }
             return;
@@ -1561,18 +1592,29 @@ export default function App() {
           const bestPlace = searchRes.results[0];
           setVoiceTargetPlace(bestPlace);
           setSelectedPlace(bestPlace);
+          setRoutes([]);
+          setSelectedRouteId(null);
           setFollowCar(false);
           setIsNavigating(false);
           setHasArrived(false);
           mapRef.current?.flyTo([bestPlace.lon, bestPlace.lat], 16.0, settings.map.defaultPitch);
 
-          // Calculate route preview immediately so it's ready when user confirms
-          void calculateRouteTo(bestPlace, undefined, { searchQuery: cleanText });
+          // Calculate route preview immediately and track its promise so confirm-start always has the resolved route
+          voiceResolvedRouteRef.current = null;
+          const routePromise = calculateRouteTo(bestPlace, undefined, { searchQuery })
+            .then((resolved) => {
+              if (voiceSessionRef.current === sessionId) {
+                voiceResolvedRouteRef.current = resolved;
+              }
+              return resolved;
+            })
+            .catch(() => null);
+          voiceRoutePromiseRef.current = routePromise;
 
           setVoicePhase('confirming');
 
-          // Confirmation dialogue in user's language
-          const placeDisplayName = bestPlace.name || cleanText;
+          // Confirmation dialogue in user's UI language
+          const placeDisplayName = bestPlace.name || searchQuery;
           const confirmPrompt =
             settings.language === 'ar'
               ? `وجدت ${placeDisplayName}. هل تريد الانطلاق؟`
@@ -1585,56 +1627,69 @@ export default function App() {
           if (settings.voice.enabled) {
             await speakAndWait(
               confirmPrompt,
-              settings.voice.language,
+              settings.language,
               settings.voice.volume,
-              settings.voice.voiceName
+              settings.voice.language === settings.language ? settings.voice.voiceName : undefined
             );
+            // Allow Android audio focus / speaker output to settle before opening the confirm mic
+            await new Promise((resolve) => window.setTimeout(resolve, 320));
           }
 
           if (voiceSessionRef.current !== sessionId) return;
 
-          // Transition to listening for confirmation
-          setVoicePhase('listening-confirm');
+          const startConfirmListening = (retried: boolean) => {
+            if (voiceSessionRef.current !== sessionId) return;
+            setVoicePhase('listening-confirm');
 
-          const confirmHandle = startVoiceListening(settings.language, {
-            mode: 'confirm',
-            silenceTimeoutMs: 2200,
-            onInterim: (interimText) => {
-              if (voiceSessionRef.current !== sessionId) return;
-              setVoiceTranscript(interimText);
-              const verdict = parseYesNoResponse(interimText);
-              if (verdict === 'yes') {
-                confirmHandle?.stop(false);
-                void handleConfirmVoiceNavigation(bestPlace);
-              } else if (verdict === 'no') {
-                confirmHandle?.stop(false);
-                cancelVoiceSearch(true);
-              }
-            },
-            onResult: (finalText) => {
-              if (voiceSessionRef.current !== sessionId) return;
-              voiceListenRef.current = null;
-              const verdict = parseYesNoResponse(finalText);
-              if (verdict === 'yes') {
-                void handleConfirmVoiceNavigation(bestPlace);
-              } else if (verdict === 'no') {
-                cancelVoiceSearch(true);
-              } else {
+            const confirmHandle = startVoiceListening(settings.language, {
+              mode: 'confirm',
+              silenceTimeoutMs: 2200,
+              onInterim: (interimText) => {
+                if (voiceSessionRef.current !== sessionId) return;
+                setVoiceTranscript(interimText);
+                const verdict = parseYesNoResponse(interimText);
+                if (verdict === 'yes') {
+                  confirmHandle?.stop(false);
+                  void handleConfirmVoiceNavigation(bestPlace);
+                } else if (verdict === 'no') {
+                  confirmHandle?.stop(false);
+                  cancelVoiceSearch(true);
+                }
+              },
+              onResult: (finalText) => {
+                if (voiceSessionRef.current !== sessionId) return;
+                voiceListenRef.current = null;
+                setVoiceTranscript(finalText);
+                const verdict = parseYesNoResponse(finalText);
+                if (verdict === 'yes') {
+                  void handleConfirmVoiceNavigation(bestPlace);
+                } else if (verdict === 'no') {
+                  cancelVoiceSearch(true);
+                } else if (!retried) {
+                  window.setTimeout(() => startConfirmListening(true), 250);
+                } else {
+                  setVoicePhase('confirming');
+                }
+              },
+              onError: (errCode) => {
+                if (voiceSessionRef.current !== sessionId) return;
+                voiceListenRef.current = null;
+                if (!retried && (errCode === 'no-speech' || errCode === 'service-unavailable')) {
+                  window.setTimeout(() => startConfirmListening(true), 300);
+                  return;
+                }
                 setVoicePhase('confirming');
-              }
-            },
-            onError: () => {
-              if (voiceSessionRef.current !== sessionId) return;
-              voiceListenRef.current = null;
-              setVoicePhase('confirming');
-            },
-          });
+              },
+            });
 
-          if (voiceSessionRef.current === sessionId) {
-            voiceListenRef.current = confirmHandle;
-          } else {
-            confirmHandle?.stop(false);
-          }
+            if (voiceSessionRef.current === sessionId) {
+              voiceListenRef.current = confirmHandle;
+            } else {
+              confirmHandle?.stop(false);
+            }
+          };
+
+          startConfirmListening(false);
         } catch {
           if (voiceSessionRef.current !== sessionId) return;
           setVoicePhase('not-found');
@@ -1677,6 +1732,9 @@ export default function App() {
   const stopNavigation = useCallback(() => {
     routeRequestSeqRef.current += 1;
     lastSelectedQueryRef.current = null;
+    voiceRoutePromiseRef.current = null;
+    voiceResolvedRouteRef.current = null;
+    setVoiceInjectedQuery((prev) => ({ text: '', seq: (prev?.seq ?? 0) + 1 }));
     setIsNavigating(false);
     setFollowCar(false);
     setHasArrived(false);
@@ -3382,7 +3440,7 @@ export default function App() {
         lang={settings.language}
         near={searchNear}
         isOnline={isOnline}
-        externalQuery={voiceInjectedQuery?.text}
+        externalQuery={voiceInjectedQuery}
         onSelectPlace={handleSelectPlace}
         onStartVoiceSearch={() => {
           setDrawer('none');

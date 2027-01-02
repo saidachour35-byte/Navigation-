@@ -662,16 +662,16 @@ function getDefaultWallPalette(b: OsmBuildingFeature, isDark: boolean): [number,
     return [0.28, 0.34, 0.43];
   }
 
-  // Day architectural facade variation: clean limestone, pale slate, muted sandstone (never garish stripes)
+  // Day architectural facade variation: warm muted limestone, slate, sandstone (avoid bright chalky white)
   if (isTall || t === 'office' || t === 'commercial' || t === 'hotel') {
-    return hash > 0.5 ? [0.58, 0.68, 0.78] : [0.66, 0.74, 0.82];
+    return hash > 0.5 ? [0.52, 0.63, 0.75] : [0.59, 0.68, 0.78];
   }
-  if (t === 'industrial' || t === 'warehouse') return [0.72, 0.75, 0.78];
-  if (t === 'church' || t === 'cathedral') return [0.76, 0.73, 0.68];
-  if (hash > 0.75) return [0.74, 0.68, 0.63]; // Muted brick-slate
-  if (hash > 0.45) return [0.85, 0.84, 0.81]; // Soft architectural limestone
-  if (hash > 0.2) return [0.81, 0.82, 0.84]; // Pale grey stone
-  return [0.77, 0.8, 0.84]; // Cool light concrete
+  if (t === 'industrial' || t === 'warehouse') return [0.64, 0.67, 0.71];
+  if (t === 'church' || t === 'cathedral') return [0.68, 0.65, 0.60];
+  if (hash > 0.72) return [0.68, 0.61, 0.56]; // Warm muted brick-clay
+  if (hash > 0.42) return [0.74, 0.72, 0.67]; // Warm architectural stone
+  if (hash > 0.18) return [0.70, 0.72, 0.75]; // Medium cool stone
+  return [0.66, 0.70, 0.76]; // Slate concrete
 }
 
 function getDefaultRoofPalette(b: OsmBuildingFeature, isDark: boolean): [number, number, number] {
@@ -682,7 +682,7 @@ function getDefaultRoofPalette(b: OsmBuildingFeature, isDark: boolean): [number,
   if (b.roofShape === 'flat') {
     const isTall = b.levelsCount >= 7 || b.wallHeightM >= 21;
     if (isDark) return isTall ? [0.14, 0.2, 0.3] : [0.18, 0.22, 0.29];
-    return isTall ? [0.32, 0.38, 0.46] : [0.42, 0.46, 0.51];
+    return isTall ? [0.27, 0.33, 0.42] : [0.35, 0.39, 0.45];
   }
   // Explicitly tagged pitched/dome roofs without roof:colour use neutral slate grey
   // — NEVER guess red/brown terracotta clay tiles without real OSM roof:colour data.
@@ -832,6 +832,10 @@ export function buildDetailedBuildingsBatch(
       const wallN: [number, number, number] = [nx, ny, 0];
 
       if (!drawBandedWalls) {
+        const plinthH = Math.min(0.48, b.wallHeightM * 0.14);
+        const trimH = Math.min(0.32, b.wallHeightM * 0.11);
+        const zBaseTop = zMin + plinthH;
+        const zTrimBot = Math.max(zBaseTop + 0.3, zWallTop - trimH);
         pushQuad(
           pos,
           norm,
@@ -839,10 +843,36 @@ export function buildDetailedBuildingsBatch(
           emit,
           [a[0], a[1], zMin],
           [c[0], c[1], zMin],
+          [c[0], c[1], zBaseTop],
+          [a[0], a[1], zBaseTop],
+          wallN,
+          plinthRgb,
+          0
+        );
+        pushQuad(
+          pos,
+          norm,
+          col,
+          emit,
+          [a[0], a[1], zBaseTop],
+          [c[0], c[1], zBaseTop],
+          [c[0], c[1], zTrimBot],
+          [a[0], a[1], zTrimBot],
+          wallN,
+          wallRgb,
+          0
+        );
+        pushQuad(
+          pos,
+          norm,
+          col,
+          emit,
+          [a[0], a[1], zTrimBot],
+          [c[0], c[1], zTrimBot],
           [c[0], c[1], zWallTop],
           [a[0], a[1], zWallTop],
           wallN,
-          wallRgb,
+          roofRgb,
           0
         );
         continue;

@@ -1056,43 +1056,9 @@ function loadSubgraph(
   maxLat: number,
   minLon: number,
   maxLon: number,
-  prefs: RoutingPreferences,
-  hierarchicalEndpoints?: { origin: GeoPoint; destination: GeoPoint; localRadiusDeg?: number }
+  prefs: RoutingPreferences
 ): Subgraph {
-  const rDeg = hierarchicalEndpoints?.localRadiusDeg ?? 0.045;
-  const sql = hierarchicalEndpoints
-    ? `SELECT
-         s.osm_way_id,
-         s.from_osm_node_id,
-         s.to_osm_node_id,
-         s.from_lat,
-         s.from_lon,
-         s.to_lat,
-         s.to_lon,
-         s.dist_m,
-         w.highway,
-         w.name,
-         w.ref,
-         w.destination,
-         w.oneway,
-         w.maxspeed,
-         w.access,
-         w.motor_vehicle,
-         w.bicycle,
-         w.foot,
-         w.surface,
-         w.toll,
-         w.junction
-       FROM road_segments s
-       JOIN road_ways w ON w.osm_way_id = s.osm_way_id
-       WHERE s.from_lat BETWEEN ? AND ?
-         AND s.from_lon BETWEEN ? AND ?
-         AND (
-           w.highway IN ('motorway','motorway_link','trunk','trunk_link','primary','primary_link','secondary','secondary_link','tertiary','tertiary_link','ferry')
-           OR (s.from_lat BETWEEN ? AND ? AND s.from_lon BETWEEN ? AND ?)
-           OR (s.from_lat BETWEEN ? AND ? AND s.from_lon BETWEEN ? AND ?)
-         )`
-    : `SELECT
+  const sql = `SELECT
          s.osm_way_id,
          s.from_osm_node_id,
          s.to_osm_node_id,
@@ -1118,22 +1084,7 @@ function loadSubgraph(
        JOIN road_ways w ON w.osm_way_id = s.osm_way_id
        WHERE s.from_lat BETWEEN ? AND ?
          AND s.from_lon BETWEEN ? AND ?`;
-  const bind: SqlValue[] = hierarchicalEndpoints
-    ? [
-        minLat,
-        maxLat,
-        minLon,
-        maxLon,
-        hierarchicalEndpoints.origin.lat - rDeg,
-        hierarchicalEndpoints.origin.lat + rDeg,
-        hierarchicalEndpoints.origin.lon - rDeg * 1.4,
-        hierarchicalEndpoints.origin.lon + rDeg * 1.4,
-        hierarchicalEndpoints.destination.lat - rDeg,
-        hierarchicalEndpoints.destination.lat + rDeg,
-        hierarchicalEndpoints.destination.lon - rDeg * 1.4,
-        hierarchicalEndpoints.destination.lon + rDeg * 1.4,
-      ]
-    : [minLat, maxLat, minLon, maxLon];
+  const bind: SqlValue[] = [minLat, maxLat, minLon, maxLon];
   const rows = execRows(db, sql, bind);
 
   const adj = new Map<number, AdjEdge[]>();
@@ -1302,6 +1253,25 @@ function findNearestNode(
   return best;
 }
 
+function findNearestNodes(
+  nodes: Map<number, GeoPoint>,
+  adj: Map<number, AdjEdge[]>,
+  target: GeoPoint,
+  maxDistM = 1500,
+  limit = 5
+): Array<{ nodeId: number; point: GeoPoint; distM: number }> {
+  const cands: Array<{ nodeId: number; point: GeoPoint; distM: number }> = [];
+  for (const [id, c] of nodes.entries()) {
+    if (!adj.has(id)) continue;
+    const d = haversineMeters(target, c);
+    if (d <= maxDistM) {
+      cands.push({ nodeId: id, point: c, distM: d });
+    }
+  }
+  cands.sort((a, b) => a.distM - b.distM);
+  return cands.slice(0, limit);
+}
+
 function runStateAStar(params: {
   graph: Subgraph;
   startNodeId: number;
@@ -1310,6 +1280,7 @@ function runStateAStar(params: {
   initialPrevWayId?: number;
   penalizedEdges?: Set<string>;
   maxStates?: number;
+  mode?: 'balanced' | 'shortest';
 }): {
   found: boolean;
   distanceM: number;
@@ -1322,6 +1293,7 @@ function runStateAStar(params: {
   restrictionsBlockedCount: number;
 } {
   const { graph, startNodeId, endNodeId, prefs } = params;
+  const mode = params.mode ?? 'balanced';
   const maxStates = params.maxStates ?? 120_000;
   const destCoord = graph.nodes.get(endNodeId);
   const startCoord = graph.nodes.get(startNodeId);
@@ -1339,7 +1311,14 @@ function runStateAStar(params: {
     };
   }
 
-  const maxSpeedMs = prefs.vehicle === 'pedestrian' ? 1.5 : prefs.vehicle === 'bicycle' ? 5.5 : 130 / 3.6;
+  const maxSpeedMs =
+    mode === 'shortest'
+      ? 1.0
+      : prefs.vehicle === 'pedestrian'
+        ? 1.5
+        : prefs.vehicle === 'bicycle'
+          ? 5.5
+          : 130 / 3.6;
   const startKey = `${params.initialPrevWayId ?? 0}:${startNodeId}`;
   const open = new MinHeap();
   const gScore = new Map<string, number>();
@@ -1410,6 +1389,11 @@ function runStateAStar(params: {
     const forbidden = curr.prevWayId !== 0 ? graph.noTurns.get(rKey) : undefined;
     const onlyAllowed = curr.prevWayId !== 0 ? graph.onlyTurns.get(rKey) : undefined;
 
+    const prevStep = cameFrom.get(curr.stateKey);
+    const currCoord = graph.nodes.get(curr.nodeId);
+    const prevCoord = prevStep?.prevKey ? graph.nodes.get(cameFrom.get(prevStep.prevKey)?.nodeId ?? -1) : undefined;
+    const inBearing = prevCoord && currCoord ? bearingDeg(prevCoord, currCoord) : null;
+
     for (const edge of outEdges) {
       if (curr.prevWayId !== 0) {
         if (forbidden && forbidden.has(edge.wayId)) {
@@ -1421,7 +1405,23 @@ function runStateAStar(params: {
           continue;
         }
       }
-      let cost = edge.durationS;
+      let cost: number;
+      if (mode === 'shortest') {
+        cost = edge.distM * (edge.maxspeedKmh <= 16 ? 1.2 : 1.0);
+      } else {
+        const motorwayAccessPenalty = edge.isMotorway ? 35 : 0;
+        const distPenalty = (prefs.vehicle === 'car' || prefs.vehicle === 'motorcycle') ? edge.distM * 0.024 : 0;
+        cost = edge.durationS + motorwayAccessPenalty + distPenalty;
+      }
+      if (inBearing !== null && currCoord) {
+        const outBearing = bearingDeg(currCoord, { lat: edge.toLat, lon: edge.toLon });
+        const turnDeg = Math.abs(angleDeltaDeg(inBearing, outBearing));
+        if (turnDeg >= 132) {
+          cost += mode === 'shortest' ? 45.0 : 14.0;
+        } else if (turnDeg >= 48) {
+          cost += mode === 'shortest' ? 12.0 : 3.5;
+        }
+      }
       if (prefs.avoidTolls && edge.isToll) cost *= 8;
       if (prefs.avoidFerries && edge.isFerry) cost *= 12;
       if (prefs.avoidUnpaved && edge.isUnpaved) cost *= 5;
@@ -1586,8 +1586,8 @@ async function computeLocalRoutes(req: LocalSqliteRouteRequest): Promise<RouteOp
   if (activeIds.length === 0) return null;
 
   const tripDistM = haversineMeters(req.origin, req.destination);
-  const useHierarchical = tripDistM > 18_000 && req.preferences.vehicle !== 'pedestrian';
-  const paddings = [0.025, 0.06, 0.14];
+  const useHierarchical = false;
+  const paddings = [0.035, 0.08, 0.16];
   for (const regionId of activeIds) {
     const db = openDbForRegion(regionId, pool);
     if (!db) continue;
@@ -1604,79 +1604,131 @@ async function computeLocalRoutes(req: LocalSqliteRouteRequest): Promise<RouteOp
         maxLat,
         minLon,
         maxLon,
-        req.preferences,
-        useHierarchical ? { origin: req.origin, destination: req.destination } : undefined
+        req.preferences
       );
-      if (graph.segmentCount === 0 && useHierarchical) {
-        graph = loadSubgraph(db, minLat, maxLat, minLon, maxLon, req.preferences);
-      }
       if (graph.segmentCount === 0) continue;
 
-      const sNode = findNearestNode(graph.nodes, graph.adj, req.origin, 1500);
-      const eNode = findNearestNode(graph.nodes, graph.adj, req.destination, 2500);
-      if (!sNode || !eNode) continue;
+      const sCands = findNearestNodes(graph.nodes, graph.adj, req.origin, 1500, 4);
+      const eCands = findNearestNodes(graph.nodes, graph.adj, req.destination, 2500, 4);
+      if (sCands.length === 0 || eCands.length === 0) continue;
 
-      let res = runStateAStar({
-        graph,
-        startNodeId: sNode.nodeId,
-        endNodeId: eNode.nodeId,
-        prefs: req.preferences,
-        maxStates: useHierarchical ? 180_000 : 120_000,
-      });
-      if (!res.found && useHierarchical && pad === paddings[paddings.length - 1] && tripDistM <= 45_000) {
+      let chosenStart = sCands[0];
+      let chosenEnd = eCands[0];
+      let res: ReturnType<typeof runStateAStar> | null = null;
+      let bestScore = Infinity;
+
+      const pairs: Array<{ s: typeof sCands[number]; e: typeof eCands[number]; snapSum: number }> = [];
+      for (const s of sCands) {
+        for (const e of eCands) {
+          pairs.push({ s, e, snapSum: s.distM + e.distM });
+        }
+      }
+      pairs.sort((a, b) => a.snapSum - b.snapSum);
+
+      let pairAttempts = 0;
+      for (const pair of pairs) {
+        if (pairAttempts++ >= 6) break;
+        const candidateRes = runStateAStar({
+          graph,
+          startNodeId: pair.s.nodeId,
+          endNodeId: pair.e.nodeId,
+          prefs: req.preferences,
+          maxStates: useHierarchical ? 180_000 : 120_000,
+          mode: 'balanced',
+        });
+        if (candidateRes.found) {
+          const score = candidateRes.durationS + candidateRes.distanceM * 0.025 + pair.snapSum / 3.5;
+          if (score < bestScore) {
+            bestScore = score;
+            res = candidateRes;
+            chosenStart = pair.s;
+            chosenEnd = pair.e;
+          }
+        }
+      }
+
+      if ((!res || !res.found) && useHierarchical && pad === paddings[paddings.length - 1] && tripDistM <= 45_000) {
         // Fallback to full street graph if arterial corridor was disconnected
         graph = loadSubgraph(db, minLat, maxLat, minLon, maxLon, req.preferences);
         const fsNode = findNearestNode(graph.nodes, graph.adj, req.origin, 1500);
         const feNode = findNearestNode(graph.nodes, graph.adj, req.destination, 2500);
         if (fsNode && feNode) {
-          res = runStateAStar({ graph, startNodeId: fsNode.nodeId, endNodeId: feNode.nodeId, prefs: req.preferences });
+          chosenStart = fsNode;
+          chosenEnd = feNode;
+          res = runStateAStar({ graph, startNodeId: fsNode.nodeId, endNodeId: feNode.nodeId, prefs: req.preferences, mode: 'balanced' });
         }
       }
-      if (!res.found) continue;
+      if (!res || !res.found) continue;
+
+      let primaryRes = res;
+      let altRes: typeof res | null = null;
+      const shortRes = runStateAStar({
+        graph,
+        startNodeId: chosenStart.nodeId,
+        endNodeId: chosenEnd.nodeId,
+        prefs: req.preferences,
+        maxStates: useHierarchical ? 140_000 : 100_000,
+        mode: 'shortest',
+      });
+      if (
+        shortRes.found &&
+        shortRes.distanceM <= res.distanceM * 0.90 &&
+        res.distanceM - shortRes.distanceM >= 300 &&
+        shortRes.durationS <= res.durationS * 1.45 + 180
+      ) {
+        primaryRes = shortRes;
+        altRes = res;
+      } else if (shortRes.found && Math.abs(shortRes.distanceM - res.distanceM) > 200) {
+        altRes = shortRes;
+      }
 
       const summary =
-        res.edges.find((e) => e.name)?.name || res.edges.find((e) => e.ref)?.ref || 'Local SQLite Route';
+        primaryRes.edges.find((e) => e.name)?.name ||
+        primaryRes.edges.find((e) => e.ref)?.ref ||
+        'Local SQLite Route';
       const primary: RouteOption = {
         id: `sqlite-primary-${regionId}`,
         summary,
-        coordinates: res.coordinates,
-        distanceMeters: res.distanceM,
-        durationSeconds: res.durationS,
-        maneuvers: buildManeuvers(res.nodeIds, res.edges, graph.nodes),
+        coordinates: primaryRes.coordinates,
+        distanceMeters: primaryRes.distanceM,
+        durationSeconds: primaryRes.durationS,
+        maneuvers: buildManeuvers(primaryRes.nodeIds, primaryRes.edges, graph.nodes),
         engine: 'offline-graph',
         isPrimary: true,
-        hasToll: res.hasToll,
-        hasFerry: res.hasFerry,
+        hasToll: primaryRes.hasToll,
+        hasFerry: primaryRes.hasFerry,
       };
       const out: RouteOption[] = [primary];
 
-      if (res.nodeIds.length >= 4) {
+      if (!altRes && primaryRes.nodeIds.length >= 4) {
         const penalized = new Set<string>();
-        for (let i = 0; i < res.nodeIds.length - 1; i++) {
-          penalized.add(`${res.nodeIds[i]}:${res.nodeIds[i + 1]}`);
+        for (let i = 0; i < primaryRes.nodeIds.length - 1; i++) {
+          penalized.add(`${primaryRes.nodeIds[i]}:${primaryRes.nodeIds[i + 1]}`);
         }
-        const alt = runStateAStar({
+        const candAlt = runStateAStar({
           graph,
-          startNodeId: sNode.nodeId,
-          endNodeId: eNode.nodeId,
+          startNodeId: chosenStart.nodeId,
+          endNodeId: chosenEnd.nodeId,
           prefs: req.preferences,
           penalizedEdges: penalized,
           maxStates: 80_000,
         });
-        if (alt.found && Math.abs(alt.distanceM - res.distanceM) > 120) {
-          out.push({
-            id: `sqlite-alt-${regionId}`,
-            summary: alt.edges.find((e) => e.name)?.name || 'Alternative SQLite Route',
-            coordinates: alt.coordinates,
-            distanceMeters: alt.distanceM,
-            durationSeconds: alt.durationS,
-            maneuvers: buildManeuvers(alt.nodeIds, alt.edges, graph.nodes),
-            engine: 'offline-graph',
-            isPrimary: false,
-            hasToll: alt.hasToll,
-            hasFerry: alt.hasFerry,
-          });
-        }
+        if (candAlt.found) altRes = candAlt;
+      }
+
+      if (altRes && altRes.found && Math.abs(altRes.distanceM - primaryRes.distanceM) > 120) {
+        out.push({
+          id: `sqlite-alt-${regionId}`,
+          summary: altRes.edges.find((e) => e.name)?.name || 'Alternative SQLite Route',
+          coordinates: altRes.coordinates,
+          distanceMeters: altRes.distanceM,
+          durationSeconds: altRes.durationS,
+          maneuvers: buildManeuvers(altRes.nodeIds, altRes.edges, graph.nodes),
+          engine: 'offline-graph',
+          isPrimary: false,
+          hasToll: altRes.hasToll,
+          hasFerry: altRes.hasFerry,
+        });
       }
 
       return out;

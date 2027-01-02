@@ -187,6 +187,24 @@ export async function downloadAndInstallLibrescootRegion(
 
   const pkgKey = `ls:${region.id}`;
   const proxyUrl = `/api/librescoot/proxy/${encodeURIComponent(region.id)}`;
+  const isSafeDirectUrl = (raw?: string | null): boolean => {
+    if (!raw) return false;
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'https:') return false;
+      const h = u.hostname.toLowerCase();
+      return (
+        h === 'github.com' ||
+        h === 'objects.githubusercontent.com' ||
+        h === 'release-assets.githubusercontent.com' ||
+        h === 'downloads.librescoot.org'
+      );
+    } catch {
+      return false;
+    }
+  };
+  let activeDownloadUrl = proxyUrl;
+  let usingDirectFallback = false;
   const opfsDir = await getOpfsDir();
 
   let meta = await getMeta(pkgKey);
@@ -256,12 +274,43 @@ export async function downloadAndInstallLibrescootRegion(
         throw new DOMException('Aborted', 'AbortError');
       }
       const rangeEnd = Math.min(totalExpected - 1, offset + CHUNK_BYTES - 1);
-      const res = await fetch(proxyUrl, {
-        headers: {
-          Range: `bytes=${offset}-${rangeEnd}`,
-        },
-        signal,
-      });
+      let res: Response;
+      try {
+        res = await fetch(activeDownloadUrl, {
+          headers: {
+            Range: `bytes=${offset}-${rangeEnd}`,
+          },
+          signal,
+        });
+      } catch (fetchErr) {
+        if (
+          !usingDirectFallback &&
+          isSafeDirectUrl(region.downloadUrl) &&
+          !(fetchErr instanceof DOMException && fetchErr.name === 'AbortError')
+        ) {
+          activeDownloadUrl = region.downloadUrl!;
+          usingDirectFallback = true;
+          res = await fetch(activeDownloadUrl, {
+            headers: {
+              Range: `bytes=${offset}-${rangeEnd}`,
+            },
+            signal,
+          });
+        } else {
+          throw fetchErr;
+        }
+      }
+
+      if (res.status === 404 && !usingDirectFallback && isSafeDirectUrl(region.downloadUrl)) {
+        activeDownloadUrl = region.downloadUrl!;
+        usingDirectFallback = true;
+        res = await fetch(activeDownloadUrl, {
+          headers: {
+            Range: `bytes=${offset}-${rangeEnd}`,
+          },
+          signal,
+        });
+      }
 
       const hdrSha = res.headers.get('x-librescoot-sha256');
       if (hdrSha && /^[a-f0-9]{64}$/i.test(hdrSha.trim())) {
@@ -514,6 +563,7 @@ export async function downloadAndInstallLibrescootRegion(
   registerLocalMbtilesRegion(summary);
 
   const now = Date.now();
+  const hasRoutingSqlite = false;
   const record: DownloadedRegionRecord = {
     id: region.id,
     name: region.name[lang] || region.name.en,
@@ -552,7 +602,9 @@ export async function downloadAndInstallLibrescootRegion(
         sampleTileOk: integrity.sampleTileOk,
         sampleZoom: summary.maxZoom,
       },
-      failureReasons: [],
+      failureReasons: hasRoutingSqlite
+        ? []
+        : ['No regional SQLite OSM routing DB installed (oneway/turn restrictions require .sqlite package).'],
     },
     sourceType: 'librescoot-mbtiles',
     pmtilesTileType: 'mvt',
@@ -568,6 +620,12 @@ export async function downloadAndInstallLibrescootRegion(
       : 'MBTiles without embedded geocoding tables',
     extractionMode: 'librescoot-mbtiles',
     coverageComplete: true,
+    embeddedGeocodingCounts: {
+      places: summary.placesCount,
+      streets: summary.streetsCount,
+      postcodes: summary.postcodesCount,
+      hasGeocodingTables: summary.hasGeocodingTables,
+    },
   };
 
   await saveRegionRecord(record);

@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Download,
+  Info,
   MapPin,
   Pause,
   Play,
@@ -13,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { BBox, DownloadedRegionRecord, RegionProgress, SupportedLanguage } from '../types/navigation';
 import type { LibrescootLiveRegion } from '../engines/storage/librescootCatalog';
+import { countStoredGlyphs } from '../engines/storage/offlineDb';
 import { formatBytes } from '../utils/geo';
 
 export interface LibrescootMapsSectionProps {
@@ -55,14 +58,33 @@ function getLabels(lang: SupportedLanguage) {
         update: 'تحديث',
         delete: 'حذف',
         view: 'عرض',
-        installed: 'مثبّت ومتحقق منه',
+        installedFull: 'مكتمل (خريطة + بحث + توجيه SQLite)',
+        installedMapOnly: 'خريطة وعناوين فقط (بدون توجيه SQLite)',
+        integrityReport: 'تقرير السلامة الحقيقي',
+        rptFileSize: 'حجم الملف',
+        rptTilesZoom: 'البلاطات ومستويات الزوم',
+        rptLayers: 'طبقات الخريطة',
+        rptPlaces: 'المدن والأماكن المدمجة',
+        rptStreets: 'الشوارع المدمجة',
+        rptPostcodes: 'الرموز البريدية',
+        rptAddressesLayer: 'طبقة أرقام المباني',
+        rptBuildingsLayer: 'طبقة المباني',
+        rptRoutingDb: 'قاعدة توجيه SQLite',
+        rptRoadGraph: 'عقد/حواف الطرق المحفوظة',
+        rptGlyphs: 'ملفات الخطوط المحفوظة أوفلاين',
+        rptCoverage: 'التغطية الجغرافية',
+        rptPresent: 'متوفرة',
+        rptMissing: 'غير متوفرة',
+        rptCorridorOnly: 'غير متوفرة (يتاح توجيه ممر قصير من البلاطات فقط)',
+        rptComplete: 'كاملة',
+        rptPartial: 'جزئية',
         updateAvailable: 'تحديث متاح',
         unavailable: 'غير متوفر حالياً',
         verifying: 'جارٍ التحقق من SHA-256 وSQLite والبلاطات...',
         paused: 'متوقف مؤقتاً',
         error: 'فشل التنزيل',
         offlineNote: 'غير متصل — الخرائط المثبّتة تعمل بالكامل بدون إنترنت.',
-        routingNote: 'محرك التوجيه الأوفلاين وقاعدة بيانات الطرق الحالية تبقى كما هي.',
+        routingNote: 'ملف MBTiles وحده يوفر الخريطة وفهرس العناوين المدمج فقط. التوجيه الكامل (اتجاه واحد ومنع الانعطاف) يتطلب قاعدة SQLite OSM.',
         serverCached: 'جاهز محلياً على الخادم',
         emptySection: 'لا توجد ملفات متاحة في هذا القسم حالياً.',
       };
@@ -86,14 +108,33 @@ function getLabels(lang: SupportedLanguage) {
         update: 'Güncelle',
         delete: 'Sil',
         view: 'Göster',
-        installed: 'Yüklü ve doğrulandı',
+        installedFull: 'Tam (Harita + Arama + SQLite Rota)',
+        installedMapOnly: 'Sadece Harita & Adres (SQLite Rota yok)',
+        integrityReport: 'Gerçek bütünlük raporu',
+        rptFileSize: 'Dosya boyutu',
+        rptTilesZoom: 'Karo sayısı / Zoom',
+        rptLayers: 'Vektör katmanlar',
+        rptPlaces: 'Gömülü yerler',
+        rptStreets: 'Gömülü sokaklar',
+        rptPostcodes: 'Posta kodları',
+        rptAddressesLayer: 'Kapı no katmanı',
+        rptBuildingsLayer: 'Bina katmanı',
+        rptRoutingDb: 'SQLite rota DB',
+        rptRoadGraph: 'Yol düğüm/kenarları',
+        rptGlyphs: 'Kayıtlı çevrimdışı yazı tipleri',
+        rptCoverage: 'Coğrafi kapsama',
+        rptPresent: 'Mevcut',
+        rptMissing: 'Yok',
+        rptCorridorOnly: 'Yok (sadece kısa karo koridor rotası)',
+        rptComplete: 'Tam',
+        rptPartial: 'Kısmi',
         updateAvailable: 'Güncelleme var',
         unavailable: 'Şu anda mevcut değil',
         verifying: 'SHA-256, SQLite ve tile içeriği doğrulanıyor...',
         paused: 'Duraklatıldı',
         error: 'İndirme hatası',
         offlineNote: 'Çevrimdışı — yüklü haritalar internet olmadan çalışır.',
-        routingNote: 'Mevcut çevrimdışı rota motoru ve yol veritabanı korunur.',
+        routingNote: 'Tek başına MBTiles yalnızca harita ve gömülü adres dizinini içerir; tam rota için SQLite OSM veritabanı gerekir.',
         serverCached: 'Sunucuda hazır',
         emptySection: 'Bu bölümde şu anda indirilebilir dosya yok.',
       };
@@ -117,14 +158,33 @@ function getLabels(lang: SupportedLanguage) {
         update: 'Aktualisieren',
         delete: 'Löschen',
         view: 'Zeigen',
-        installed: 'Installiert & geprüft',
+        installedFull: 'Vollständig (Karte + Suche + SQLite-Routing)',
+        installedMapOnly: 'Nur Karte & Adressen (kein SQLite-Routing)',
+        integrityReport: 'Echter Prüfbericht',
+        rptFileSize: 'Dateigröße',
+        rptTilesZoom: 'Tiles & Zoomstufen',
+        rptLayers: 'Vektor-Layer',
+        rptPlaces: 'Eingebettete Orte',
+        rptStreets: 'Eingebettete Straßen',
+        rptPostcodes: 'Postleitzahlen',
+        rptAddressesLayer: 'Hausnummern-Layer',
+        rptBuildingsLayer: 'Gebäude-Layer',
+        rptRoutingDb: 'SQLite-Routing-DB',
+        rptRoadGraph: 'Straßen-Knoten / Kanten',
+        rptGlyphs: 'Gespeicherte Offline-Fonts',
+        rptCoverage: 'Abdeckung',
+        rptPresent: 'Vorhanden',
+        rptMissing: 'Nicht vorhanden',
+        rptCorridorOnly: 'Nicht vorhanden (nur kurzes Korridor-Routing aus Tiles)',
+        rptComplete: 'Vollständig',
+        rptPartial: 'Teilweise',
         updateAvailable: 'Update verfügbar',
         unavailable: 'Derzeit nicht verfügbar',
         verifying: 'SHA-256, SQLite & Vector-Tiles werden geprüft...',
         paused: 'Pausiert',
         error: 'Fehler beim Download',
         offlineNote: 'Offline — installierte Karten funktionieren vollständig ohne Internet.',
-        routingNote: 'Bestehende Offline-Routing-Engine bleibt unverändert erhalten.',
+        routingNote: 'MBTiles allein enthält nur Karte & eingebetteten Adressindex. Vollständiges Routing (Einbahnstraßen/Abbiegeverbote) erfordert eine SQLite-OSM-Datenbank.',
         serverCached: 'Auf Server zwischengespeichert',
         emptySection: 'Aktuell keine verfügbaren Dateien in diesem Bereich.',
       };
@@ -148,14 +208,33 @@ function getLabels(lang: SupportedLanguage) {
         update: 'Update',
         delete: 'Delete',
         view: 'View',
-        installed: 'Installed & verified',
+        installedFull: 'Complete (Map + Search + SQLite Routing)',
+        installedMapOnly: 'Map & Addresses only (no SQLite Routing)',
+        integrityReport: 'Real integrity report',
+        rptFileSize: 'File size',
+        rptTilesZoom: 'Tiles & zoom',
+        rptLayers: 'Vector layers',
+        rptPlaces: 'Embedded places',
+        rptStreets: 'Embedded streets',
+        rptPostcodes: 'Postcodes',
+        rptAddressesLayer: 'House-number layer',
+        rptBuildingsLayer: 'Buildings layer',
+        rptRoutingDb: 'SQLite routing DB',
+        rptRoadGraph: 'Road nodes / edges',
+        rptGlyphs: 'Stored offline font glyphs',
+        rptCoverage: 'Coverage',
+        rptPresent: 'Present',
+        rptMissing: 'Missing',
+        rptCorridorOnly: 'Missing (short vector-tile corridor routing only)',
+        rptComplete: 'Complete',
+        rptPartial: 'Partial',
         updateAvailable: 'Update available',
         unavailable: 'Currently unavailable',
         verifying: 'Verifying SHA-256, SQLite & vector tiles...',
         paused: 'Paused',
         error: 'Download failed',
         offlineNote: 'Offline — installed maps work completely without internet.',
-        routingNote: 'Existing offline routing engine and road database remain unchanged.',
+        routingNote: 'MBTiles alone provides map tiles and embedded address lookup. Full routing (oneway/turn restrictions) requires a regional SQLite OSM DB.',
         serverCached: 'Ready on local server',
         emptySection: 'No downloadable files currently in this section.',
       };
@@ -182,7 +261,13 @@ export function LibrescootMapsSection({
   const [showGermanStates, setShowGermanStates] = useState(true);
   const [showRegional, setShowRegional] = useState(false);
   const [showPlanned, setShowPlanned] = useState(false);
+  const [expandedReportId, setExpandedReportId] = useState<string | null>(null);
+  const [storedGlyphsCount, setStoredGlyphsCount] = useState<number>(0);
   const labels = getLabels(lang);
+
+  useEffect(() => {
+    void countStoredGlyphs().then((c) => setStoredGlyphsCount(c));
+  }, [expandedReportId, installed.length]);
 
   const installedById = new Map<string, DownloadedRegionRecord>();
   for (const rec of installed) {
@@ -247,12 +332,20 @@ export function LibrescootMapsSection({
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">{name}</span>
-              {rec && (
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                  {labels.installed}
-                </span>
-              )}
+              {rec && (() => {
+                const hasFullRouting = Boolean(rec.sqliteSizeBytes && rec.sqliteSizeBytes > 0 && rec.roadEdgeCount > 0);
+                return hasFullRouting ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    {labels.installedFull}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    {labels.installedMapOnly}
+                  </span>
+                );
+              })()}
               {upd && (
                 <span className="text-[11px] font-medium text-sky-700 dark:text-sky-300">
                   {labels.updateAvailable}
@@ -272,6 +365,21 @@ export function LibrescootMapsSection({
               <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                 {rec.searchIndexDetail}
               </div>
+            )}
+            {rec && (
+              <button
+                type="button"
+                onClick={() => setExpandedReportId((cur) => (cur === region.id ? null : region.id))}
+                className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:underline"
+              >
+                <Info className="w-3 h-3 shrink-0" />
+                {labels.integrityReport}
+                {expandedReportId === region.id ? (
+                  <ChevronUp className="w-3 h-3" />
+                ) : (
+                  <ChevronDown className="w-3 h-3" />
+                )}
+              </button>
             )}
           </div>
 
@@ -375,6 +483,80 @@ export function LibrescootMapsSection({
             </div>
           </div>
         )}
+
+        {rec && expandedReportId === region.id && (() => {
+          const layers = rec.pmtilesLayers ?? [];
+          const hasAddressesLayer = layers.includes('addresses') || layers.includes('housenumber');
+          const hasBuildingsLayer = layers.includes('buildings') || layers.includes('building');
+          const hasSqliteDb = Boolean(rec.sqliteSizeBytes && rec.sqliteSizeBytes > 0);
+          const geo = rec.embeddedGeocodingCounts;
+          return (
+            <div className="rounded-lg border border-slate-200/90 dark:border-slate-700/80 bg-slate-50/90 dark:bg-slate-950/60 p-2.5 text-[11px] space-y-1 text-slate-700 dark:text-slate-300">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptFileSize}</span>
+                <span className="font-mono">{formatBytes(rec.pmtilesSizeBytes || rec.sizeBytes || 0)}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptTilesZoom}</span>
+                <span className="font-mono">
+                  {rec.tileCount.toLocaleString()} · z{rec.pmtilesZoomRange?.[0] ?? 0}–z{rec.pmtilesZoomRange?.[1] ?? 14}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400 shrink-0">{labels.rptLayers} ({layers.length})</span>
+                <span className="font-mono text-end break-all">
+                  {layers.length > 0 ? layers.join(', ') : labels.rptMissing}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptPlaces}</span>
+                <span className="font-mono">{(geo?.places ?? rec.poiCount ?? 0).toLocaleString()}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptStreets}</span>
+                <span className="font-mono">{(geo?.streets ?? 0).toLocaleString()}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptPostcodes}</span>
+                <span className="font-mono">{(geo?.postcodes ?? 0).toLocaleString()}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptAddressesLayer}</span>
+                <span className={hasAddressesLayer ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-300'}>
+                  {hasAddressesLayer ? labels.rptPresent : labels.rptMissing}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptBuildingsLayer}</span>
+                <span className={hasBuildingsLayer ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-300'}>
+                  {hasBuildingsLayer ? labels.rptPresent : labels.rptMissing}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptRoutingDb}</span>
+                <span className={hasSqliteDb ? 'text-emerald-700 dark:text-emerald-400 text-end' : 'text-amber-700 dark:text-amber-300 text-end'}>
+                  {hasSqliteDb ? formatBytes(rec.sqliteSizeBytes!) : labels.rptCorridorOnly}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptRoadGraph}</span>
+                <span className="font-mono">
+                  {rec.roadNodeCount.toLocaleString()} / {rec.roadEdgeCount.toLocaleString()}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptGlyphs}</span>
+                <span className="font-mono">{storedGlyphsCount.toLocaleString()}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">{labels.rptCoverage}</span>
+                <span className={rec.coverageComplete !== false ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-300'}>
+                  {rec.coverageComplete !== false ? labels.rptComplete : labels.rptPartial}
+                </span>
+              </div>
+            </div>
+          );
+        })()}
       </div>
     );
   };

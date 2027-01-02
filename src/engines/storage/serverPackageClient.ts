@@ -187,8 +187,25 @@ async function getOpfsFileHandle(fileName: string, create: boolean): Promise<Fil
 }
 
 export async function listServerExtractedPackages(): Promise<ServerExtractedPackageSummary[]> {
-  const res = await fetch('/api/offline/packages');
-  if (!res.ok) throw new Error(`HTTP ${res.status} listing extracted server packages`);
+  let res: Response;
+  try {
+    res = await fetch('/api/offline/packages');
+  } catch {
+    throw new Error(
+      'Local offline package server (/api/offline/packages) is unreachable. Standalone Android APK builds do not run a local Express server on port 3000.'
+    );
+  }
+  if (!res.ok) {
+    throw new Error(
+      `HTTP ${res.status} listing extracted server packages (standalone APK builds do not include a local Express server).`
+    );
+  }
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      'No local offline package server available at /api/offline/packages in this standalone runtime.'
+    );
+  }
   const data = (await res.json()) as { ok: boolean; packages?: ServerExtractedPackageSummary[] };
   return data.ok && Array.isArray(data.packages) ? data.packages : [];
 }

@@ -3,9 +3,11 @@ import { Compression, PMTiles, Protocol, RangeResponse, Source, TileType } from 
 import {
   StoredPmtilesFile,
   getAllPmtilesFiles,
+  getGlyphBytes,
   getRasterTile,
   getVectorTile,
   hasAnyRasterTile,
+  saveGlyphBytes,
   saveLiveCachedRasterTile,
 } from './offlineDb';
 import { BBox } from '../../types/navigation';
@@ -1518,9 +1520,10 @@ export function registerMapProtocols(): void {
   );
 
   // Unified Glyphs Protocol (`achour-glyphs://{fontstack}/{range}.pbf`):
-  //   - Memory LRU cache first
-  //   - Opportunistic fetch with 2.5s timeout + adaptive circuit breaker
-  //   - Immediate 404 when unreachable so MapLibre falls back to local TinySDF instantly
+  //   1. Memory LRU cache
+  //   2. Persistent IndexedDB `glyphs` store (survives offline restarts & Android APK relaunches)
+  //   3. Opportunistic network fetch -> persisted to both RAM + IndexedDB
+  //   4. Immediate 404 when unreachable so MapLibre falls back to local TinySDF instantly
   maplibregl.addProtocol(
     'achour-glyphs',
     async (params: maplibregl.RequestParameters, abortController: AbortController) => {
@@ -1541,6 +1544,13 @@ export function registerMapProtocols(): void {
         return { data: memHit.slice(0) };
       }
 
+      const idbHit = await getGlyphBytes(memKey);
+      if (signal?.aborted) throw makeAbortError();
+      if (idbHit && idbHit.byteLength > 0) {
+        memGlyphCache.set(memKey, idbHit);
+        return { data: idbHit.slice(0) };
+      }
+
       if (canAttemptNetwork()) {
         const upstreamUrl = OPENFREEMAP_FONTS_TEMPLATE
           .replace('{fontstack}', fontstack)
@@ -1552,6 +1562,7 @@ export function registerMapProtocols(): void {
             if (signal?.aborted) throw makeAbortError();
             if (buf.byteLength > 0) {
               memGlyphCache.set(memKey, buf);
+              void saveGlyphBytes(memKey, buf);
               return { data: buf.slice(0) };
             }
           }

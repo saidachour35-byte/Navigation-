@@ -11,7 +11,7 @@ import {
 } from '../../types/navigation';
 
 const DB_NAME = 'achour_navigation_offline_v1';
-const DB_VERSION = 6;
+const DB_VERSION = 7;
 
 export const TILE_CACHE_NAME = 'achour-vector-tiles-v1';
 export const STYLE_CACHE_NAME = 'achour-map-styles-v1';
@@ -34,6 +34,7 @@ const STORE_TILES_STAGING = 'tiles_staging';
 const STORE_GRAPHS_STAGING = 'graphs_staging';
 const STORE_PLACES_STAGING = 'places_staging';
 const STORE_TRAFFIC_SIGNS_STAGING = 'traffic_signs_staging';
+const STORE_GLYPHS = 'glyphs';
 
 export interface StoredTileEntry {
   key: string; // `${z}/${x}/${y}`
@@ -172,6 +173,10 @@ export function openOfflineDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_TRAFFIC_SIGNS_STAGING)) {
         const stagedSigns = db.createObjectStore(STORE_TRAFFIC_SIGNS_STAGING, { keyPath: 'id' });
         stagedSigns.createIndex('regionId', 'regionId', { unique: false });
+      }
+      // v7 additive persistent font-glyph store so city/street labels survive Offline restarts & APK relaunches
+      if (!db.objectStoreNames.contains(STORE_GLYPHS)) {
+        db.createObjectStore(STORE_GLYPHS, { keyPath: 'key' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -1471,3 +1476,41 @@ export function loadUpdatesLastCheckedAt(): number | null {
     return null;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Persistent Offline Map Font Glyphs (survives app restarts & APK offline mode)
+// ---------------------------------------------------------------------------
+
+interface StoredGlyphEntry {
+  key: string; // `${fontstack}/${range}`
+  bytes: ArrayBuffer;
+  updatedAt: number;
+}
+
+export async function saveGlyphBytes(key: string, bytes: ArrayBuffer): Promise<void> {
+  if (!bytes || bytes.byteLength === 0) return;
+  try {
+    const entry: StoredGlyphEntry = { key, bytes: bytes.slice(0), updatedAt: Date.now() };
+    await runTx(STORE_GLYPHS, 'readwrite', (s) => s.put(entry));
+  } catch {
+    // Non-fatal quota / private-mode failure
+  }
+}
+
+export async function getGlyphBytes(key: string): Promise<ArrayBuffer | null> {
+  try {
+    const entry = await runTx<StoredGlyphEntry | undefined>(STORE_GLYPHS, 'readonly', (s) => s.get(key));
+    return entry?.bytes && entry.bytes.byteLength > 0 ? entry.bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function countStoredGlyphs(): Promise<number> {
+  try {
+    return await runTx<number>(STORE_GLYPHS, 'readonly', (s) => s.count());
+  } catch {
+    return 0;
+  }
+}
+

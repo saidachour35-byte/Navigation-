@@ -687,13 +687,93 @@ export function normalizeLibrescootName(input: string): string {
   return r;
 }
 
+function isSafeDirectLibrescootUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'github.com' ||
+      host === 'objects.githubusercontent.com' ||
+      host === 'release-assets.githubusercontent.com' ||
+      host === 'downloads.librescoot.org'
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Fetches the live Librescoot catalog from our server endpoint `/api/librescoot/catalog`.
+ * Fetches the live Librescoot catalog from our server endpoint `/api/librescoot/catalog`
+ * (used in Preview/server mode), and falls back directly to the official GitHub Releases API
+ * when running standalone (e.g. inside the Android APK where no localhost Express server exists).
  */
 export async function fetchLibrescootCatalog(): Promise<LibrescootCatalogResponse> {
-  const res = await fetch('/api/librescoot/catalog');
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} fetching Librescoot catalog`);
+  try {
+    const res = await fetch('/api/librescoot/catalog');
+    if (res.ok) {
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        return (await res.json()) as LibrescootCatalogResponse;
+      }
+    }
+  } catch {
+    // Fall through to direct GitHub Releases API for standalone APK runtime
   }
-  return (await res.json()) as LibrescootCatalogResponse;
+
+  const ghRes = await fetch(`https://api.github.com/repos/${LIBRESCOOT_GITHUB_REPO}/releases/latest`, {
+    headers: {
+      Accept: 'application/vnd.github+json',
+    },
+  });
+  if (!ghRes.ok) {
+    throw new Error(`HTTP ${ghRes.status} fetching Librescoot catalog directly from GitHub Releases`);
+  }
+  const rel = (await ghRes.json()) as {
+    tag_name?: string;
+    published_at?: string;
+    assets?: Array<{
+      name: string;
+      size: number;
+      digest?: string | null;
+      browser_download_url: string;
+    }>;
+  };
+  const assetsByName = new Map<string, { size: number; sha256: string | null; url: string }>();
+  for (const a of rel.assets || []) {
+    if (!a.name.endsWith('.mbtiles')) continue;
+    if (!isSafeDirectLibrescootUrl(a.browser_download_url)) continue;
+    const rawDigest = typeof a.digest === 'string' ? a.digest.replace(/^sha256:/i, '').trim().toLowerCase() : null;
+    assetsByName.set(a.name, {
+      size: Number(a.size || 0),
+      sha256: rawDigest && /^[a-f0-9]{64}$/.test(rawDigest) ? rawDigest : null,
+      url: a.browser_download_url,
+    });
+  }
+  const releaseTag = rel.tag_name || LIBRESCOOT_LATEST_FALLBACK_TAG;
+  const publishedAt = rel.published_at || LIBRESCOOT_LATEST_FALLBACK_DATE;
+  const regions: LibrescootLiveRegion[] = LIBRESCOOT_REGIONS.map((entry) => {
+    const asset = entry.assetName ? assetsByName.get(entry.assetName) : undefined;
+    const available = Boolean(asset && asset.size > 0);
+    return {
+      ...entry,
+      available,
+      releaseTag: available ? releaseTag : null,
+      publishedAt: available ? publishedAt : null,
+      fileSizeBytes: asset?.size ?? null,
+      sha256: asset?.sha256 ?? null,
+      downloadUrl: available ? asset!.url : null,
+      cachedOnServer: false,
+    };
+  });
+  return {
+    ok: true,
+    sourceUrl: LIBRESCOOT_SOURCE_URL,
+    releaseTag,
+    publishedAt,
+    fetchedAt: new Date().toISOString(),
+    fromCache: false,
+    regions,
+  };
 }
+

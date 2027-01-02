@@ -362,6 +362,13 @@ export interface DownloadedRegionRecord {
   /** Phase 1 extraction mode & coverage honesty flags */
   extractionMode?: 'regional-pmtiles' | 'osm-pbf-backend' | 'browser-tile-preview' | 'librescoot-mbtiles';
   coverageComplete?: boolean;
+  /** Exact measured counts from embedded MBTiles geocoding tables (zero fabricated values) */
+  embeddedGeocodingCounts?: {
+    places: number;
+    streets: number;
+    postcodes: number;
+    hasGeocodingTables: boolean;
+  };
 }
 
 export interface RegionProgress {

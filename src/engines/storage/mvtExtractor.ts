@@ -866,12 +866,12 @@ export class MvtRegionDataBuilder {
 
     const { z, x, y } = coord;
 
-    // 1. Place layer (cities, towns, villages, suburbs)
-    const placeLayer = vt.layers.place;
+    // 1. Place layer (cities, towns, villages, suburbs) — OpenMapTiles `place` or Librescoot `places`
+    const placeLayer = vt.layers.place ?? vt.layers.places;
     if (placeLayer) {
       for (let i = 0; i < placeLayer.length; i++) {
         const f = placeLayer.feature(i);
-        const cls = String(f.properties.class || '').toLowerCase();
+        const cls = String(f.properties.class || f.properties.kind || '').toLowerCase();
         if (!['city', 'town', 'village', 'suburb', 'borough', 'hamlet', 'neighbourhood'].includes(cls)) continue;
         const name = pickFeatureName(f.properties as Record<string, unknown>);
         if (!name) continue;
@@ -904,13 +904,55 @@ export class MvtRegionDataBuilder {
       }
     }
 
-    // 2. Transportation_name layer -> named streets + highway refs/shields
-    const trNameLayer = vt.layers.transportation_name;
+    const normalizeMvtRoadClass = (raw: string): string => {
+      switch (raw) {
+        case 'motorway':
+        case 'motorway_link':
+          return 'motorway';
+        case 'trunk':
+        case 'trunk_link':
+          return 'trunk';
+        case 'primary':
+        case 'primary_link':
+          return 'primary';
+        case 'secondary':
+        case 'secondary_link':
+          return 'secondary';
+        case 'tertiary':
+        case 'tertiary_link':
+          return 'tertiary';
+        case 'minor':
+        case 'residential':
+        case 'unclassified':
+        case 'living_street':
+        case 'road':
+          return 'minor';
+        case 'service':
+          return 'service';
+        case 'track':
+          return 'track';
+        case 'path':
+        case 'footway':
+        case 'pedestrian':
+        case 'steps':
+        case 'bridleway':
+        case 'cycleway':
+          return 'path';
+        case 'ferry':
+          return 'ferry';
+        default:
+          return raw;
+      }
+    };
+
+    // 2. Transportation_name layer (OpenMapTiles) or `street_labels` (Librescoot) -> named streets + highway refs/shields
+    const trNameLayer = vt.layers.transportation_name ?? vt.layers.street_labels;
     if (trNameLayer) {
       for (let i = 0; i < trNameLayer.length; i++) {
         const f = trNameLayer.feature(i);
         const props = f.properties as Record<string, unknown>;
-        const cls = String(props.class || '').toLowerCase();
+        const rawCls = String(props.class || props.kind || '').toLowerCase();
+        const cls = normalizeMvtRoadClass(rawCls);
         const rawName = pickFeatureName(props);
         const rawRef = typeof props.ref === 'string' ? props.ref.split(';')[0].trim() : undefined;
         if (!rawName && !rawRef) continue;
@@ -977,7 +1019,7 @@ export class MvtRegionDataBuilder {
       for (let i = 0; i < poiLayer.length; i++) {
         const f = poiLayer.feature(i);
         const props = f.properties as Record<string, unknown>;
-        const cls = String(props.class || '');
+        const cls = String(props.class || props.kind || '');
         const subclass = String(props.subclass || '');
         const category = mapMvtPoiToCategory(cls, subclass);
         if (!category) continue;
@@ -1009,8 +1051,8 @@ export class MvtRegionDataBuilder {
       }
     }
 
-    // 3b. Housenumber layer (optional fallback ONLY — authoritative addresses come from raw OSM `.osm.pbf`)
-    const houseLayer = vt.layers.housenumber;
+    // 3b. Housenumber layer (OpenMapTiles `housenumber` or Librescoot `addresses` with street/city/postcode)
+    const houseLayer = vt.layers.housenumber ?? vt.layers.addresses;
     if (houseLayer) {
       for (let i = 0; i < houseLayer.length; i++) {
         const f = houseLayer.feature(i);
@@ -1036,9 +1078,17 @@ export class MvtRegionDataBuilder {
               : '';
         const streetName = propStreet || this.lookupRoadName(lon, lat).name || '';
         const explicitCity =
-          typeof props['addr:city'] === 'string' && props['addr:city'].trim()
-            ? props['addr:city'].trim()
-            : undefined;
+          typeof props.city === 'string' && props.city.trim()
+            ? props.city.trim()
+            : typeof props['addr:city'] === 'string' && props['addr:city'].trim()
+              ? props['addr:city'].trim()
+              : undefined;
+        const explicitPostcode =
+          typeof props.postcode === 'string' && props.postcode.trim()
+            ? props.postcode.trim()
+            : typeof props['addr:postcode'] === 'string' && props['addr:postcode'].trim()
+              ? props['addr:postcode'].trim()
+              : undefined;
         const displayName = streetName ? `${streetName} ${rawNum}` : rawNum;
         const addrKey = `addr:${displayName.toLowerCase()}:${Math.round(lat * 1000)}:${Math.round(lon * 1000)}`;
         if (this.seenPlaceKeys.has(addrKey)) continue;
@@ -1051,11 +1101,12 @@ export class MvtRegionDataBuilder {
           nameLower: displayName.toLowerCase(),
           ...(streetName ? { street: streetName } : {}),
           houseNumber: rawNum,
+          ...(explicitPostcode ? { postalCode: explicitPostcode } : {}),
           ...(explicitCity ? { city: explicitCity } : {}),
           category: 'address',
           lat: Number(lat.toFixed(6)),
           lon: Number(lon.toFixed(6)),
-          searchTokens: `${displayName} ${streetName} ${rawNum} ${explicitCity || ''} address`.toLowerCase().trim(),
+          searchTokens: `${displayName} ${streetName} ${rawNum} ${explicitPostcode || ''} ${explicitCity || ''} address`.toLowerCase().trim(),
         };
         this.places.push(addrPlace);
         this.housenumbersCount++;
@@ -1065,15 +1116,15 @@ export class MvtRegionDataBuilder {
       }
     }
 
-    // 4. Transportation layer -> build MVT preview routing graph at `graphZoom` + enrich higher zooms
-    // (Note: raw OSM `.osm.pbf` with way IDs, node IDs, and turn restrictions is required for full routing.)
+    // 4. Transportation layer (OpenMapTiles `transportation` or Librescoot `streets`)
+    // (Note: raw OSM `.osm.pbf` SQLite DB with way IDs, node IDs, and turn restrictions is still required for authoritative routing.)
     const isPrimaryGraphZoom = z === this.graphZoom;
     const withinNodeLimit = this.nodes.length < this.maxNodesSafetyLimit;
     const allowLocalEnrich = z > this.graphZoom && z <= 14;
     if (allowLocalEnrich && !withinNodeLimit) {
       this.droppedByCapCount++;
     }
-    const trLayer = vt.layers.transportation;
+    const trLayer = vt.layers.transportation ?? vt.layers.streets;
     if (!trLayer || (!isPrimaryGraphZoom && (!allowLocalEnrich || !withinNodeLimit))) return;
 
     const parseTileMaxspeed = (val: unknown): number | undefined => {
@@ -1090,7 +1141,8 @@ export class MvtRegionDataBuilder {
     for (let i = 0; i < trLayer.length; i++) {
       const f = trLayer.feature(i);
       const props = f.properties as Record<string, unknown>;
-      const cls = String(props.class || '').toLowerCase();
+      const rawKind = String(props.class || props.kind || '').toLowerCase();
+      const cls = normalizeMvtRoadClass(rawKind);
 
       if (isPrimaryGraphZoom) {
         const allowed =
@@ -1120,14 +1172,19 @@ export class MvtRegionDataBuilder {
       const postedBwd = parseTileMaxspeed(props['maxspeed:backward'] ?? props.maxspeed);
       const isFerry = cls === 'ferry';
       const isMotorway = cls === 'motorway';
-      const isBridge = props.brunnel === 'bridge';
-      const isTunnel = props.brunnel === 'tunnel';
+      const isBridge = props.brunnel === 'bridge' || props.bridge === true || props.bridge === 1;
+      const isTunnel = props.brunnel === 'tunnel' || props.tunnel === true || props.tunnel === 1;
       const isToll = Number(props.toll) === 1 || props.toll === 'yes';
       const isUnpaved =
         props.surface === 'unpaved' ||
         cls === 'track';
-      const isPedOnly = cls === 'path' && props.subclass !== 'cycleway';
-      const isBikeOnly = props.subclass === 'cycleway';
+      const isBikeOnly = rawKind === 'cycleway' || props.subclass === 'cycleway';
+      const isPedOnly =
+        rawKind === 'pedestrian' ||
+        rawKind === 'footway' ||
+        rawKind === 'steps' ||
+        rawKind === 'bridleway' ||
+        (cls === 'path' && !isBikeOnly);
       const carAllowed = !isPedOnly && !isBikeOnly && props.motor_vehicle !== 'no';
       const bikeAllowed = !isMotorway && props.bicycle !== 'no';
       const footAllowed = !isMotorway && props.foot !== 'no';
@@ -1144,8 +1201,20 @@ export class MvtRegionDataBuilder {
       if (isTunnel) flags |= 256;
 
       const onewayVal = props.oneway;
-      const oneway = onewayVal === 1 || onewayVal === 'yes' || Number(onewayVal) === 1;
-      const reverseOneway = onewayVal === -1 || onewayVal === '-1' || Number(onewayVal) === -1;
+      const onewayRevVal = props.oneway_reverse;
+      const reverseOneway =
+        onewayVal === -1 ||
+        onewayVal === '-1' ||
+        Number(onewayVal) === -1 ||
+        onewayRevVal === true ||
+        onewayRevVal === 1 ||
+        onewayRevVal === 'yes';
+      const oneway =
+        !reverseOneway &&
+        (onewayVal === true || onewayVal === 1 || onewayVal === 'yes' || Number(onewayVal) === 1);
+
+      const featureStreetName = pickFeatureName(props);
+      const featureRoadRef = typeof props.ref === 'string' ? props.ref.split(';')[0].trim() : undefined;
 
       const geom = f.loadGeometry();
       for (const ring of geom) {
@@ -1163,7 +1232,9 @@ export class MvtRegionDataBuilder {
           const dist = Math.round(haversineMeters(this.nodes[a], this.nodes[b]) * 10) / 10;
           if (dist <= 0) continue;
 
-          const { name, ref } = this.lookupRoadName((p0.lon + p1.lon) / 2, (p0.lat + p1.lat) / 2);
+          const lookedUp = this.lookupRoadName((p0.lon + p1.lon) / 2, (p0.lat + p1.lat) / 2);
+          const name = featureStreetName || lookedUp.name;
+          const ref = featureRoadRef || lookedUp.ref;
 
           if (!reverseOneway && !this.adj[a].some((e) => e.to === b)) {
             this.adj[a].push({

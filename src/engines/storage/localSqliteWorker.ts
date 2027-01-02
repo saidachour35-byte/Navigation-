@@ -415,6 +415,7 @@ async function listInstalledDatabases(): Promise<LocalSqliteDbSummary[]> {
 }
 
 async function deleteInstalledDatabase(regionId: string): Promise<boolean> {
+  const wasMemory = dbBackends.get(regionId) === 'memory';
   const prev = openDbs.get(regionId);
   if (prev) {
     try {
@@ -427,8 +428,9 @@ async function deleteInstalledDatabase(regionId: string): Promise<boolean> {
     dbSchemas.delete(regionId);
   }
   const pool = await getPoolUtil();
-  if (!pool) return false;
-  return pool.unlink(toVfsFileName(regionId));
+  if (!pool) return wasMemory;
+  const removed = pool.unlink(toVfsFileName(regionId));
+  return removed || wasMemory;
 }
 
 // ---------------------------------------------------------------------------
@@ -728,15 +730,33 @@ function searchSingleDb(
     }
   }
 
-  // Fallback LIKE lookup if FTS returned nothing (handles partial substrings / missing FTS5)
-  if (results.length === 0) {
-    if (wantAddr) {
+  // Run fallback independently for addresses and POIs.
+  const hasAddressResults = results.some(({ place }) => place.category === 'address');
+  const hasPoiResults = results.some(
+    ({ place }) =>
+      place.category !== 'address' &&
+      place.category !== 'city' &&
+      place.category !== 'street'
+  );
+
+  if (wantAddr && !hasAddressResults) {
+    const addressTokens = qNorm.split(/\s+/).filter(Boolean).slice(0, 8);
+
+    if (addressTokens.length > 0) {
+      const addressWhere = addressTokens
+        .map(() => `display LIKE ? ESCAPE '\\'`)
+        .join(' AND ');
+      const addressBind: SqlValue[] = addressTokens.map(
+        (token) => `%${token.replace(/[\\%_]/g, '\\$&')}%`
+      );
+
       const rows = execRows(
         db,
         `SELECT id, street, housenumber, postcode, city, lat, lon, display
-         FROM addresses WHERE display LIKE ? LIMIT ?`,
-        [qLike, Math.min(12, limit)]
+         FROM addresses WHERE ${addressWhere} LIMIT ?`,
+        [...addressBind, Math.min(12, limit)]
       );
+
       for (const r of rows) {
         const street = r.street ? String(r.street) : undefined;
         const hn = r.housenumber ? String(r.housenumber) : undefined;
@@ -759,32 +779,34 @@ function searchSingleDb(
         );
       }
     }
-    if (wantPoi) {
-      const rows = execRows(
-        db,
-        `SELECT id, name, category, subcategory, street, housenumber, postcode, city, lat, lon
-         FROM pois WHERE name LIKE ? OR subcategory LIKE ? LIMIT ?`,
-        [qLike, qLike, Math.min(10, limit)]
+  }
+
+  if (wantPoi && !hasPoiResults) {
+    const rows = execRows(
+      db,
+      `SELECT id, name, category, subcategory, street, housenumber, postcode, city, lat, lon
+       FROM pois WHERE name LIKE ? OR subcategory LIKE ? LIMIT ?`,
+      [qLike, qLike, Math.min(10, limit)]
+    );
+
+    for (const r of rows) {
+      pushPlace(
+        {
+          id: `sqlite:${regionId}:poi:${r.id}`,
+          name: String(r.name ?? ''),
+          subtitle: [r.street ? `${r.street}${r.housenumber ? ` ${r.housenumber}` : ''}` : '', r.city].filter(Boolean).join(' · '),
+          category: mapSqliteCategory(String(r.category ?? 'poi')),
+          lat: Number(r.lat),
+          lon: Number(r.lon),
+          street: r.street ? String(r.street) : undefined,
+          houseNumber: r.housenumber ? String(r.housenumber) : undefined,
+          postcode: r.postcode ? String(r.postcode) : undefined,
+          city: r.city ? String(r.city) : undefined,
+          regionId,
+          source: 'offline',
+        },
+        78
       );
-      for (const r of rows) {
-        pushPlace(
-          {
-            id: `sqlite:${regionId}:poi:${r.id}`,
-            name: String(r.name ?? ''),
-            subtitle: [r.street ? `${r.street}${r.housenumber ? ` ${r.housenumber}` : ''}` : '', r.city].filter(Boolean).join(' · '),
-            category: mapSqliteCategory(String(r.category ?? 'poi')),
-            lat: Number(r.lat),
-            lon: Number(r.lon),
-            street: r.street ? String(r.street) : undefined,
-            houseNumber: r.housenumber ? String(r.housenumber) : undefined,
-            postcode: r.postcode ? String(r.postcode) : undefined,
-            city: r.city ? String(r.city) : undefined,
-            regionId,
-            source: 'offline',
-          },
-          78
-        );
-      }
     }
   }
 
@@ -813,9 +835,11 @@ async function runSearchAcrossDbs(req: LocalSqliteSearchRequest): Promise<{
 
   const allScored: Array<{ place: PlaceResult; score: number }> = [];
   let houseNumbersTotal = 0;
+  let dbCount = 0;
   for (const regionId of activeIds) {
     const db = openDbForRegion(regionId, pool);
     if (!db) continue;
+    dbCount++;
     houseNumbersTotal += queryScalarInt(db, 'SELECT COUNT(*) FROM addresses');
     allScored.push(...searchSingleDb(regionId, db, req));
   }
@@ -832,7 +856,7 @@ async function runSearchAcrossDbs(req: LocalSqliteSearchRequest): Promise<{
     if (deduped.length >= (req.limit ?? 20)) break;
   }
 
-  return { results: deduped, dbCount: activeIds.length, houseNumbersTotal };
+  return { results: deduped, dbCount, houseNumbersTotal };
 }
 
 // ---------------------------------------------------------------------------
@@ -1322,7 +1346,7 @@ function runStateAStar(params: {
         ? 1.5
         : prefs.vehicle === 'bicycle'
           ? 5.5
-          : 130 / 3.6;
+          : (200 * 1.60934) / 3.6;
   const startKey = `${params.initialPrevWayId ?? 0}:${startNodeId}`;
   const open = new MinHeap();
   const gScore = new Map<string, number>();

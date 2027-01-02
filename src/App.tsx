@@ -1489,21 +1489,42 @@ export default function App() {
       version: string;
       pmtilesTileZoomRange?: [number, number];
     }) => {
-      
       const id = regionDef.id;
       const name = regionDef.name[settings.language] || regionDef.name.en;
-
       const meta = {
         name,
         bbox: regionDef.bbox,
         center: regionDef.center,
         version: regionDef.version,
-        zoomRange: regionDef.pmtilesTileZoomRange ?? ([6, 14] as [number, number]),
+        zoomRange: regionDef.pmtilesTileZoomRange ?? (regionDef.tier === 'country' ? [5, 14] : [6, 14]),
         sourceType: 'osm-bundle' as const,
-        regionTier: regionDef.tier === 'country' ? ('country' as const) : ('state' as const),
+        regionTier: regionDef.tier === 'city' ? 'state' : (regionDef.tier ?? 'state'),
       };
-
       downloadMetaRef.current.set(id, meta);
+
+      const serverPkg = await findReadyServerPackage(id).catch(() => null);
+      if (serverPkg) {
+        const controller = new AbortController();
+        serverDownloadAbortRef.current.set(id, controller);
+        try {
+          await downloadAndActivateRegionalPackage({
+            pkg: serverPkg,
+            displayName: name,
+            version: regionDef.version,
+            signal: controller.signal,
+            onProgress: (p) => {
+              setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
+            },
+          });
+          downloadMetaRef.current.delete(id);
+          await refreshRegions();
+          return;
+        } catch {
+          // Fall back to direct bundle download
+        } finally {
+          serverDownloadAbortRef.current.delete(id);
+        }
+      }
 
       try {
         await downloadOfflineRegionBundle({
@@ -1513,14 +1534,12 @@ export default function App() {
             setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
           },
         });
-
         downloadMetaRef.current.delete(id);
         await refreshRegions();
       } catch (err) {
         if (err instanceof Error && err.message === 'paused') return;
       }
     },
-
     [refreshRegions, settings.language]
   );
 
@@ -1635,9 +1654,33 @@ export default function App() {
           downloadMetaRef.current.set(regionId, meta);
         }
       }
-      
-      if (!meta) return;
+      // First check if a resumable server-extracted package (PMTiles + SQLite) exists for this region
+      const serverPkg = await findReadyServerPackage(regionId);
+      if (serverPkg) {
+        const cat = getCatalogRegionById(regionId);
+        const controller = new AbortController();
+        serverDownloadAbortRef.current.set(regionId, controller);
+        try {
+          await downloadAndActivateRegionalPackage({
+            pkg: serverPkg,
+            displayName: cat ? cat.name[settings.language] || cat.name.en : serverPkg.regionName,
+            version: cat?.version,
+            signal: controller.signal,
+            onProgress: (p) => {
+              setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
+            },
+          });
+          downloadMetaRef.current.delete(regionId);
+          await refreshRegions();
+        } catch (err) {
+          if (err instanceof Error && err.message === 'paused') return;
+        } finally {
+          serverDownloadAbortRef.current.delete(regionId);
+        }
+        return;
+      }
 
+      if (!meta) return;
       try {
         await downloadOfflineRegionBundle({
           regionId,
@@ -1646,13 +1689,11 @@ export default function App() {
             setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
           },
         });
-
         downloadMetaRef.current.delete(regionId);
         await refreshRegions();
       } catch (err) {
         if (err instanceof Error && err.message === 'paused') return;
       }
-
     },
     [handleUpdateRegion, refreshRegions, settings.language]
   );

@@ -25,74 +25,29 @@ import { computeFileSha256 } from './osmPbfParser';
 
 export const OFFLINE_DATA_ROOT = path.resolve(process.cwd(), 'data', 'offline');
 
-export const ALLOWED_OFFLINE_REGIONS: Record<string, AllowedOfflineRegion> = {
-  'de-hb': {
-    id: 'de-hb',
-    name: 'Bremen',
-    countryCode: 'DE',
-    bbox: [8.481, 53.011, 8.99, 53.61],
-    center: [8.801, 53.079],
-    zoomRange: [0, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/bremen-latest.osm.pbf',
-    geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany/bremen.poly',
-    areaKm2: 419,
-  },
-  'de-nw': {
-    id: 'de-nw',
-    name: 'North Rhine-Westphalia (Nordrhein-Westfalen)',
-    countryCode: 'DE',
-    bbox: [5.866, 50.323, 9.461, 52.531],
-    center: [7.66, 51.43],
-    zoomRange: [0, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/nordrhein-westfalen-latest.osm.pbf',
-    geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany/nordrhein-westfalen.poly',
-    areaKm2: 34112,
-  },
-  'de-by': {
-    id: 'de-by',
-    name: 'Bavaria (Bayern)',
-    countryCode: 'DE',
-    bbox: [8.976, 47.27, 13.84, 50.564],
-    center: [11.497, 48.79],
-    zoomRange: [0, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/bayern-latest.osm.pbf',
-    geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany/bayern.poly',
-    areaKm2: 70542,
-  },
-  'de-bw': {
-    id: 'de-bw',
-    name: 'Baden-Württemberg',
-    countryCode: 'DE',
-    bbox: [7.511, 47.532, 10.495, 49.791],
-    center: [9.05, 48.66],
-    zoomRange: [0, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf',
-    geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany/baden-wuerttemberg.poly',
-    areaKm2: 35748,
-  },
-  'de-ni': {
-    id: 'de-ni',
-    name: 'Lower Saxony (Niedersachsen)',
-    countryCode: 'DE',
-    bbox: [6.654, 51.295, 11.598, 53.894],
-    center: [9.84, 52.63],
-    zoomRange: [0, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany/niedersachsen-latest.osm.pbf',
-    geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany/niedersachsen.poly',
-    areaKm2: 47710,
-  },
-  'de-full': {
-    id: 'de-full',
-    name: 'Germany (Full)',
-    countryCode: 'DE',
-    bbox: [5.866, 47.27, 15.042, 55.058],
-    center: [10.451, 51.165],
-    zoomRange: [5, 14],
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/germany-latest.osm.pbf',
-    geofabrikPolyUrl: 'https://download.geofabrik.de/europe/germany.poly',
-    areaKm2: 357592,
-  },
-};
+import { REGIONS_CATALOG } from '../../src/engines/storage/regionsCatalog';
+
+export const ALLOWED_OFFLINE_REGIONS: Record<string, AllowedOfflineRegion> = Object.fromEntries(
+  REGIONS_CATALOG.map((reg) => {
+    const defaultPbf = `https://download.geofabrik.de/europe/${reg.id === 'de-full' ? 'germany' : reg.id}-latest.osm.pbf`;
+    const pbfUrl = reg.geofabrikPbfUrl || defaultPbf;
+    const polyUrl = pbfUrl.replace('-latest.osm.pbf', '.poly');
+    return [
+      reg.id,
+      {
+        id: reg.id,
+        name: reg.name.en || reg.id,
+        countryCode: reg.countryCode,
+        bbox: reg.bbox,
+        center: reg.center,
+        zoomRange: reg.pmtilesTileZoomRange || [0, 14],
+        geofabrikPbfUrl: pbfUrl,
+        geofabrikPolyUrl: polyUrl,
+        areaKm2: reg.areaKm2,
+      },
+    ];
+  })
+);
 
 export function resolveSafeRegionDir(regionId: string): string {
   const region = ALLOWED_OFFLINE_REGIONS[regionId];

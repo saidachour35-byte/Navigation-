@@ -225,12 +225,7 @@ export interface RegionDefinition {
   defaultZoom: number;
   /** Approximate geographic coverage in square kilometers */
   areaKm2: number;
-  /** Estimated full offline archive size in MB (map tiles + routing graph + geocoding) */
-  estimatedFullSizeMB: number;
-  /** Estimated aerial orthophoto layer size in MB (medium-detail wide pack or corridor pack) */
-  estimatedAerialMB?: number;
-  /** Estimated DEM elevation terrain layer size in MB */
-  estimatedDemMB?: number;
+
   /** Verified open-data aerial source label (e.g. Geobasis NRW DOP10, PDOK Luchtfoto HR) */
   aerialSourceName?: string;
   /** Verified license identifier (e.g. dl-de/zero-2-0, CC0, CC BY 4.0) */

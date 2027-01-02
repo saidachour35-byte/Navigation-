@@ -6,7 +6,7 @@ import {
   RouteRequest,
   VehicleMode,
 } from '../../types/navigation';
-import { computeOfflineRoutes } from './offlineRouter';
+import { computeOfflineRoutes, getLastOfflineRouteDiagnostic } from './offlineRouter';
 
 export interface RouteComputeResult {
   routes: RouteOption[];
@@ -391,7 +391,10 @@ export async function computeRoutes(
     if (offline && offline.length > 0) {
       return { routes: offline, usedOnlineFallback: false };
     }
-    throw new Error('No offline route found and preferOffline is enabled (zero network calls).');
+    const diag = getLastOfflineRouteDiagnostic();
+    throw new Error(
+      `No offline route found [${diag.stage}]: ${diag.reason || 'preferOffline is enabled (zero network calls).'}`
+    );
   }
 
   try {
@@ -417,5 +420,8 @@ export async function computeRoutes(
   if (offline && offline.length > 0) {
     return { routes: offline, usedOnlineFallback: false };
   }
-  throw new Error('No online or offline route available');
+  const diag = getLastOfflineRouteDiagnostic();
+  throw new Error(
+    `No online or offline route available [${diag.stage}]: ${diag.reason || 'No local road graph or SQLite DB available.'}`
+  );
 }

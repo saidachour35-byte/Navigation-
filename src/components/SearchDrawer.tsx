@@ -631,18 +631,42 @@ export function SearchDrawer({
             </div>
           )}
 
-          {/* Clear offline local-index & house-number notices (only shown on genuine online failure) */}
+          {/* Clear offline local-index & house-number notices (only shown on genuine online failure / offlineMode) */}
           {!loading && searchMeta?.offlineMode && (query.trim().length >= 2 || activeCategory !== null) && (
             <div className="space-y-2">
-              <div className="px-3 py-2 rounded-xl border border-slate-300/90 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800/80 text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
-                {searchMeta.localIndexTotal > 0
-                  ? copy.offlineIndexHint(searchMeta.localIndexTotal)
-                  : copy.offlineEmptyIndex}
+              <div className="px-3 py-2 rounded-xl border border-slate-300/90 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800/80 text-xs text-slate-700 dark:text-slate-200 leading-relaxed space-y-1">
+                <div>
+                  {searchMeta.offlineIndexCount > 0
+                    ? copy.offlineIndexHint(searchMeta.localIndexTotal)
+                    : resolvedLang === 'ar'
+                      ? 'وضع بدون إنترنت: لم يتم العثور على نتيجة حقيقية داخل Offline-Index المحلي لهذا البحث.'
+                      : resolvedLang === 'de'
+                        ? 'Offline-Modus: Kein echter Treffer im lokalen Offline-Index für diese Suche gefunden.'
+                        : resolvedLang === 'tr'
+                          ? 'Çevrimdışı mod: Bu arama için yerel Offline-Index içinde gerçek sonuç bulunamadı.'
+                          : 'Offline mode: no real match found in the local Offline-Index for this query.'}
+                </div>
+                {searchMeta.offlineIndexCount === 0 && searchMeta.historyCount > 0 && (
+                  <div className="text-amber-800 dark:text-amber-300 font-medium">
+                    {resolvedLang === 'ar'
+                      ? 'النتائج المعروضة أدناه قادمة من المحفوظات/السجل (Verlauf) وليست من فهرس NRW المحلي.'
+                      : resolvedLang === 'de'
+                        ? 'Die unten angezeigten Treffer stammen nur aus dem Verlauf/Favoriten — nicht aus dem lokalen NRW Offline-Index.'
+                        : resolvedLang === 'tr'
+                          ? 'Aşağıdaki sonuçlar yalnızca geçmiş/favorilerden (Verlauf) geliyor — yerel NRW dizininden değil.'
+                          : 'Matches shown below come only from saved history (Verlauf) — not from the local NRW Offline-Index.'}
+                  </div>
+                )}
+                {searchMeta.offlineIndexDiagnostic && (
+                  <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400 break-words">
+                    {searchMeta.offlineIndexDiagnostic}
+                  </div>
+                )}
               </div>
               {searchMeta.missingHouseNumbersNotice && (
                 <div
                   className={`px-3 py-2 rounded-xl border text-xs leading-relaxed ${
-                    results.length > 0
+                    searchMeta.offlineIndexCount > 0
                       ? 'border-amber-300/80 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/35 text-amber-900 dark:text-amber-200'
                       : 'border-red-300/80 dark:border-red-800/80 bg-red-50/90 dark:bg-red-950/40 text-red-800 dark:text-red-200'
                   }`}
@@ -657,7 +681,7 @@ export function SearchDrawer({
           {!loading &&
             searchMeta?.usedStreetFallback &&
             searchMeta?.fallbackQuery &&
-            results.length > 0 && (
+            (searchMeta?.offlineIndexCount ?? 0) > 0 && (
               <div className="px-3 py-2 rounded-xl border border-sky-200 dark:border-sky-800/70 bg-sky-50/90 dark:bg-sky-950/40 text-xs text-sky-900 dark:text-sky-200 leading-relaxed">
                 {resolvedLang === 'ar'
                   ? `لم يتم العثور على رقم المنزل المحدد، تم عرض نتائج الشارع: ${searchMeta.fallbackQuery}`
@@ -669,24 +693,119 @@ export function SearchDrawer({
               </div>
             )}
 
-          {/* Search Results with inline Save to Home / Work / School / Favorite */}
-          {!loading && results.length > 0 && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between px-1">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  {t.searchTitle || 'Results'} ({results.length})
-                </h3>
-                {searchMeta?.offlineMode && (
-                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
-                    {copy.offlineIndexBadge}
-                  </span>
-                )}
-              </div>
-              <div className="space-y-2">
-                {results.map((place) => {
-                  const alreadySaved = findSavedPlaceForResult(place);
-                  const isSavingThis = savingPlaceId === place.id;
-                  const canSaveCoords = isValidPlaceCoordinates(place.lat, place.lon);
+          {/* Search Results strictly grouped by source: Offline-Index / Online / Verlauf / Cache */}
+          {!loading && results.length > 0 && (() => {
+            const getSourceBadge = (place: PlaceResult) => {
+              const detail =
+                place.sourceDetail ?? (place.source === 'online' ? 'online' : 'offline-index');
+              if (detail === 'history') {
+                return {
+                  label: 'Verlauf',
+                  cls: 'bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-800',
+                };
+              }
+              if (detail === 'cache') {
+                return {
+                  label: 'Cache',
+                  cls: 'bg-slate-200 text-slate-800 border-slate-300 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-600',
+                };
+              }
+              if (detail === 'coords') {
+                return {
+                  label: 'GPS',
+                  cls: 'bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-200 dark:border-indigo-800',
+                };
+              }
+              if (detail === 'online') {
+                return {
+                  label: 'Online',
+                  cls: 'bg-sky-100 text-sky-800 border-sky-200 dark:bg-sky-950/60 dark:text-sky-200 dark:border-sky-800',
+                };
+              }
+              return {
+                label: 'Offline-Index',
+                cls: 'bg-emerald-100 text-emerald-900 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-800',
+              };
+            };
+
+            const offlineIdxList = searchMeta?.offlineIndexResults ?? [];
+            const historyList = searchMeta?.historyResults ?? [];
+            const cacheList = searchMeta?.cacheResults ?? [];
+            const onlineList = results.filter((r) => (r.sourceDetail ?? (r.source === 'online' ? 'online' : 'offline-index')) === 'online');
+
+            const sections: Array<{
+              key: string;
+              title: string;
+              badgeLabel: string;
+              badgeCls: string;
+              items: PlaceResult[];
+            }> = [];
+
+            if (onlineList.length > 0 && !searchMeta?.offlineMode) {
+              sections.push({
+                key: 'online',
+                title: 'Online',
+                badgeLabel: 'Online',
+                badgeCls: 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-200',
+                items: onlineList,
+              });
+            }
+            if (offlineIdxList.length > 0) {
+              sections.push({
+                key: 'offline-index',
+                title: 'Offline-Index',
+                badgeLabel: 'Offline-Index',
+                badgeCls: 'bg-emerald-100 text-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-200',
+                items: offlineIdxList,
+              });
+            }
+            if (historyList.length > 0) {
+              sections.push({
+                key: 'history',
+                title: 'Verlauf',
+                badgeLabel: 'Verlauf',
+                badgeCls: 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200',
+                items: historyList,
+              });
+            }
+            if (cacheList.length > 0) {
+              sections.push({
+                key: 'cache',
+                title: 'Cache',
+                badgeLabel: 'Cache',
+                badgeCls: 'bg-slate-200 text-slate-800 dark:bg-slate-800 dark:text-slate-200',
+                items: cacheList,
+              });
+            }
+
+            if (sections.length === 0) {
+              sections.push({
+                key: 'all',
+                title: t.searchTitle || 'Results',
+                badgeLabel: searchMeta?.offlineMode ? 'Offline-Index' : 'Online',
+                badgeCls: 'bg-slate-200 text-slate-800 dark:bg-slate-800 dark:text-slate-200',
+                items: results,
+              });
+            }
+
+            return (
+              <div className="space-y-4">
+                {sections.map((section) => (
+                  <div key={section.key} className="space-y-2">
+                    <div className="flex items-center justify-between px-1">
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        {section.title} ({section.items.length})
+                      </h3>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${section.badgeCls}`}>
+                        {section.badgeLabel}
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      {section.items.map((place) => {
+                        const alreadySaved = findSavedPlaceForResult(place);
+                        const isSavingThis = savingPlaceId === place.id;
+                        const canSaveCoords = isValidPlaceCoordinates(place.lat, place.lon);
+                        const srcBadge = getSourceBadge(place);
                   return (
                     <div
                       key={place.id}
@@ -709,8 +828,16 @@ export function SearchDrawer({
                             <MapPin className="w-4 h-4" />
                           </div>
                           <div className="flex-1 min-w-0">
-                            <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
-                              {place.name}
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {place.name}
+                              </span>
+                              <span
+                                title={place.sourceOrigin || srcBadge.label}
+                                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${srcBadge.cls}`}
+                              >
+                                {srcBadge.label}
+                              </span>
                             </div>
                             <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
                               {place.subtitle || `${place.lat.toFixed(4)}, ${place.lon.toFixed(4)}`}
@@ -847,11 +974,14 @@ export function SearchDrawer({
                         </div>
                       )}
                     </div>
-                  );
-                })}
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {!loading && (query.trim().length >= 2 || activeCategory !== null) && results.length === 0 && (
             <div className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">

@@ -473,9 +473,17 @@ export function RegionsDrawer({
   activePmtilesRecords.sort((a, b) => b.installedAt - a.installedAt);
   const hasLibrescootSection = Boolean(librescootSection);
   const legacyInstalledRecords = installed.filter(
-    (rec) => rec.sourceType !== 'librescoot-mbtiles' && rec.sourceType !== 'pmtiles-file'
+    (rec) =>
+      rec.sourceType !== 'librescoot-mbtiles' &&
+      rec.sourceType !== 'pmtiles-file' &&
+      !rec.supersededById &&
+      rec.isActiveSource !== false
   );
   const legacyInstalledCount = legacyInstalledRecords.length;
+  const activeLegacyUpdates = legacyInstalledRecords
+    .filter((rec) => Boolean(updatesMap[rec.id]))
+    .map((rec) => ({ rec, info: updatesMap[rec.id] }));
+  const visibleUpdatesCount = activeLegacyUpdates.length;
 
   const toggleExpand = (countryId: string) => {
     setExpandedCountryIds((prev) => ({ ...prev, [countryId]: !prev[countryId] }));
@@ -779,86 +787,166 @@ export function RegionsDrawer({
                       : 'Previously installed local maps'}
               </div>
               <div className="space-y-2">
-                {legacyInstalledRecords.map((rec) => (
-                  <div
-                    key={rec.id}
-                    className="rounded-xl border border-slate-200/80 dark:border-slate-700/70 bg-white dark:bg-slate-900/70 p-2.5 flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {rec.name}
+                {legacyInstalledRecords.map((rec) => {
+                  const upd = updatesMap[rec.id];
+                  return (
+                    <div
+                      key={rec.id}
+                      className={`rounded-xl border p-2.5 flex items-center justify-between gap-2 ${
+                        upd
+                          ? 'border-amber-300 dark:border-amber-700/80 bg-amber-50/70 dark:bg-amber-950/30'
+                          : 'border-slate-200/80 dark:border-slate-700/70 bg-white dark:bg-slate-900/70'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {rec.activeFileName || rec.name}
+                          </span>
+                          {upd && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 shrink-0">
+                              {lang === 'ar'
+                                ? 'يحتاج تحديث'
+                                : lang === 'de'
+                                  ? 'Update verfügbar'
+                                  : lang === 'tr'
+                                    ? 'Güncelleme var'
+                                    : 'Update available'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] font-data text-slate-500 dark:text-slate-400">
+                          {formatBytes(rec.sizeBytes)} · {rec.tileCount.toLocaleString(lang === 'de' ? 'de-DE' : 'en-US')} tiles
+                          {upd?.availableDate
+                            ? ` · ${upd.installedDate || upd.installedVersion || '?'} → ${formatMapDate(upd.availableDate, lang)}`
+                            : ''}
+                        </div>
                       </div>
-                      <div className="text-[11px] font-data text-slate-500 dark:text-slate-400">
-                        {formatBytes(rec.sizeBytes)} · {rec.tileCount.toLocaleString(lang === 'de' ? 'de-DE' : 'en-US')} tiles
+                      <div className="flex items-center gap-1 shrink-0">
+                        {upd && (
+                          <button
+                            type="button"
+                            onClick={() => onUpdateRegion(rec.id, upd)}
+                            disabled={!isOnline}
+                            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold bg-amber-500 hover:bg-amber-600 text-slate-950 disabled:opacity-45"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>
+                              {lang === 'ar'
+                                ? 'تحديث'
+                                : lang === 'de'
+                                  ? 'Update'
+                                  : lang === 'tr'
+                                    ? 'Güncelle'
+                                    : 'Update'}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onFlyToRegion(rec.bbox);
+                            onClose();
+                          }}
+                          className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          aria-label={
+                            lang === 'ar'
+                              ? 'عرض على الخريطة'
+                              : lang === 'tr'
+                                ? 'Haritada göster'
+                                : lang === 'de'
+                                  ? 'Auf Karte zeigen'
+                                  : 'View on map'
+                          }
+                        >
+                          <MapPin className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteRegion(rec.id)}
+                          className="p-1.5 rounded-lg bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400"
+                          aria-label={ul.deleteBtn}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onFlyToRegion(rec.bbox);
-                          onClose();
-                        }}
-                        className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        aria-label={
-                          lang === 'ar'
-                            ? 'عرض على الخريطة'
-                            : lang === 'tr'
-                              ? 'Haritada göster'
-                              : lang === 'de'
-                                ? 'Auf Karte zeigen'
-                                : 'View on map'
-                        }
-                      >
-                        <MapPin className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteRegion(rec.id)}
-                        className="p-1.5 rounded-lg bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400"
-                        aria-label={ul.deleteBtn}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           )}
 
-          {/* Offline-First Map Updates Status Bar (shown for legacy catalog or when legacy maps are installed) */}
-          {(!hasLibrescootSection || legacyInstalledCount > 0) && (
-            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 p-3.5 border border-slate-200/80 dark:border-slate-700/70 flex items-center justify-between gap-3">
-              <div className="min-w-0 space-y-0.5">
-                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  <RefreshCw
-                    className={`w-4 h-4 shrink-0 ${checkingUpdates ? 'animate-spin' : ''}`}
-                    style={{ color: updatesCount > 0 ? '#d97706' : 'var(--ui-interactive)' }}
-                  />
-                  <span className="truncate">
-                    {!isOnline
-                      ? ul.offlineKeep
-                      : updatesCount > 0
-                        ? ul.updatesAvailable(updatesCount)
-                        : ul.upToDate}
-                  </span>
-                </div>
-                {lastCheckedAt && (
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 font-data">
-                    {ul.lastChecked}: {formatMapDate(lastCheckedAt, lang)}
+          {/* Offline-First Map Updates Status Bar (shown when legacy maps are installed or legacy catalog active) */}
+          {(!hasLibrescootSection || legacyInstalledCount > 0 || activeLegacyUpdates.length > 0) && (
+            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 p-3.5 border border-slate-200/80 dark:border-slate-700/70 space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <RefreshCw
+                      className={`w-4 h-4 shrink-0 ${checkingUpdates ? 'animate-spin' : ''}`}
+                      style={{ color: visibleUpdatesCount > 0 ? '#d97706' : 'var(--ui-interactive)' }}
+                    />
+                    <span className="truncate">
+                      {!isOnline
+                        ? ul.offlineKeep
+                        : visibleUpdatesCount > 0
+                          ? ul.updatesAvailable(visibleUpdatesCount)
+                          : ul.upToDate}
+                    </span>
                   </div>
-                )}
+                  {lastCheckedAt && (
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-data">
+                      {ul.lastChecked}: {formatMapDate(lastCheckedAt, lang)}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={onCheckUpdates}
+                  disabled={!isOnline || checkingUpdates || installed.length === 0}
+                  className="min-h-[38px] px-3 shrink-0 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
+                  <span>{checkingUpdates ? ul.checking : ul.checkNow}</span>
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={onCheckUpdates}
-                disabled={!isOnline || checkingUpdates || installed.length === 0}
-                className="min-h-[38px] px-3 shrink-0 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 flex items-center gap-1.5"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
-                <span>{checkingUpdates ? ul.checking : ul.checkNow}</span>
-              </button>
+              {activeLegacyUpdates.length > 0 && (
+                <div className="space-y-1.5 pt-2 border-t border-amber-200/80 dark:border-amber-800/50">
+                  {activeLegacyUpdates.map(({ rec, info }) => (
+                    <div
+                      key={rec.id}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-amber-50/90 dark:bg-amber-950/35 border border-amber-200/80 dark:border-amber-800/60 px-2.5 py-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-amber-950 dark:text-amber-100 truncate">
+                          {rec.activeFileName || rec.name}
+                        </div>
+                        <div className="text-[11px] font-data text-amber-800 dark:text-amber-300">
+                          {info.installedDate || info.installedVersion || '?'} → {formatMapDate(info.availableDate, lang)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateRegion(rec.id, info)}
+                        disabled={!isOnline}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-600 text-slate-950 disabled:opacity-45 shrink-0"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>
+                          {lang === 'ar'
+                            ? 'تحديث'
+                            : lang === 'de'
+                              ? 'Update'
+                              : lang === 'tr'
+                                ? 'Güncelle'
+                                : 'Update'}
+                        </span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

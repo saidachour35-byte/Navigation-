@@ -111,6 +111,13 @@ export type PoiCategory =
   | 'pedestrian'
   | 'poi';
 
+export type PlaceResultSourceDetail =
+  | 'offline-index'
+  | 'history'
+  | 'cache'
+  | 'coords'
+  | 'online';
+
 export interface PlaceResult {
   id: string;
   name: string;
@@ -128,6 +135,10 @@ export interface PlaceResult {
   osmTypeTag?: string;
   regionId?: string;
   source: 'offline' | 'online';
+  /** Explicit provenance distinguishing real Offline-Index from Verlauf (saved/history), Cache, GPS coords, and Online */
+  sourceDetail?: PlaceResultSourceDetail;
+  /** Technical backend source label (e.g. local-sqlite, local-mbtiles, pmtiles-archive, local-idb, saved, recent, photon, nominatim) */
+  sourceOrigin?: string;
 }
 
 export type ManeuverType =

@@ -117,7 +117,12 @@ export function compareRegionWithSnapshot(
   snapshot: RemoteMapSnapshot,
   checkedAt = Date.now()
 ): RegionUpdateInfo | null {
-  if (region.sourceType === 'pmtiles-file') {
+  if (
+    region.sourceType === 'pmtiles-file' ||
+    region.sourceType === 'librescoot-mbtiles' ||
+    region.supersededById ||
+    region.isActiveSource === false
+  ) {
     return null;
   }
 
@@ -184,11 +189,30 @@ export async function checkInstalledRegionUpdates(
   const cachedMap = loadRegionUpdatesMap();
   const cachedAt = loadUpdatesLastCheckedAt();
 
-  // Prune any cached entries whose regions are no longer installed
-  const installedIds = new Set(installedRegions.map((r) => r.id));
+  // Prune any cached entries whose regions are no longer installed, superseded, or managed elsewhere (Librescoot/PMTiles)
+  const eligibleById = new Map<string, DownloadedRegionRecord>();
+  for (const r of installedRegions) {
+    if (
+      r.sourceType === 'pmtiles-file' ||
+      r.sourceType === 'librescoot-mbtiles' ||
+      r.supersededById ||
+      r.isActiveSource === false
+    ) {
+      continue;
+    }
+    eligibleById.set(r.id, r);
+  }
   const cleanedCached: Record<string, RegionUpdateInfo> = {};
+  let pruned = false;
   for (const [id, info] of Object.entries(cachedMap)) {
-    if (installedIds.has(id)) cleanedCached[id] = info;
+    if (eligibleById.has(id)) {
+      cleanedCached[id] = info;
+    } else {
+      pruned = true;
+    }
+  }
+  if (pruned) {
+    saveRegionUpdatesMap(cleanedCached);
   }
 
   if (installedRegions.length === 0) {

@@ -5,7 +5,7 @@ import { GeoPoint, PlaceResult, PoiCategory, StoredPlace } from '../../types/nav
 import { formatDistance, haversineMeters, lonLatToTile, pointToSegmentDistance } from '../../utils/geo';
 import { getActiveRegionIds, getAllStoredPlaces } from '../storage/offlineDb';
 import { tileXYToLonLat } from '../storage/mvtExtractor';
-import { getSavedPlaces } from '../storage/savedPlacesStore';
+import { getRecentDestinations, getSavedPlaces } from '../storage/savedPlacesStore';
 import { getLocalDecodedVectorTile, getLocalPmtilesSummary } from '../storage/tileProtocol';
 import { searchLocalSqlite } from '../storage/localSqliteClient';
 import { searchLocalMbtilesAddresses } from '../storage/localMbtilesClient';
@@ -24,7 +24,16 @@ export interface SearchOptions {
 
 export interface SearchResponse {
   results: PlaceResult[];
+  /** Real local offline index results ONLY (SQLite, Librescoot MBTiles, IndexedDB region index, on-demand PMTiles) */
+  offlineIndexResults: PlaceResult[];
+  /** Saved places & recent destination history ONLY ("Verlauf") — never mixed into Offline-Index count */
+  historyResults: PlaceResult[];
+  /** Temporary cached results ONLY ("Cache") — never mixed into Offline-Index count */
+  cacheResults: PlaceResult[];
   offlineCount: number;
+  offlineIndexCount: number;
+  historyCount: number;
+  cacheCount: number;
   onlineCount: number;
   onlineError: boolean;
   offlineMode: boolean;
@@ -35,6 +44,7 @@ export interface SearchResponse {
   missingHouseNumbersNotice: boolean;
   usedStreetFallback?: boolean;
   fallbackQuery?: string;
+  offlineIndexDiagnostic?: string;
   providerErrors?: string[];
 }
 
@@ -402,7 +412,7 @@ function scoreOfflinePlace(
   return score;
 }
 
-function searchSavedPlacesOffline(
+function searchHistoryAndSavedOffline(
   query: string,
   near?: GeoPoint | null,
   requiredCityNorm?: string
@@ -410,46 +420,84 @@ function searchSavedPlacesOffline(
   const queryNorm = normalizeQuery(query);
   if (!queryNorm) return [];
   const saved = getSavedPlaces();
-  if (saved.length === 0) return [];
+  const recents = getRecentDestinations();
+  if (saved.length === 0 && recents.length === 0) return [];
   const parts = queryNorm.split(' ').filter(Boolean);
 
   const hits: { item: PlaceResult; score: number }[] = [];
-  for (const sp of saved) {
-    const hay = normalizeQuery(`${sp.name} ${sp.address ?? ''} ${sp.type}`);
+  const seenKey = new Set<string>();
+
+  const scoreAndPush = (
+    name: string,
+    address: string | undefined,
+    extra: string,
+    lat: number,
+    lon: number,
+    id: string,
+    sourceOrigin: 'saved' | 'recent',
+    category: PoiCategory = 'poi'
+  ) => {
+    const dedupKey = `${normalizeQuery(name)}|${lat.toFixed(4)}|${lon.toFixed(4)}`;
+    if (seenKey.has(dedupKey)) return;
+    const hay = normalizeQuery(`${name} ${address ?? ''} ${extra}`);
     if (requiredCityNorm && !foldGermanUmlauts(hay).includes(requiredCityNorm)) {
-      continue;
+      return;
     }
     let score = 0;
-    if (normalizeQuery(sp.name) === queryNorm) score = 150;
+    if (normalizeQuery(name) === queryNorm) score = 150;
     else if (hay.includes(queryNorm)) score = 100;
     else {
       const matched = parts.filter((p) => hay.includes(p)).length;
-      if (matched === 0) continue;
+      if (matched === 0) return;
       score = (matched / parts.length) * 60;
     }
+    seenKey.add(dedupKey);
     const subtitleParts: string[] = [];
-    if (sp.address) subtitleParts.push(sp.address);
+    if (address) subtitleParts.push(address);
     if (near) {
-      subtitleParts.push(formatDistance(haversineMeters(near, { lat: sp.lat, lon: sp.lon }), 'km'));
+      subtitleParts.push(formatDistance(haversineMeters(near, { lat, lon }), 'km'));
     }
     hits.push({
-      score,
+      score: sourceOrigin === 'saved' ? score + 5 : score,
       item: {
-        id: `saved:${sp.type}:${sp.id}`,
-        name: sp.name,
-        subtitle: subtitleParts.join(' · ') || `${sp.lat.toFixed(5)}, ${sp.lon.toFixed(5)}`,
-        category: 'poi',
-        lat: sp.lat,
-        lon: sp.lon,
+        id,
+        name,
+        subtitle: subtitleParts.join(' · ') || `${lat.toFixed(5)}, ${lon.toFixed(5)}`,
+        category,
+        lat,
+        lon,
         source: 'offline',
+        sourceDetail: 'history',
+        sourceOrigin,
       },
     });
+  };
+
+  for (const sp of saved) {
+    scoreAndPush(sp.name, sp.address, sp.type, sp.lat, sp.lon, `saved:${sp.type}:${sp.id}`, 'saved');
+  }
+  for (const rec of recents) {
+    scoreAndPush(
+      rec.name,
+      rec.subtitle,
+      `${rec.street ?? ''} ${rec.city ?? ''}`,
+      rec.lat,
+      rec.lon,
+      `recent:${rec.id}`,
+      'recent',
+      rec.category
+    );
   }
 
   hits.sort((a, b) => b.score - a.score);
   return hits.map((h) => h.item);
 }
 
+/**
+ * Searches ONLY the genuine local offline place index (IndexedDB StoredPlace entries).
+ * Saved places / history ("Verlauf") are strictly EXCLUDED from this function so they can
+ * never masquerade as NRW offline index matches.
+ */
 export async function searchOfflinePlaces(
   options: SearchOptions,
   preloaded?: StoredPlace[]
@@ -458,7 +506,6 @@ export async function searchOfflinePlaces(
   const parsedQuery = query.trim() ? parseStreetAndHouseNumber(query) : null;
   const requiredCityNorm = parsedQuery?.city ? foldGermanUmlauts(parsedQuery.city) : '';
 
-  const savedHits = category === 'all' ? searchSavedPlacesOffline(query, near, requiredCityNorm) : [];
   const all = preloaded
     ? preloaded
     : await (async () => {
@@ -537,19 +584,12 @@ export async function searchOfflinePlaces(
       city: place.city,
       regionId: place.regionId,
       source: 'offline',
+      sourceDetail: 'offline-index',
+      sourceOrigin: 'local-idb',
     };
   });
 
-  const combined = [...savedHits];
-  for (const r of indexResults) {
-    const dup = combined.some(
-      (ex) =>
-        ex.name.toLowerCase() === r.name.toLowerCase() &&
-        haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: r.lat, lon: r.lon }) < 50
-    );
-    if (!dup) combined.push(r);
-  }
-  return combined.slice(0, limit);
+  return indexResults.slice(0, limit);
 }
 
 function photonCategory(props: Record<string, string | undefined>): PoiCategory {
@@ -670,6 +710,8 @@ export async function searchOnlinePhoton(
       street: props.street,
       city: props.city,
       source: 'online',
+      sourceDetail: 'online',
+      sourceOrigin: 'photon',
     };
   });
 }
@@ -765,6 +807,8 @@ async function searchOnlineNominatim(
       street,
       city,
       source: 'online',
+      sourceDetail: 'online',
+      sourceOrigin: 'nominatim',
     };
   });
 }
@@ -1084,6 +1128,8 @@ async function searchLocalPmtilesOnDemand(
           street: bestStreet.name,
           city: bestStreet.city || parsed.city,
           source: 'offline',
+          sourceDetail: 'offline-index',
+          sourceOrigin: 'pmtiles-archive',
         });
       }
     }
@@ -1112,6 +1158,8 @@ async function searchLocalPmtilesOnDemand(
       street: st.name,
       city: st.city || parsed.city,
       source: 'offline',
+      sourceDetail: 'offline-index',
+      sourceOrigin: 'pmtiles-archive',
     });
     if (out.length >= limit) break;
   }
@@ -1149,10 +1197,18 @@ export async function searchPlaces(
       lat: parsedCoords.lat,
       lon: parsedCoords.lon,
       source: 'offline',
+      sourceDetail: 'coords',
+      sourceOrigin: 'gps-coords',
     };
     return {
       results: [coordResult],
+      offlineIndexResults: [coordResult],
+      historyResults: [],
+      cacheResults: [],
       offlineCount: 1,
+      offlineIndexCount: 1,
+      historyCount: 0,
+      cacheCount: 0,
       onlineCount: 0,
       onlineError: false,
       offlineMode: false,
@@ -1173,7 +1229,7 @@ export async function searchPlaces(
       ? rawLocal.filter((p) => activeRegionIds.has(p.regionId))
       : rawLocal;
 
-  const [offlineIndexResults, localSqliteResp, localMbtilesResp] = await Promise.all([
+  const [offlineIndexResultsFromIdb, localSqliteResp, localMbtilesResp] = await Promise.all([
     searchOfflinePlaces(options, allLocal),
     searchLocalSqlite({
       query: options.query,
@@ -1296,66 +1352,121 @@ export async function searchPlaces(
   const pmtilesHasHouseNumberLayer =
     pmtilesHasHouseNumberLayerMeta || onDemand.tileHasHouseNumberLayer;
 
-  // Combine offline sources: local Librescoot MBTiles (places/streets/postcodes + z14 housenumbers) + local SQLite DB + on-demand PMTiles + IndexedDB places
-  const combinedOffline: PlaceResult[] = [...localMbtilesResp.results];
-  for (const sqItem of localSqliteResp.results) {
-    const duplicate = combinedOffline.some(
+  // Strictly separate REAL Offline-Index hits from Verlauf (saved/recent history) and Cache hits
+  const offlineIndexResults: PlaceResult[] = [];
+  const pushUniqueToBucket = (bucket: PlaceResult[], item: PlaceResult) => {
+    const duplicate = bucket.some(
       (ex) =>
-        ex.name.toLowerCase() === sqItem.name.toLowerCase() &&
-        haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: sqItem.lat, lon: sqItem.lon }) < 80
+        ex.name.toLowerCase() === item.name.toLowerCase() &&
+        haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: item.lat, lon: item.lon }) < 80
     );
-    if (!duplicate) combinedOffline.push(sqItem);
+    if (!duplicate) bucket.push(item);
+  };
+
+  for (const mbItem of localMbtilesResp.results) {
+    pushUniqueToBucket(offlineIndexResults, {
+      ...mbItem,
+      source: 'offline',
+      sourceDetail: 'offline-index',
+      sourceOrigin: 'local-mbtiles',
+    });
+  }
+  for (const sqItem of localSqliteResp.results) {
+    pushUniqueToBucket(offlineIndexResults, {
+      ...sqItem,
+      source: 'offline',
+      sourceDetail: 'offline-index',
+      sourceOrigin: 'local-sqlite',
+    });
   }
   for (const pmItem of onDemand.results) {
-    const duplicate = combinedOffline.some(
-      (ex) =>
-        ex.name.toLowerCase() === pmItem.name.toLowerCase() &&
-        haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: pmItem.lat, lon: pmItem.lon }) < 80
-    );
-    if (!duplicate) combinedOffline.push(pmItem);
+    pushUniqueToBucket(offlineIndexResults, {
+      ...pmItem,
+      source: 'offline',
+      sourceDetail: 'offline-index',
+      sourceOrigin: 'pmtiles-archive',
+    });
   }
-  for (const offItem of offlineIndexResults) {
-    const duplicate = combinedOffline.some(
-      (ex) =>
-        ex.name.toLowerCase() === offItem.name.toLowerCase() &&
-        haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: offItem.lat, lon: offItem.lon }) < 80
-    );
-    if (!duplicate) combinedOffline.push(offItem);
+  for (const offItem of offlineIndexResultsFromIdb) {
+    pushUniqueToBucket(offlineIndexResults, {
+      ...offItem,
+      source: 'offline',
+      sourceDetail: 'offline-index',
+      sourceOrigin: 'local-idb',
+    });
   }
 
-  // Merge results: online first when available, supplemented by saved/local places (deduplicated)
-  const merged: PlaceResult[] = offlineMode ? combinedOffline : [...onlineResults];
+  // Separate Verlauf (saved places + recent destinations) — NEVER counted as Offline-Index
+  const requiredCityNormForHistory = parsedAddress.city ? foldGermanUmlauts(parsedAddress.city) : '';
+  const historyResults =
+    !options.category || options.category === 'all'
+      ? searchHistoryAndSavedOffline(options.query, options.near, requiredCityNormForHistory)
+      : [];
+
+  // Cache bucket is strictly separated (currently no hidden response cache is injected into search results)
+  const cacheResults: PlaceResult[] = [];
+
+  // Merge results: online first when online; in offline mode genuine Offline-Index ALWAYS precedes Verlauf/Cache
+  const merged: PlaceResult[] = offlineMode
+    ? [...offlineIndexResults]
+    : [...onlineResults];
   if (!offlineMode) {
-    for (const offItem of combinedOffline) {
-      const duplicate = merged.some(
-        (ex) =>
-          ex.name.toLowerCase() === offItem.name.toLowerCase() &&
-          haversineMeters({ lat: ex.lat, lon: ex.lon }, { lat: offItem.lat, lon: offItem.lon }) < 80
-      );
-      if (!duplicate) {
-        merged.push(offItem);
-      }
+    for (const offItem of offlineIndexResults) {
+      pushUniqueToBucket(merged, offItem);
     }
   }
+  for (const hItem of historyResults) {
+    pushUniqueToBucket(merged, hItem);
+  }
+  for (const cItem of cacheResults) {
+    pushUniqueToBucket(merged, cItem);
+  }
 
-  const matchedHouseNumber = merged.some((r) => Boolean(r.houseNumber));
-  if (offlineMode && queryHasHouseNumber && !matchedHouseNumber && merged.length > 0) {
+  const matchedHouseNumber = offlineIndexResults.some((r) => Boolean(r.houseNumber)) ||
+    (!offlineMode && onlineResults.some((r) => Boolean(r.houseNumber)));
+  if (offlineMode && queryHasHouseNumber && !matchedHouseNumber && offlineIndexResults.length > 0) {
     usedStreetFallback = true;
     fallbackQuery =
       parsedAddress.city ? `${parsedAddress.streetOnly}, ${parsedAddress.city}` : parsedAddress.streetOnly;
   }
 
+  const localIndexTotal =
+    allLocal.length + localSqliteResp.houseNumbersTotal + localMbtilesResp.placesTotal + localMbtilesResp.streetsTotal;
+
+  let offlineIndexDiagnostic: string | undefined;
+  if (offlineMode && offlineIndexResults.length === 0 && options.query.trim().length >= 2) {
+    const parts: string[] = [];
+    parts.push(`SQLite DBs: ${localSqliteResp.houseNumbersTotal > 0 ? 'ready' : 'none/no match'}`);
+    parts.push(
+      `MBTiles geocoding: ${localMbtilesResp.dbCount > 0 ? `${localMbtilesResp.dbCount} DB (${localMbtilesResp.placesTotal} places, ${localMbtilesResp.streetsTotal} streets)` : 'none'}`
+    );
+    parts.push(
+      `PMTiles: ${
+        pmSummary.hasVectorArchive
+          ? `${pmSummary.primaryVectorArchiveName ?? 'active'} (schema=${pmSummary.vectorSchema}, maxZ=${pmSummary.maxZoom}, housenumber=${pmtilesHasHouseNumberLayer ? 'yes' : 'no'})`
+          : 'none'
+      }`
+    );
+    parts.push(`IDB places: ${allLocal.length}`);
+    offlineIndexDiagnostic = parts.join(' · ');
+    console.info('[Search:offline] Zero matches in genuine Offline-Index:', {
+      query: options.query,
+      offlineIndexDiagnostic,
+      historyMatchesCount: historyResults.length,
+    });
+  }
+
   // Explicitly document offline housenumber capability in console for transparency & diagnostics
   if (offlineMode && queryHasHouseNumber) {
     const conclusion = matchedHouseNumber
-      ? 'Matched exact house number from local index / PMTiles housenumber layer.'
+      ? 'Matched exact house number from local Offline-Index / PMTiles housenumber layer.'
       : !pmtilesHasHouseNumberLayer && localHouseNumbersCount === 0
         ? 'Local PMTiles/IndexedDB lacks a full street+housenumber address index; using normalized street-level fallback (separate address index needed for exact house numbers).'
         : 'Vector tiles at low/mid zoom or nearby blocks lack matching housenumber point; using street-level fallback.';
     console.info('[Search:offline] House-number index support check:', {
       query: options.query,
       parsed: parsedAddress,
-      localIndexTotal: allLocal.length,
+      localIndexTotal,
       localHouseNumbersCount,
       pmtilesHasHouseNumberLayer,
       onDemandTileHouseNumbersSeen: onDemand.tileHouseNumbersSeen,
@@ -1373,17 +1484,24 @@ export async function searchPlaces(
 
   return {
     results: merged.slice(0, options.limit ?? 20),
-    offlineCount: combinedOffline.length,
+    offlineIndexResults: offlineIndexResults.slice(0, options.limit ?? 20),
+    historyResults: historyResults.slice(0, options.limit ?? 20),
+    cacheResults: cacheResults.slice(0, options.limit ?? 20),
+    offlineCount: offlineIndexResults.length,
+    offlineIndexCount: offlineIndexResults.length,
+    historyCount: historyResults.length,
+    cacheCount: cacheResults.length,
     onlineCount: offlineMode ? 0 : onlineResults.length,
     onlineError: !onlineSucceeded && onlineError,
     offlineMode,
-    localIndexTotal: allLocal.length + localSqliteResp.houseNumbersTotal,
+    localIndexTotal,
     localHouseNumbersCount,
     pmtilesHasHouseNumberLayer,
     queryHasHouseNumber,
     missingHouseNumbersNotice,
     usedStreetFallback,
     fallbackQuery,
+    offlineIndexDiagnostic,
     providerErrors: providerErrors.length > 0 ? providerErrors : undefined,
   };
 }

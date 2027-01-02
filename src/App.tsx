@@ -204,6 +204,39 @@ export default function App() {
     Record<string, { availableTag: string; availableDate: string; fileSizeBytes: number | null }>
   >({});
 
+  // Only count updates that belong to active, visible installed records (never phantom/superseded/cross-engine IDs)
+  const activeLegacyUpdatesMap = useMemo(() => {
+    const eligible = new Set(
+      installedRegions
+        .filter(
+          (r) =>
+            r.sourceType !== 'pmtiles-file' &&
+            r.sourceType !== 'librescoot-mbtiles' &&
+            !r.supersededById &&
+            r.isActiveSource !== false
+        )
+        .map((r) => r.id)
+    );
+    const out: Record<string, RegionUpdateInfo> = {};
+    for (const [id, info] of Object.entries(updatesMap)) {
+      if (eligible.has(id)) out[id] = info;
+    }
+    return out;
+  }, [installedRegions, updatesMap]);
+
+  const totalAvailableUpdatesCount = useMemo(() => {
+    const installedLibrescootIds = new Set(
+      installedRegions
+        .filter((r) => r.sourceType === 'librescoot-mbtiles' && !r.supersededById && r.isActiveSource !== false)
+        .map((r) => r.id)
+    );
+    let lsCount = 0;
+    for (const id of Object.keys(librescootUpdatesMap)) {
+      if (installedLibrescootIds.has(id)) lsCount++;
+    }
+    return Object.keys(activeLegacyUpdatesMap).length + lsCount;
+  }, [installedRegions, activeLegacyUpdatesMap, librescootUpdatesMap]);
+
   // Search selection & routing state
   const [selectedPlace, setSelectedPlace] = useState<PlaceResult | null>(null);
   const [routes, setRoutes] = useState<RouteOption[]>([]);
@@ -894,11 +927,13 @@ export default function App() {
           return firstRoute;
         }
         return null;
-      } catch {
+      } catch (err) {
         if (reqSeq !== routeRequestSeqRef.current) return null;
+        const detail = err instanceof Error ? err.message : String(err);
+        console.warn('[Routing] Route calculation failed:', detail);
         setRoutes([]);
         setSelectedRouteId(null);
-        setRouteError(t.routeError);
+        setRouteError(detail ? `${t.routeError} (${detail})` : t.routeError);
         return null;
       } finally {
         if (reqSeq === routeRequestSeqRef.current) {
@@ -2683,12 +2718,12 @@ export default function App() {
                   className="w-full h-full object-contain"
                 />
               </span>
-              {Object.keys(updatesMap).length > 0 && (
+              {totalAvailableUpdatesCount > 0 && (
                 <span
                   aria-label="Map updates available"
                   className="absolute -top-1 -end-1 min-w-[20px] h-5 px-1 rounded-full bg-amber-500 text-slate-950 text-[11px] font-bold font-data flex items-center justify-center shadow ring-2 ring-white dark:ring-slate-900"
                 >
-                  {Object.keys(updatesMap).length}
+                  {totalAvailableUpdatesCount}
                 </span>
               )}
             </button>
@@ -3364,7 +3399,7 @@ export default function App() {
         isOnline={isOnline}
         installed={installedRegions}
         progressMap={progressMap}
-        updatesMap={updatesMap}
+        updatesMap={activeLegacyUpdatesMap}
         checkingUpdates={checkingUpdates}
         lastCheckedAt={lastCheckedAt}
         storage={storage}
@@ -3412,7 +3447,7 @@ export default function App() {
         settings={settings}
         onUpdateSettings={updateSettings}
         onOpenRegions={() => setDrawer('regions')}
-        availableUpdatesCount={Object.keys(updatesMap).length}
+        availableUpdatesCount={totalAvailableUpdatesCount}
         t={t}
         lang={settings.language}
       />

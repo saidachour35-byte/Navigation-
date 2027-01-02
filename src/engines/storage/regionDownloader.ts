@@ -1289,9 +1289,11 @@ export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegi
         const zMaxNote =
           zMax > chosenZoom
             ? hasHousenumberLayer
-              ? ` Higher zoom z${zMax} housenumbers are queried on demand from the active archive.`
+              ? ` Higher zoom z${zMax} residential streets & housenumbers are NOT pre-indexed at z${chosenZoom} — they are only queried on demand from the active archive.`
               : ` Note: archive vector_layers do not list a housenumber layer; raw OSM .osm.pbf is required for complete house numbers.`
             : '';
+        const routingLimitationNote =
+          ` Offline routing note: PMTiles contains visual vector tiles only (${edgeCount} preview edges at z${chosenZoom}, NO turn restrictions/oneway topology). Full offline routing requires a separate regional SQLite DB built from OSM .osm.pbf.`;
         const errNote =
           failedReads > 0 || stats.tilesFailedDecode > 0
             ? ` (${failedReads} read errors, ${stats.tilesFailedDecode} decode errors)`
@@ -1299,11 +1301,23 @@ export async function importLocalPmtilesFile(file: File): Promise<DownloadedRegi
 
         if (chosenZoom >= zMax && failedReads === 0 && stats.tilesFailedDecode === 0) {
           searchIndexStatus = 'rebuilt';
-          searchIndexDetail = `Index rebuilt from ${ingested}/${totalAtChosenZoom} tiles at z${chosenZoom}: ${stats.citiesCount} cities, ${stats.streetsCount} streets, ${stats.poisCount} POIs, ${stats.housenumbersCount} housenumbers, ${edgeCount} preview road edges.${zMaxNote}`;
+          searchIndexDetail = `Index rebuilt from ${ingested}/${totalAtChosenZoom} tiles at z${chosenZoom}: ${stats.citiesCount} cities, ${stats.streetsCount} streets, ${stats.poisCount} POIs, ${stats.housenumbersCount} housenumbers, ${edgeCount} preview road edges.${zMaxNote}${routingLimitationNote}`;
         } else {
           searchIndexStatus = 'partial';
-          searchIndexDetail = `Index rebuilt at z${chosenZoom} (${ingested}/${totalAtChosenZoom} tiles): ${stats.citiesCount} cities, ${stats.streetsCount} streets, ${stats.poisCount} POIs, ${stats.housenumbersCount} housenumbers, ${edgeCount} preview road edges.${errNote}${zMaxNote}`;
+          searchIndexDetail = `Index rebuilt at z${chosenZoom} (${ingested}/${totalAtChosenZoom} tiles): ${stats.citiesCount} cities, ${stats.streetsCount} streets, ${stats.poisCount} POIs, ${stats.housenumbersCount} housenumbers, ${edgeCount} preview road edges.${errNote}${zMaxNote}${routingLimitationNote}`;
         }
+        console.info('[PMTiles Import] Capability check:', {
+          file: file.name,
+          schema: registered.schema,
+          vectorLayers: registered.vectorLayers,
+          streetSearchSource: registered.vectorLayers.includes('transportation_name') || registered.vectorLayers.includes('roads')
+            ? `on-demand z${zMax} (pre-indexed at z${chosenZoom}: ${stats.streetsCount} streets)`
+            : 'MISSING',
+          housenumberIndex: hasHousenumberLayer
+            ? `layer present in z${zMax} (pre-indexed at z${chosenZoom}: ${stats.housenumbersCount})`
+            : 'MISSING (requires .osm.pbf / SQLite address index)',
+          offlineRoutingSource: `PREVIEW_ONLY (${edgeCount} edges at z${chosenZoom}; full routing requires regional .sqlite built from .osm.pbf)`,
+        });
       } else {
         searchIndexStatus = 'failed';
         searchIndexDetail = `No vector tiles could be read at z${chosenZoom} (${failedReads} errors). Map display uses live archive.`;

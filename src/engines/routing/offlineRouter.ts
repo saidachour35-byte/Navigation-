@@ -658,6 +658,29 @@ function solveWithinGraph(
   };
 }
 
+export type OfflineRouteDiagnosticStage =
+  | 'invalid_coords'
+  | 'no_sqlite_db'
+  | 'no_stored_graph'
+  | 'corridor_too_large'
+  | 'corridor_empty'
+  | 'snap_or_path_failed'
+  | 'ok';
+
+export interface OfflineRouteDiagnostic {
+  stage: OfflineRouteDiagnosticStage;
+  reason: string;
+}
+
+let lastOfflineRouteDiagnostic: OfflineRouteDiagnostic = {
+  stage: 'ok',
+  reason: '',
+};
+
+export function getLastOfflineRouteDiagnostic(): OfflineRouteDiagnostic {
+  return lastOfflineRouteDiagnostic;
+}
+
 /**
  * Extracts a high-detail local urban street graph (`z13`/`z14`) directly from the
  * imported PMTiles archive along the `origin -> destination` corridor when stored
@@ -666,9 +689,11 @@ function solveWithinGraph(
 async function buildLocalPmtilesCorridorGraph(
   origin: GeoPoint,
   destination: GeoPoint
-): Promise<StoredRoadGraph | null> {
+): Promise<{ graph: StoredRoadGraph | null; reason?: string; stage?: OfflineRouteDiagnosticStage }> {
   const pmSummary = getLocalPmtilesSummary();
-  if (!pmSummary.hasVectorArchive) return null;
+  if (!pmSummary.hasVectorArchive) {
+    return { graph: null, stage: 'corridor_empty', reason: 'No local vector PMTiles/MBTiles archive loaded.' };
+  }
 
   const z = Math.min(14, Math.max(12, pmSummary.maxZoom || 13));
   const padLat = 0.014;
@@ -687,7 +712,9 @@ async function buildLocalPmtilesCorridorGraph(
   const tileCount = (maxX - minX + 1) * (maxY - minY + 1);
 
   if (tileCount <= 0 || tileCount > 45) {
-    return null;
+    const reason = `PMTiles corridor at z${z} spans ${tileCount} tiles (limit: 45). Long trips require a regional SQLite routing DB built from OSM .osm.pbf.`;
+    console.warn('[Routing:offline]', reason);
+    return { graph: null, stage: 'corridor_too_large', reason };
   }
 
   const bbox: BBox = [minLon, minLat, maxLon, maxLat];
@@ -710,11 +737,19 @@ async function buildLocalPmtilesCorridorGraph(
       }
     }
   }
-  if (decodedTiles === 0) return null;
+  if (decodedTiles === 0) {
+    return { graph: null, stage: 'corridor_empty', reason: `No vector tiles found along corridor at z${z}.` };
+  }
 
   const built = builder.finalize();
-  if (built.graph.nodes.length < 2) return null;
-  return built.graph;
+  if (built.graph.nodes.length < 2) {
+    return {
+      graph: null,
+      stage: 'corridor_empty',
+      reason: `Decoded ${decodedTiles} tiles at z${z} but found < 2 routable road nodes.`,
+    };
+  }
+  return { graph: built.graph };
 }
 
 export async function computeOfflineRoutes(
@@ -724,6 +759,7 @@ export async function computeOfflineRoutes(
   originHeading?: number
 ): Promise<RouteOption[] | null> {
   if (!isValidLonLat(origin.lon, origin.lat) || !isValidLonLat(destination.lon, destination.lat)) {
+    lastOfflineRouteDiagnostic = { stage: 'invalid_coords', reason: 'Invalid origin or destination coordinates.' };
     return null;
   }
 
@@ -742,6 +778,7 @@ export async function computeOfflineRoutes(
     activeRegionIds.size > 0 ? Array.from(activeRegionIds) : undefined
   );
   if (sqliteRoutes && sqliteRoutes.length > 0) {
+    lastOfflineRouteDiagnostic = { stage: 'ok', reason: 'local-sqlite' };
     console.info('[Routing:offline] Computed route from local SQLite database', {
       routes: sqliteRoutes.length,
       distanceMeters: Math.round(sqliteRoutes[0].distanceMeters),
@@ -776,6 +813,7 @@ export async function computeOfflineRoutes(
     }
   }
 
+  let corridorFailure: { stage?: OfflineRouteDiagnosticStage; reason?: string } | null = null;
   // If no stored graph covered the trip OR the stored graph lacked minor streets (>45m snap offset),
   // build an on-demand high-detail z13/z14 urban street graph directly from loaded local PMTiles.
   if (
@@ -783,10 +821,10 @@ export async function computeOfflineRoutes(
     bestStored.startSnapDist > 45 ||
     bestStored.goalSnapDist > 45
   ) {
-    const corridorGraph = await buildLocalPmtilesCorridorGraph(origin, destination);
-    if (corridorGraph) {
+    const corridor = await buildLocalPmtilesCorridorGraph(origin, destination);
+    if (corridor.graph) {
       const corridorSolved = solveWithinGraph(
-        corridorGraph,
+        corridor.graph,
         origin,
         destination,
         preferences,
@@ -799,17 +837,26 @@ export async function computeOfflineRoutes(
           : Infinity;
         const corridorSnapSum = corridorSolved.startSnapDist + corridorSolved.goalSnapDist;
         if (!bestStored || corridorSnapSum + 15 < storedSnapSum) {
+          lastOfflineRouteDiagnostic = { stage: 'ok', reason: 'pmtiles-corridor' };
           console.info('[Routing:offline] Using high-detail PMTiles corridor snap-to-road', {
             startSnapMeters: Math.round(corridorSolved.startSnapDist),
             goalSnapMeters: Math.round(corridorSolved.goalSnapDist),
           });
           return corridorSolved.routes;
         }
+      } else {
+        corridorFailure = {
+          stage: 'snap_or_path_failed',
+          reason: 'PMTiles corridor graph extracted but snapping or A* pathfinding failed between endpoints.',
+        };
       }
+    } else {
+      corridorFailure = { stage: corridor.stage, reason: corridor.reason };
     }
   }
 
   if (bestStored) {
+    lastOfflineRouteDiagnostic = { stage: 'ok', reason: 'stored-graph' };
     console.info('[Routing:offline] Computed offline route', {
       startSnapMeters: Math.round(bestStored.startSnapDist),
       goalSnapMeters: Math.round(bestStored.goalSnapDist),
@@ -817,6 +864,24 @@ export async function computeOfflineRoutes(
     });
     return bestStored.routes;
   }
+
+  const stage: OfflineRouteDiagnosticStage =
+    corridorFailure?.stage ?? (candidates.length === 0 ? 'no_stored_graph' : 'snap_or_path_failed');
+  const reason =
+    candidates.length === 0
+      ? `No local SQLite routing DB or stored road graph covers this trip. ${corridorFailure?.reason ?? 'Import a regional SQLite routing DB built from OSM .osm.pbf.'}`
+      : corridorFailure?.reason ??
+        `Stored graph found (${candidates.length}) but no connected route could be calculated between origin and destination.`;
+
+  lastOfflineRouteDiagnostic = { stage, reason };
+  console.warn('[Routing:offline] Route calculation failed:', {
+    stage,
+    reason,
+    activeRegionCount: activeRegionIds.size,
+    storedGraphCandidates: candidates.length,
+    origin,
+    destination,
+  });
 
   return null;
 }

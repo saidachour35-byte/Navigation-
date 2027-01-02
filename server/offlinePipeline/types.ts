@@ -9,6 +9,9 @@ export interface AllowedOfflineRegion {
   zoomRange: [number, number];
   geofabrikPbfUrl: string;
   geofabrikPolyUrl: string;
+  sourceScope: 'standalone' | 'parent-country';
+  parentRegionId?: string;
+  boundarySource: 'geofabrik-poly' | 'region-bbox';
   areaKm2: number;
 }
 

@@ -164,6 +164,41 @@ export async function loadOrDownloadRegionPolygon(
   return parsed;
 }
 
+/**
+ * Builds and persists a local Osmosis `.poly` boundary strictly from a subregion's
+ * catalog bbox when no standalone Geofabrik `.poly` file exists (parent-country clipping).
+ */
+export function buildBboxPolygonBoundary(
+  regionId: string,
+  name: string,
+  bbox: BBox,
+  cacheDir?: string
+): RegionPolygonBoundary {
+  const [west, south, east, north] = bbox;
+  const polyText = [
+    regionId,
+    '1',
+    `   ${west}   ${south}`,
+    `   ${east}   ${south}`,
+    `   ${east}   ${north}`,
+    `   ${west}   ${north}`,
+    `   ${west}   ${south}`,
+    'END',
+    'END',
+    '',
+  ].join('\n');
+  if (cacheDir) {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const cachePath = path.join(cacheDir, `${regionId}.poly`);
+    fs.writeFileSync(cachePath, polyText, 'utf8');
+  }
+  const parsed = parsePolyFile(regionId, `local-bbox://${regionId}`, polyText);
+  return {
+    ...parsed,
+    name: name || regionId,
+  };
+}
+
 function pointInRing(lon: number, lat: number, ring: PolyRing): boolean {
   const [w, s, e, n] = ring.bbox;
   if (lon < w || lon > e || lat < s || lat > n) return false;

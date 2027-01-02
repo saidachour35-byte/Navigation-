@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -36,6 +36,10 @@ import {
   getStorageEnvironmentInfo,
   pickExternalStorageDirectory,
 } from '../engines/storage/storageManager';
+import {
+  listServerExtractedPackages,
+  validateServerPackageCompleteness,
+} from '../engines/storage/serverPackageClient';
 import { formatBytes } from '../utils/geo';
 import { OFFICIAL_LOGO_URL } from './SplashScreen';
 
@@ -413,6 +417,30 @@ export function RegionsDrawer({
   const [expandedCountryIds, setExpandedCountryIds] = useState<Record<string, boolean>>({
     'de-full': true,
   });
+  const [serverSizesMap, setServerSizesMap] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    if (!open || !isOnline) return;
+    let cancelled = false;
+    void listServerExtractedPackages()
+      .then((list) => {
+        if (cancelled) return;
+        const sizes: Record<string, number> = {};
+        for (const pkg of list) {
+          if (!validateServerPackageCompleteness(pkg).ok) continue;
+          const total =
+            (pkg.visualMap?.fileSizeBytes ?? 0) + (pkg.osmDatabase?.sqliteFileSizeBytes ?? 0);
+          if (total > 0) sizes[pkg.regionId] = total;
+        }
+        setServerSizesMap(sizes);
+      })
+      .catch(() => {
+        // Leave unknown sizes unset when server package endpoint is unreachable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isOnline]);
 
   const triggerImportPmtiles = () => {
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -786,6 +814,7 @@ export function RegionsDrawer({
                   installedMap={installedMap}
                   replacedByPmtilesMap={replacedByPmtilesMap}
                   progressMap={progressMap}
+                  serverSizesMap={serverSizesMap}
                   updatesMap={updatesMap}
                   onUpdateRegion={onUpdateRegion}
                   onRepairRegion={onRepairRegion}
@@ -827,6 +856,7 @@ export function RegionsDrawer({
                   installedMap={installedMap}
                   replacedByPmtilesMap={replacedByPmtilesMap}
                   progressMap={progressMap}
+                  serverSizesMap={serverSizesMap}
                   updatesMap={updatesMap}
                   onUpdateRegion={onUpdateRegion}
                   onRepairRegion={onRepairRegion}
@@ -859,6 +889,7 @@ function CountryDownloadCard({
   installedMap,
   replacedByPmtilesMap,
   progressMap,
+  serverSizesMap,
   updatesMap,
   onUpdateRegion,
   onRepairRegion,
@@ -878,6 +909,7 @@ function CountryDownloadCard({
   installedMap: Map<string, DownloadedRegionRecord>;
   replacedByPmtilesMap: Map<string, DownloadedRegionRecord>;
   progressMap: Record<string, RegionProgress>;
+  serverSizesMap: Record<string, number>;
   updatesMap: Record<string, RegionUpdateInfo>;
   onUpdateRegion: (regionId: string, info: RegionUpdateInfo) => void;
   onRepairRegion: (regionId: string) => void;
@@ -907,6 +939,7 @@ function CountryDownloadCard({
         installedRecord={installedMap.get(country.id)}
         activePmtilesReplacement={replacedByPmtilesMap.get(country.id)}
         progress={progressMap[country.id]}
+        serverSizeBytes={serverSizesMap[country.id]}
         updateInfo={updatesMap[country.id]}
         subRegionCount={hasChildren ? childrenRegions.length : 0}
         installedChildrenCount={installedChildrenCount}
@@ -940,6 +973,7 @@ function CountryDownloadCard({
                 installedRecord={installedMap.get(child.id)}
                 activePmtilesReplacement={replacedByPmtilesMap.get(child.id)}
                 progress={progressMap[child.id]}
+                serverSizeBytes={serverSizesMap[child.id]}
                 updateInfo={updatesMap[child.id]}
                 onUpdate={() => {
                   const info = updatesMap[child.id];
@@ -971,6 +1005,7 @@ function RegionDownloadRow({
   installedRecord,
   activePmtilesReplacement,
   progress,
+  serverSizeBytes,
   updateInfo,
   subRegionCount = 0,
   installedChildrenCount = 0,
@@ -993,6 +1028,7 @@ function RegionDownloadRow({
   installedRecord?: DownloadedRegionRecord;
   activePmtilesReplacement?: DownloadedRegionRecord;
   progress?: RegionProgress;
+  serverSizeBytes?: number;
   updateInfo?: RegionUpdateInfo;
   subRegionCount?: number;
   installedChildrenCount?: number;
@@ -1011,7 +1047,14 @@ function RegionDownloadRow({
   const [showDiagnostic, setShowDiagnostic] = useState(false);
   const ul = getUpdateLabels(lang);
   const effectiveRecord = activePmtilesReplacement ?? installedRecord;
-  const displayExpectedBytes = progress?.totalEstimateBytes || effectiveRecord?.sizeBytes || 0;
+  const displayExpectedBytes =
+    (progress?.totalEstimateBytes && progress.totalEstimateBytes > 0
+      ? progress.totalEstimateBytes
+      : 0) ||
+    (effectiveRecord?.sizeBytes && effectiveRecord.sizeBytes > 0
+      ? effectiveRecord.sizeBytes
+      : 0) ||
+    (serverSizeBytes && serverSizeBytes > 0 ? serverSizeBytes : 0);
 
   const isDownloading =
     progress && (progress.status === 'downloading' || progress.status === 'verifying');
@@ -1073,11 +1116,9 @@ function RegionDownloadRow({
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 font-data mt-0.5">
                   <span>
-                    {effectiveRecord?.sizeBytes
-                      ? formatBytes(effectiveRecord.sizeBytes)
-                      : progress?.totalEstimateBytes
-                        ? formatBytes(progress.totalEstimateBytes)
-                        : getUnknownSizeLabel(lang)}
+                    {displayExpectedBytes > 0
+                      ? formatBytes(displayExpectedBytes)
+                      : getUnknownSizeLabel(lang)}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>{formatAreaKm2(region.areaKm2)}</span>
@@ -1381,24 +1422,52 @@ function RegionDownloadRow({
                     ? `${ul.repairing} ${progress.progress}%`
                     : progress.isUpdate && progress.phase === 'tiles'
                       ? `${ul.updatingSafe} ${progress.progress}%`
-                      : `${
-                          progress.phase === 'tiles'
-                            ? 'Map tiles'
-                            : progress.phase === 'aerial'
-                              ? 'Aerial'
-                              : progress.phase === 'dem'
-                                ? 'Terrain'
-                                : progress.phase === 'roads'
-                                  ? 'Roads'
-                                  : progress.phase === 'places'
-                                    ? 'Places'
-                                    : progress.phase === 'verify'
-                                      ? 'Verifying'
-                                      : 'Downloading'
-                        }... ${progress.progress}%`}
+                      : progress.phase === 'extract'
+                        ? `${
+                            lang === 'ar'
+                              ? 'جارٍ الاستخراج على الخادم'
+                              : lang === 'de'
+                                ? 'Extrahiere auf Server'
+                                : lang === 'tr'
+                                  ? 'Sunucuda çıkarılıyor'
+                                  : 'Extracting on server'
+                          }... ${progress.progress}%`
+                        : `${
+                            progress.phase === 'tiles'
+                              ? lang === 'ar'
+                                ? 'تنزيل الخريطة (PMTiles)'
+                                : lang === 'de'
+                                  ? 'Kartenpaket (PMTiles)'
+                                  : 'Map package (PMTiles)'
+                              : progress.phase === 'aerial'
+                                ? 'Aerial'
+                                : progress.phase === 'dem'
+                                  ? 'Terrain'
+                                  : progress.phase === 'roads'
+                                    ? lang === 'ar'
+                                      ? 'تنزيل قاعدة البيانات (SQLite)'
+                                      : lang === 'de'
+                                        ? 'Datenbank (SQLite)'
+                                        : 'Database (SQLite)'
+                                    : progress.phase === 'places'
+                                      ? 'Places'
+                                      : progress.phase === 'verify'
+                                        ? lang === 'ar'
+                                          ? 'التحقق من السلامة و SHA-256'
+                                          : lang === 'de'
+                                            ? 'Prüfe SHA-256 & Integrität'
+                                            : 'Verifying SHA-256 & integrity'
+                                        : 'Downloading'
+                          }... ${progress.progress}%`}
             </span>
             <span className="shrink-0 font-medium">
-              {formatBytes(progress.downloadedBytes)} / {formatBytes(displayExpectedBytes)}
+              {progress.phase === 'extract'
+                ? progress.statusMessage || getUnknownSizeLabel(lang)
+                : displayExpectedBytes > 0
+                  ? `${formatBytes(progress.downloadedBytes)} / ${formatBytes(displayExpectedBytes)}`
+                  : progress.downloadedBytes > 0
+                    ? `${formatBytes(progress.downloadedBytes)} / ${getUnknownSizeLabel(lang)}`
+                    : getUnknownSizeLabel(lang)}
             </span>
           </div>
           <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">

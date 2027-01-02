@@ -289,17 +289,32 @@ export async function extractRegionalOsmPbfToSqlite(params: {
   pbfUrl: string;
   outputDir: string;
   polygon: RegionPolygonBoundary | null;
+  pbfCacheRegionId?: string;
+  pbfCacheDir?: string;
+  clipToPolygon?: boolean;
   forceDownload?: boolean;
   onProgress?: (stage: string, progress: number, message: string) => void;
 }): Promise<OsmExtractionStats> {
   const startMs = Date.now();
   fs.mkdirSync(params.outputDir, { recursive: true });
+  const cacheRegionId = params.pbfCacheRegionId || params.regionId;
+  const cacheDir = params.pbfCacheDir || params.outputDir;
+  const clipToPolygon = Boolean(params.clipToPolygon && params.polygon);
+  const clipPoly = clipToPolygon ? params.polygon! : null;
+  const isInsideClip = (lat: number, lon: number): boolean =>
+    !clipPoly || isPointInRegionPolygon(lon, lat, clipPoly);
 
-  params.onProgress?.('download-pbf', 5, `Downloading Geofabrik .osm.pbf for ${params.regionId}...`);
+  params.onProgress?.(
+    'download-pbf',
+    5,
+    cacheRegionId !== params.regionId
+      ? `Downloading/reusing parent Geofabrik .osm.pbf (${cacheRegionId}) for ${params.regionId}...`
+      : `Downloading Geofabrik .osm.pbf for ${params.regionId}...`
+  );
   const dl = await downloadGeofabrikOsmPbf({
     pbfUrl: params.pbfUrl,
-    regionId: params.regionId,
-    outputDir: params.outputDir,
+    regionId: cacheRegionId,
+    outputDir: cacheDir,
     forceDownload: params.forceDownload,
     onProgress: (bytes, total) => {
       const pct = total > 0 ? Math.min(35, 5 + Math.round((bytes / total) * 30)) : 20;
@@ -449,6 +464,7 @@ export async function extractRegionalOsmPbfToSqlite(params: {
     },
     onNode: (node) => {
       nodesTotal++;
+      if (!isInsideClip(node.lat, node.lon)) return;
       insNode.run(node.id, node.lat, node.lon);
       const tags = node.tags;
       const placeTag = tags.place;
@@ -704,6 +720,7 @@ export async function extractRegionalOsmPbfToSqlite(params: {
     },
     onNode: (node) => {
       if (Object.keys(node.tags).length === 0) return;
+      if (!isInsideClip(node.lat, node.lon)) return;
       if (node.tags['addr:housenumber']) {
         insertAddressFull({
           osmId: node.id,
@@ -733,6 +750,7 @@ export async function extractRegionalOsmPbfToSqlite(params: {
       const resolved = getWayCentroid(way.refs);
       if (!resolved) return;
       const { lat, lon, coords } = resolved;
+      if (!isInsideClip(lat, lon)) return;
 
       if (hasPoi) {
         wayCentroidsForRels.set(way.id, { lat, lon });
@@ -855,12 +873,15 @@ export async function extractRegionalOsmPbfToSqlite(params: {
         }
       }
       if (count > 0) {
+        const relLat = sumLat / count;
+        const relLon = sumLon / count;
+        if (!isInsideClip(relLat, relLon)) return;
         insertPoiFull({
           osmId: rel.id,
           osmType: 'relation',
           tags: rel.tags,
-          lat: sumLat / count,
-          lon: sumLon / count,
+          lat: relLat,
+          lon: relLon,
         });
       }
     },
@@ -975,7 +996,10 @@ export async function extractRegionalOsmPbfToSqlite(params: {
     durationMs: Date.now() - startMs,
     extractedAt: new Date().toISOString(),
     packageClass:
-      Number(addrCounts.total || 0) > 0 && roadWaysCount > 0 && Number(poiTotalRow.total || 0) > 0
+      Number(addrCounts.total || 0) > 0 &&
+      roadWaysCount > 0 &&
+      Number(poiTotalRow.total || 0) > 0 &&
+      (!params.polygon || boundaryPointsChecked === 0 || boundaryPointsInside / boundaryPointsChecked >= 0.9)
         ? 'full-regional-package'
         : 'partial-preview',
     warnings,

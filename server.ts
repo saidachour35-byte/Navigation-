@@ -676,6 +676,22 @@ app.post('/api/offline/extract', (req, res) => {
   res.status(202).json({ ok: true, job });
 });
 
+app.get('/api/offline/jobs/active/:regionId', (req, res) => {
+  const regionId = String(req.params.regionId || '').trim();
+  if (!ALLOWED_OFFLINE_REGIONS[regionId]) {
+    res.status(400).json({ ok: false, error: 'Unsupported regionId.' });
+    return;
+  }
+  const jobId = activeRegionJobs.get(regionId);
+  const job = jobId ? getExtractionJob(jobId) : undefined;
+  if (!job || (job.status !== 'queued' && job.status !== 'running')) {
+    if (jobId) activeRegionJobs.delete(regionId);
+    res.json({ ok: true, job: null });
+    return;
+  }
+  res.json({ ok: true, job });
+});
+
 app.get('/api/offline/jobs/:jobId', (req, res) => {
   const jobId = String(req.params.jobId || '').trim();
   if (!/^job-[a-z0-9-]+$/i.test(jobId)) {

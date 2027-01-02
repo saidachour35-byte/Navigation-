@@ -145,31 +145,54 @@ export function countTilesAtZoom(bbox: BBox, z: number): number {
   return (Math.abs(se.x - nw.x) + 1) * (Math.abs(se.y - nw.y) + 1);
 }
 
+export interface FullCoverageSummary {
+  bbox: BBox;
+  zoomRange: [number, number];
+  tileCountsByZoom: Record<number, number>;
+  totalTiles: number;
+}
+
 /**
- * Evenly samples a rectangular tile grid up to `maxTiles` while preserving corners & full bbox span.
+ * Computes exact full-bbox tile counts for every zoom level in `zoomRange`
+ * without allocating tile coordinate arrays in memory.
  */
-function sampleFullBBoxGrid(bbox: BBox, z: number, maxTiles: number): TileCoord[] {
-  const [west, south, east, north] = bbox;
-  const nw = lonLatToTile(west, north, z);
-  const se = lonLatToTile(east, south, z);
-  const x0 = Math.min(nw.x, se.x);
-  const x1 = Math.max(nw.x, se.x);
-  const y0 = Math.min(nw.y, se.y);
-  const y1 = Math.max(nw.y, se.y);
-  const cols = x1 - x0 + 1;
-  const rows = y1 - y0 + 1;
-  const total = cols * rows;
-  if (total <= maxTiles) {
-    return enumerateTiles(bbox, z, z, maxTiles);
+export function computeFullCoverageSummary(
+  bbox: BBox,
+  zoomRange: [number, number]
+): FullCoverageSummary {
+  const zMin = Math.max(0, Math.min(zoomRange[0], zoomRange[1]));
+  const zMax = Math.min(14, Math.max(zoomRange[0], zoomRange[1]));
+  const tileCountsByZoom: Record<number, number> = {};
+  let totalTiles = 0;
+  for (let z = zMin; z <= zMax; z++) {
+    const count = countTilesAtZoom(bbox, z);
+    tileCountsByZoom[z] = count;
+    totalTiles += count;
   }
-  const stride = Math.ceil(Math.sqrt(total / maxTiles));
-  const out: TileCoord[] = [];
-  for (let x = x0; x <= x1; x += stride) {
-    for (let y = y0; y <= y1; y += stride) {
-      out.push({ z, x, y });
+  return { bbox, zoomRange: [zMin, zMax], tileCountsByZoom, totalTiles };
+}
+
+/**
+ * Generator that yields 100% of tiles for a region bbox across all zoom levels in
+ * memory-safe paginated batches (never drops tiles or samples a sparse grid).
+ */
+export function* iterateFullCoverageBatches(
+  bbox: BBox,
+  zoomRange: [number, number],
+  batchSize = 250
+): Generator<TileBatchPage> {
+  const zMin = Math.max(0, Math.min(zoomRange[0], zoomRange[1]));
+  const zMax = Math.min(14, Math.max(zoomRange[0], zoomRange[1]));
+  const safeBatch = Math.max(1, batchSize);
+  for (let z = zMin; z <= zMax; z++) {
+    let offset = 0;
+    while (true) {
+      const page = enumerateTilesBatch(bbox, z, offset, safeBatch);
+      yield page;
+      if (!page.hasMore) break;
+      offset += page.tiles.length;
     }
   }
-  return out.slice(0, maxTiles);
 }
 
 /**
@@ -213,7 +236,7 @@ function finalizeCoveragePlan(
   const warnings: string[] = [];
   if (!isFullCoverage) {
     warnings.push(
-      `Browser preview plan covers ${base.allPlannedTiles.length.toLocaleString('en-US')} of ${totalFullCoverageTiles.toLocaleString('en-US')} tiles (${(coverageRatio * 100).toFixed(2)}%) across z${zMin}-z${zMax}. Uncovered zooms: ${uncoveredZooms.map((z) => `z${z}`).join(', ')}. Use regional PMTiles + OSM PBF extraction for 100% coverage of cities, towns, and rural areas.`
+      `Preview plan covers ${base.allPlannedTiles.length.toLocaleString('en-US')} of ${totalFullCoverageTiles.toLocaleString('en-US')} tiles (${(coverageRatio * 100).toFixed(2)}%) across z${zMin}-z${zMax}. Uncovered zooms: ${uncoveredZooms.map((z) => `z${z}`).join(', ')}. Use iterateFullCoverageBatches() or regional PMTiles + OSM PBF extraction for 100% coverage.`
     );
   }
   return {
@@ -229,18 +252,18 @@ function finalizeCoveragePlan(
 }
 
 /**
- * Plans a browser tile download and ALWAYS reports exact full-bbox coverage statistics.
+ * Plans a fast browser-side PREVIEW tile set (explicitly `coverageMode: 'partial-preview'`
+ * whenever any zoom level in `zoomRange` is not 100% covered).
  *
- * Unlike the old implementation, this NEVER silently presents a sampled grid as complete
- * regional coverage. For 100% regional extraction across cities, towns, villages, and
- * rural areas, use `enumerateTilesBatch()` or regional PMTiles + Geofabrik `.osm.pbf`.
+ * NEVER use this as a substitute for full regional extraction. For complete regional
+ * coverage, use `planFullRegionCoverage()` / `iterateFullCoverageBatches()` or the
+ * server-side `PMTiles` + `.osm.pbf` extraction pipeline (`/api/offline/extract`).
  */
-export function planBaseRegionCoverage(
+export function planPreviewCoverage(
   bbox: BBox,
   center: [number, number],
   zoomRange: [number, number],
-  regionTier: 'country' | 'state' | 'custom',
-  isPriorityState = false
+  regionTier: 'country' | 'state' | 'custom'
 ): CoveragePlan {
   const seen = new Set<string>();
   const allPlannedTiles: TileCoord[] = [];
@@ -260,7 +283,6 @@ export function planBaseRegionCoverage(
     const minZ = Math.max(9, Math.min(11, zoomRange[0]));
     const maxZ = Math.min(14, Math.max(12, zoomRange[1]));
 
-    // Pick highest zoom whose full bbox grid is <= 180 tiles for uniform graph connectivity
     let graphZoom = minZ;
     for (let z = minZ; z <= Math.min(13, maxZ); z++) {
       if (countTilesAtZoom(bbox, z) <= 180) {
@@ -302,78 +324,23 @@ export function planBaseRegionCoverage(
     });
   }
 
-  if (regionTier === 'state') {
-    const startZ = Math.min(6, zoomRange[0]);
-    const endZ = Math.min(14, Math.max(12, zoomRange[1]));
-    const overviewTiles = pushUnique(enumerateTiles(bbox, startZ, 9));
-
-    let graphZoom = 10;
-    if (countTilesAtZoom(bbox, 12) <= 140) {
-      graphZoom = 12;
-    } else if (countTilesAtZoom(bbox, 11) <= 180) {
-      graphZoom = 11;
-    } else if (countTilesAtZoom(bbox, 10) > 380) {
-      graphZoom = 9;
-    }
-
-    const graphTiles = pushUnique(enumerateTiles(bbox, graphZoom, graphZoom));
-
-    const z11Count = countTilesAtZoom(bbox, 11);
-    const detailSeedTiles: TileCoord[] = [];
-    if (graphZoom < 11) {
-      if (isPriorityState || z11Count <= 520) {
-        detailSeedTiles.push(...pushUnique(enumerateTiles(bbox, 11, 11)));
-      } else {
-        detailSeedTiles.push(...pushUnique(sampleFullBBoxGrid(bbox, 11, 240)));
-      }
-    }
-
-    if (isPriorityState) {
-      detailSeedTiles.push(...pushUnique(sampleFullBBoxGrid(bbox, 12, 120)));
-    }
-
-    const [cLon, cLat] = center;
-    detailSeedTiles.push(
-      ...pushUnique(enumerateTiles([cLon - 0.06, cLat - 0.04, cLon + 0.06, cLat + 0.04], 12, 12, 16)),
-      ...pushUnique(enumerateTiles([cLon - 0.02, cLat - 0.015, cLon + 0.02, cLat + 0.015], 14, 14, 9))
-    );
-
-    return finalizeCoveragePlan(bbox, [startZ, endZ], {
-      overviewTiles,
-      graphTiles,
-      graphZoom,
-      detailSeedTiles,
-      allPlannedTiles,
-    });
-  }
-
-  // Country tier preview plan (explicitly flagged as partial unless all zooms fit)
-  const startZ = Math.min(5, zoomRange[0]);
+  // Regional preview plan: NEVER uses sparse grid sampling as full coverage.
+  const startZ = regionTier === 'country' ? Math.min(5, zoomRange[0]) : Math.min(6, zoomRange[0]);
   const endZ = Math.min(14, Math.max(12, zoomRange[1]));
-  const overviewTiles = pushUnique(enumerateTiles(bbox, startZ, 8));
-  const z9Count = countTilesAtZoom(bbox, 9);
-  const z10Count = countTilesAtZoom(bbox, 10);
+  const overviewEndZ = regionTier === 'country' ? Math.min(8, endZ) : Math.min(9, endZ);
+  const overviewTiles = pushUnique(enumerateTiles(bbox, startZ, overviewEndZ));
 
-  let graphZoom = 9;
-  if (z10Count <= 220) {
-    graphZoom = 10;
-  } else if (z9Count > 450) {
-    graphZoom = 8;
+  let graphZoom = regionTier === 'country' ? 9 : 10;
+  if (countTilesAtZoom(bbox, graphZoom) > 380) {
+    graphZoom = overviewEndZ;
   }
-
   const graphTiles = pushUnique(enumerateTiles(bbox, graphZoom, graphZoom));
-  const detailSeedTiles: TileCoord[] = [];
-  if (graphZoom === 9 && z10Count <= 1050) {
-    detailSeedTiles.push(...pushUnique(enumerateTiles(bbox, 10, 10)));
-  } else if (graphZoom === 8) {
-    detailSeedTiles.push(...pushUnique(sampleFullBBoxGrid(bbox, 9, 320)));
-  }
 
   const [cLon, cLat] = center;
-  detailSeedTiles.push(
-    ...pushUnique(enumerateTiles([cLon - 0.08, cLat - 0.06, cLon + 0.08, cLat + 0.06], 12, 12, 16)),
-    ...pushUnique(enumerateTiles([cLon - 0.02, cLat - 0.015, cLon + 0.02, cLat + 0.015], 14, 14, 9))
-  );
+  const detailSeedTiles = pushUnique([
+    ...enumerateTiles([cLon - 0.06, cLat - 0.04, cLon + 0.06, cLat + 0.04], Math.min(12, endZ), Math.min(12, endZ), 16),
+    ...enumerateTiles([cLon - 0.02, cLat - 0.015, cLon + 0.02, cLat + 0.015], endZ, endZ, 9),
+  ]);
 
   return finalizeCoveragePlan(bbox, [startZ, endZ], {
     overviewTiles,
@@ -382,6 +349,70 @@ export function planBaseRegionCoverage(
     detailSeedTiles,
     allPlannedTiles,
   });
+}
+
+/**
+ * Plans a TRUE full-bbox coverage plan ONLY when total tile count stays within
+ * `maxInMemoryTiles`. If larger, returns exact full-bbox counts with `isFullCoverage: false`
+ * and an explicit warning to stream via `iterateFullCoverageBatches()` or server PMTiles extraction.
+ */
+export function planFullRegionCoverage(
+  bbox: BBox,
+  zoomRange: [number, number],
+  maxInMemoryTiles = 2500
+): CoveragePlan {
+  const summary = computeFullCoverageSummary(bbox, zoomRange);
+  const [zMin, zMax] = summary.zoomRange;
+  if (summary.totalTiles > maxInMemoryTiles) {
+    const uncoveredZooms = Object.keys(summary.tileCountsByZoom).map(Number);
+    return {
+      overviewTiles: [],
+      graphTiles: [],
+      graphZoom: zMax,
+      detailSeedTiles: [],
+      allPlannedTiles: [],
+      fullCoverageTileCountsByZoom: summary.tileCountsByZoom,
+      totalFullCoverageTiles: summary.totalTiles,
+      isFullCoverage: false,
+      coverageRatio: 0,
+      coverageMode: 'partial-preview',
+      uncoveredZooms,
+      warnings: [
+        `Full coverage for z${zMin}-z${zMax} requires ${summary.totalTiles.toLocaleString('en-US')} tiles (exceeds browser in-memory limit of ${maxInMemoryTiles.toLocaleString('en-US')}). Use iterateFullCoverageBatches() or server PMTiles + SQLite extraction.`,
+      ],
+    };
+  }
+  const overviewMaxZ = Math.min(9, zMax);
+  const overviewTiles = enumerateTiles(bbox, zMin, overviewMaxZ);
+  const graphZoom = Math.min(12, zMax);
+  const graphTiles = graphZoom > overviewMaxZ ? enumerateTiles(bbox, graphZoom, graphZoom) : [];
+  const allPlannedTiles = enumerateTiles(bbox, zMin, zMax);
+  const detailSeedTiles = allPlannedTiles.filter((t) => t.z > Math.max(overviewMaxZ, graphZoom));
+  return finalizeCoveragePlan(bbox, [zMin, zMax], {
+    overviewTiles,
+    graphTiles,
+    graphZoom,
+    detailSeedTiles,
+    allPlannedTiles,
+  });
+}
+
+/**
+ * Backward-compatible wrapper:
+ * - For `regionTier === 'custom'`, returns a preview plan (honestly tagged `isFullCoverage`).
+ * - For `'state' | 'country'`, returns an honest full-coverage plan (never a sparse sampled grid).
+ */
+export function planBaseRegionCoverage(
+  bbox: BBox,
+  center: [number, number],
+  zoomRange: [number, number],
+  regionTier: 'country' | 'state' | 'custom',
+  _isPriorityState = false
+): CoveragePlan {
+  if (regionTier === 'custom') {
+    return planPreviewCoverage(bbox, center, zoomRange, 'custom');
+  }
+  return planFullRegionCoverage(bbox, zoomRange);
 }
 
 /**

@@ -11,6 +11,7 @@ import {
 } from './types';
 import { discoverLatestOpenFreeMapPlanetPmtiles } from './openFreeMapDiscovery';
 import {
+  buildBboxPolygonBoundary,
   computePolygonCoverageReport,
   isPointInRegionPolygon,
   loadOrDownloadRegionPolygon,
@@ -27,12 +28,35 @@ export const OFFLINE_DATA_ROOT = path.resolve(process.cwd(), 'data', 'offline');
 
 import { REGIONS_CATALOG } from '../../src/engines/storage/regionsCatalog';
 
-export const ALLOWED_OFFLINE_REGIONS: Record<string, AllowedOfflineRegion> = Object.fromEntries(
-  REGIONS_CATALOG.map((reg) => {
-    const defaultPbf = `https://download.geofabrik.de/europe/${reg.id === 'de-full' ? 'germany' : reg.id}-latest.osm.pbf`;
-    const pbfUrl = reg.geofabrikPbfUrl || defaultPbf;
-    const polyUrl = pbfUrl.replace('-latest.osm.pbf', '.poly');
-    return [
+const catalogById = new Map(REGIONS_CATALOG.map((reg) => [reg.id, reg]));
+
+function buildAllowedOfflineRegions(): Record<string, AllowedOfflineRegion> {
+  const entries: Array<[string, AllowedOfflineRegion]> = [];
+  for (const reg of REGIONS_CATALOG) {
+    let pbfUrl: string | undefined = reg.geofabrikPbfUrl;
+    let sourceScope: 'standalone' | 'parent-country' = 'standalone';
+    let parentRegionId: string | undefined;
+    let boundarySource: 'geofabrik-poly' | 'region-bbox' = 'geofabrik-poly';
+
+    if (!pbfUrl) {
+      const parent = reg.parentId ? catalogById.get(reg.parentId) : undefined;
+      if (!parent || !parent.geofabrikPbfUrl) {
+        throw new Error(
+          `Catalog region "${reg.id}" has neither a standalone geofabrikPbfUrl nor a valid parent country PBF URL.`
+        );
+      }
+      pbfUrl = parent.geofabrikPbfUrl;
+      sourceScope = 'parent-country';
+      parentRegionId = parent.id;
+      boundarySource = 'region-bbox';
+    }
+
+    const polyUrl =
+      sourceScope === 'standalone'
+        ? pbfUrl.replace('-latest.osm.pbf', '.poly')
+        : `local-bbox://${reg.id}`;
+
+    entries.push([
       reg.id,
       {
         id: reg.id,
@@ -43,28 +67,45 @@ export const ALLOWED_OFFLINE_REGIONS: Record<string, AllowedOfflineRegion> = Obj
         zoomRange: reg.pmtilesTileZoomRange || [0, 14],
         geofabrikPbfUrl: pbfUrl,
         geofabrikPolyUrl: polyUrl,
+        sourceScope,
+        ...(parentRegionId ? { parentRegionId } : {}),
+        boundarySource,
         areaKm2: reg.areaKm2,
       },
-    ];
-  })
-);
+    ]);
+  }
+  return Object.fromEntries(entries);
+}
 
-export function resolveSafeRegionDir(regionId: string): string {
+export const ALLOWED_OFFLINE_REGIONS: Record<string, AllowedOfflineRegion> = buildAllowedOfflineRegions();
+
+async function resolveRegionPolygon(region: AllowedOfflineRegion, regionDir: string) {
+  if (region.boundarySource === 'region-bbox') {
+    return buildBboxPolygonBoundary(region.id, region.name, region.bbox, regionDir);
+  }
+  return loadOrDownloadRegionPolygon(region.id, region.geofabrikPolyUrl, regionDir);
+}
+
+export function resolveSafeRegionDir(regionId: string, createIfMissing = true): string {
   const region = ALLOWED_OFFLINE_REGIONS[regionId];
   if (!region) {
     throw new Error(`Unsupported regionId: ${regionId}`);
   }
-  fs.mkdirSync(OFFLINE_DATA_ROOT, { recursive: true });
+  if (createIfMissing) {
+    fs.mkdirSync(OFFLINE_DATA_ROOT, { recursive: true });
+  }
   const target = path.resolve(OFFLINE_DATA_ROOT, region.id);
   if (!target.startsWith(OFFLINE_DATA_ROOT + path.sep)) {
     throw new Error('Resolved path escapes offline data directory');
   }
-  fs.mkdirSync(target, { recursive: true });
+  if (createIfMissing) {
+    fs.mkdirSync(target, { recursive: true });
+  }
   return target;
 }
 
 export function resolveSafePackageFile(regionId: string, kind: 'pmtiles' | 'sqlite' | 'manifest' | 'poly'): string | null {
-  const dir = resolveSafeRegionDir(regionId);
+  const dir = resolveSafeRegionDir(regionId, false);
   const fileName =
     kind === 'pmtiles'
       ? `${regionId}.pmtiles`
@@ -90,7 +131,20 @@ export function getRegionManifest(regionId: string): VerifiedRegionalManifest | 
   const manifestPath = resolveSafePackageFile(regionId, 'manifest');
   if (!manifestPath) return null;
   try {
-    return JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as VerifiedRegionalManifest;
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as VerifiedRegionalManifest;
+    const pmPath = resolveSafePackageFile(regionId, 'pmtiles');
+    const sqPath = resolveSafePackageFile(regionId, 'sqlite');
+    const pmExists = Boolean(pmPath && fs.statSync(pmPath).size > 0);
+    const sqExists = Boolean(sqPath && fs.statSync(sqPath).size > 0);
+    if (!pmExists || !sqExists) {
+      return {
+        ...manifest,
+        packageClass: 'partial-preview',
+        visualMap: pmExists ? manifest.visualMap : null,
+        osmDatabase: sqExists ? manifest.osmDatabase : null,
+      };
+    }
+    return manifest;
   } catch {
     return null;
   }
@@ -144,9 +198,12 @@ export function startExtractionJob(params: {
       job.status = 'running';
       job.stage = 'polygon';
       job.progress = 3;
-      job.message = `Downloading real administrative .poly boundary for ${region.name}...`;
+      job.message =
+        region.boundarySource === 'region-bbox'
+          ? `Preparing local clipping boundary for ${region.name} (parent: ${region.parentRegionId})...`
+          : `Downloading real administrative .poly boundary for ${region.name}...`;
       const regionDir = resolveSafeRegionDir(region.id);
-      const polygon = await loadOrDownloadRegionPolygon(region.id, region.geofabrikPolyUrl, regionDir);
+      const polygon = await resolveRegionPolygon(region, regionDir);
 
       const existing = getRegionManifest(region.id);
       let visualMap = existing?.visualMap ?? null;
@@ -190,11 +247,22 @@ export function startExtractionJob(params: {
             },
           });
         } else {
+          const useParentClip = region.sourceScope === 'parent-country' && Boolean(region.parentRegionId);
+          const pbfCacheDir = useParentClip
+            ? resolveSafeRegionDir(region.parentRegionId!, true)
+            : regionDir;
           osmDatabase = await extractRegionalOsmPbfToSqlite({
             regionId: region.id,
             pbfUrl: region.geofabrikPbfUrl,
             outputDir: regionDir,
             polygon,
+            ...(useParentClip
+              ? {
+                  pbfCacheRegionId: region.parentRegionId,
+                  pbfCacheDir,
+                  clipToPolygon: true,
+                }
+              : {}),
             forceDownload: params.forceDownload,
             onProgress: (stage, pct, message) => {
               job.stage = stage;
@@ -205,9 +273,16 @@ export function startExtractionJob(params: {
         }
       }
 
+      const boundaryAligned =
+        !osmDatabase ||
+        osmDatabase.boundaryPointsChecked === 0 ||
+        osmDatabase.boundaryPointsInside / osmDatabase.boundaryPointsChecked >= 0.9;
+
       const packageClass: PackageClass =
         visualMap?.packageClass === 'full-regional-package' &&
-        osmDatabase?.packageClass === 'full-regional-package'
+        visualMap.coveragePercent >= 99 &&
+        osmDatabase?.packageClass === 'full-regional-package' &&
+        boundaryAligned
           ? 'full-regional-package'
           : 'partial-preview';
 
@@ -288,7 +363,7 @@ export async function verifyExtractedPackageOnDisk(regionId: string): Promise<{
   if (!region) {
     throw new Error(`Unsupported regionId: ${regionId}`);
   }
-  const regionDir = resolveSafeRegionDir(regionId);
+  const regionDir = resolveSafeRegionDir(regionId, false);
   const manifest = getRegionManifest(regionId);
   const warnings: string[] = [];
 
@@ -373,7 +448,7 @@ export async function verifyExtractedPackageOnDisk(regionId: string): Promise<{
 
       const polyPath = resolveSafePackageFile(regionId, 'poly');
       if (polyPath) {
-        const poly = await loadOrDownloadRegionPolygon(regionId, region.geofabrikPolyUrl, regionDir);
+        const poly = await resolveRegionPolygon(region, regionDir);
         const rows = db.prepare('SELECT lat, lon FROM addresses LIMIT 500').all() as Array<{ lat: number; lon: number }>;
         let inside = 0;
         for (const r of rows) {
@@ -418,7 +493,7 @@ export async function buildLivePolygonRegionPlan(regionId: string) {
   const regionDir = resolveSafeRegionDir(regionId);
   const [release, polygon] = await Promise.all([
     discoverLatestOpenFreeMapPlanetPmtiles(),
-    loadOrDownloadRegionPolygon(region.id, region.geofabrikPolyUrl, regionDir),
+    resolveRegionPolygon(region, regionDir),
   ]);
   const coverage = computePolygonCoverageReport(polygon, region.zoomRange);
   return {

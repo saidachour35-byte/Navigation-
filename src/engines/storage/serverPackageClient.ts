@@ -1,8 +1,13 @@
 import type { DownloadedRegionRecord, RegionProgress } from '../../types/navigation';
 import { saveRegionRecord } from './offlineDb';
 import { importLocalSqliteFromResumable } from './localSqliteClient';
-import { registerLocalPmtilesArchive } from './tileProtocol';
+import {
+  getRegisteredLocalPmtiles,
+  registerLocalPmtilesArchive,
+  verifyRegisteredPmtiles,
+} from './tileProtocol';
 import { computeBlobSha256 } from './sha256';
+import { getCatalogRegionById } from './regionsCatalog';
 
 export type ServerPackageKind = 'pmtiles' | 'sqlite';
 
@@ -428,21 +433,297 @@ export async function deleteResumableDownload(regionId: string): Promise<void> {
   }
 }
 
+export interface ServerExtractionJob {
+  jobId: string;
+  regionId: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  stage: string;
+  progress: number;
+  message: string;
+  startedAt: string;
+  finishedAt?: string;
+  error?: string;
+  manifest?: ServerExtractedPackageSummary;
+}
+
+export interface ServerPackageValidationResult {
+  ok: boolean;
+  reasons: string[];
+}
+
+const ACTIVE_EXTRACT_JOBS_KEY = 'achour_active_extract_jobs_v1';
+
+function readActiveExtractJobsMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(ACTIVE_EXTRACT_JOBS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveActiveExtractJobId(regionId: string, jobId: string): void {
+  try {
+    const map = readActiveExtractJobsMap();
+    map[regionId] = jobId;
+    localStorage.setItem(ACTIVE_EXTRACT_JOBS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getSavedActiveExtractJobId(regionId: string): string | null {
+  return readActiveExtractJobsMap()[regionId] ?? null;
+}
+
+export function clearActiveExtractJobId(regionId: string): void {
+  try {
+    const map = readActiveExtractJobsMap();
+    if (!(regionId in map)) return;
+    delete map[regionId];
+    localStorage.setItem(ACTIVE_EXTRACT_JOBS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+export function listSavedActiveExtractJobs(): Array<{ regionId: string; jobId: string }> {
+  return Object.entries(readActiveExtractJobsMap()).map(([regionId, jobId]) => ({
+    regionId,
+    jobId,
+  }));
+}
+
+function bboxesRoughlyMatch(
+  actual: [number, number, number, number],
+  expected: [number, number, number, number],
+  toleranceDeg = 0.25
+): boolean {
+  const [aw, as, ae, an] = actual;
+  const [ew, es, ee, en] = expected;
+  if ([aw, as, ae, an, ew, es, ee, en].some((n) => !Number.isFinite(n))) return false;
+  // Must cover the requested region and not be wildly larger than it (prevents full-country masquerading as a state)
+  const coversExpected =
+    aw <= ew + toleranceDeg &&
+    as <= es + toleranceDeg &&
+    ae >= ee - toleranceDeg &&
+    an >= en - toleranceDeg;
+  const actualArea = Math.max(0.0001, (ae - aw) * (an - as));
+  const expectedArea = Math.max(0.0001, (ee - ew) * (en - es));
+  return coversExpected && actualArea <= expectedArea * 2.5;
+}
+
 /**
- * Checks if the backend has a ready extracted package (BOTH `.pmtiles` and `.sqlite`)
- * for the given region ID. Never throws on offline/network errors.
+ * Strictly validates that a server package manifest represents a COMPLETE regional package
+ * (PMTiles + SQLite), never a partial preview or mismatched parent-country archive.
+ */
+export function validateServerPackageCompleteness(
+  pkg: ServerExtractedPackageSummary,
+  expectedBbox?: [number, number, number, number]
+): ServerPackageValidationResult {
+  const reasons: string[] = [];
+  if (pkg.packageClass !== 'full-regional-package') {
+    reasons.push(`Package class is "${pkg.packageClass}" (expected "full-regional-package").`);
+  }
+  if (!pkg.visualMap) {
+    reasons.push('Missing PMTiles visualMap manifest.');
+  } else {
+    if (pkg.visualMap.fileSizeBytes <= 0) {
+      reasons.push('PMTiles archive file size is 0.');
+    }
+    if (pkg.visualMap.packageClass !== 'full-regional-package') {
+      reasons.push(`PMTiles class is "${pkg.visualMap.packageClass}" (expected "full-regional-package").`);
+    }
+    if (pkg.visualMap.coveragePercent < 99) {
+      reasons.push(`PMTiles coverage is ${pkg.visualMap.coveragePercent}% (expected >= 99%).`);
+    }
+    if (pkg.visualMap.extractedTiles <= 0 || pkg.visualMap.requiredPolygonTiles <= 0) {
+      reasons.push('PMTiles tile counts are empty or invalid.');
+    }
+  }
+  if (!pkg.osmDatabase) {
+    reasons.push('Missing SQLite osmDatabase manifest.');
+  } else {
+    if (pkg.osmDatabase.sqliteFileSizeBytes <= 0) {
+      reasons.push('SQLite database file size is 0.');
+    }
+    if (pkg.osmDatabase.packageClass !== 'full-regional-package') {
+      reasons.push(`SQLite class is "${pkg.osmDatabase.packageClass}" (expected "full-regional-package").`);
+    }
+    if (pkg.osmDatabase.roadWaysCount <= 0) {
+      reasons.push('SQLite database has 0 road ways.');
+    }
+    if (pkg.osmDatabase.addressesTotalCount <= 0 && pkg.osmDatabase.poisCount <= 0) {
+      reasons.push('SQLite database has neither addresses nor POIs.');
+    }
+  }
+  const refBbox = expectedBbox ?? getCatalogRegionById(pkg.regionId)?.bbox;
+  if (refBbox && !bboxesRoughlyMatch(pkg.bbox, refBbox)) {
+    reasons.push(
+      `Package bounds [${pkg.bbox.map((v) => v.toFixed(2)).join(', ')}] do not match region [${refBbox.map((v) => v.toFixed(2)).join(', ')}].`
+    );
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+/**
+ * Checks if the backend has a ready, COMPLETE, verified extracted package
+ * (BOTH `.pmtiles` and `.sqlite`) for the given region ID. Rejects partial previews.
+ * Never throws on offline/network errors.
  */
 export async function findReadyServerPackage(
-  regionId: string
+  regionId: string,
+  expectedBbox?: [number, number, number, number]
 ): Promise<ServerExtractedPackageSummary | null> {
   try {
     const list = await listServerExtractedPackages();
     const pkg = list.find((p) => p.regionId === regionId);
-    if (!pkg || !pkg.visualMap || !pkg.osmDatabase) return null;
-    if (pkg.visualMap.fileSizeBytes <= 0 || pkg.osmDatabase.sqliteFileSizeBytes <= 0) return null;
+    if (!pkg) return null;
+    const validation = validateServerPackageCompleteness(pkg, expectedBbox);
+    if (!validation.ok) return null;
     return pkg;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Starts (or attaches to an already-running 409) server-side full regional extraction job.
+ */
+export async function startServerExtractionJob(
+  regionId: string,
+  options?: {
+    layers?: Array<'visual' | 'osm'>;
+    visualMinZoom?: number;
+    visualMaxZoom?: number;
+    forceDownload?: boolean;
+  }
+): Promise<ServerExtractionJob> {
+  const res = await fetch('/api/offline/extract', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      regionId,
+      layers: options?.layers ?? ['visual', 'osm'],
+      ...(options?.visualMinZoom !== undefined ? { visualMinZoom: options.visualMinZoom } : {}),
+      ...(options?.visualMaxZoom !== undefined ? { visualMaxZoom: options.visualMaxZoom } : {}),
+      ...(options?.forceDownload ? { forceDownload: true } : {}),
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    job?: ServerExtractionJob;
+  };
+  if (res.status === 409 && data.job) {
+    saveActiveExtractJobId(regionId, data.job.jobId);
+    return data.job;
+  }
+  if (!res.ok || !data.job) {
+    throw new Error(data.error || `HTTP ${res.status} starting extraction for ${regionId}`);
+  }
+  saveActiveExtractJobId(regionId, data.job.jobId);
+  return data.job;
+}
+
+export async function getServerExtractionJob(jobId: string): Promise<ServerExtractionJob | null> {
+  const res = await fetch(`/api/offline/jobs/${encodeURIComponent(jobId)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} checking extraction job ${jobId}`);
+  }
+  const data = (await res.json()) as { ok?: boolean; job?: ServerExtractionJob };
+  return data.job ?? null;
+}
+
+export async function getActiveServerExtractionJobForRegion(
+  regionId: string
+): Promise<ServerExtractionJob | null> {
+  try {
+    const res = await fetch(`/api/offline/jobs/active/${encodeURIComponent(regionId)}`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; job?: ServerExtractionJob | null };
+    return data.job ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchServerRegionPlan(regionId: string): Promise<{
+  totalPolygonTiles: number;
+  totalBboxTiles: number;
+} | null> {
+  try {
+    const res = await fetch(`/api/offline/region-plan?regionId=${encodeURIComponent(regionId)}`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      coverage?: { totalPolygonTiles?: number; totalBboxTiles?: number };
+    };
+    if (!data.ok || !data.coverage) return null;
+    return {
+      totalPolygonTiles: Number(data.coverage.totalPolygonTiles ?? 0),
+      totalBboxTiles: Number(data.coverage.totalBboxTiles ?? 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Polls a running server extraction job until it completes or fails, honoring AbortSignal.
+ */
+export async function pollServerExtractionJob(params: {
+  jobId: string;
+  regionId: string;
+  signal?: AbortSignal;
+  pollIntervalMs?: number;
+  onUpdate?: (job: ServerExtractionJob) => void;
+}): Promise<ServerExtractionJob> {
+  const intervalMs = params.pollIntervalMs ?? 2000;
+  let consecutiveErrors = 0;
+  while (true) {
+    if (params.signal?.aborted) {
+      throw new DOMException('Polling aborted by user', 'AbortError');
+    }
+    let job: ServerExtractionJob | null = null;
+    try {
+      job = await getServerExtractionJob(params.jobId);
+      consecutiveErrors = 0;
+    } catch (err) {
+      consecutiveErrors++;
+      if (consecutiveErrors >= 5) {
+        throw err;
+      }
+    }
+    if (!job && consecutiveErrors === 0) {
+      clearActiveExtractJobId(params.regionId);
+      throw new Error(`Extraction job ${params.jobId} is no longer available on the server.`);
+    }
+    if (job) {
+      params.onUpdate?.(job);
+      if (job.status === 'completed') {
+        clearActiveExtractJobId(params.regionId);
+        return job;
+      }
+      if (job.status === 'failed') {
+        clearActiveExtractJobId(params.regionId);
+        throw new Error(job.error || job.message || `Extraction failed for ${params.regionId}`);
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        params.signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, intervalMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException('Polling aborted by user', 'AbortError'));
+      };
+      params.signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 }
 
@@ -460,12 +741,15 @@ export async function downloadAndActivateRegionalPackage(params: {
   onProgress?: (progress: RegionProgress) => void;
 }): Promise<DownloadedRegionRecord> {
   const { pkg } = params;
-  if (!pkg.visualMap || !pkg.osmDatabase) {
-    throw new Error(`Regional package ${pkg.regionId} is missing PMTiles or SQLite artifacts.`);
+  const preCheck = validateServerPackageCompleteness(pkg);
+  if (!preCheck.ok) {
+    throw new Error(
+      `Regional package ${pkg.regionId} failed completeness check: ${preCheck.reasons.join(' ')}`
+    );
   }
   const regionId = pkg.regionId;
-  const pmtilesTotal = pkg.visualMap.fileSizeBytes;
-  const sqliteTotal = pkg.osmDatabase.sqliteFileSizeBytes;
+  const pmtilesTotal = pkg.visualMap!.fileSizeBytes;
+  const sqliteTotal = pkg.osmDatabase!.sqliteFileSizeBytes;
   const combinedTotal = pmtilesTotal + sqliteTotal;
 
   let pmtilesDone = 0;
@@ -505,7 +789,7 @@ export async function downloadAndActivateRegionalPackage(params: {
     await downloadServerPackageResumable({
       regionId,
       kind: 'pmtiles',
-      expectedSha256: pkg.visualMap.sha256,
+      expectedSha256: pkg.visualMap!.sha256,
       signal: params.signal,
       onProgress: (st) => {
         pmtilesDone = st.downloadedBytes;
@@ -519,7 +803,7 @@ export async function downloadAndActivateRegionalPackage(params: {
     const sqliteDl = await downloadServerPackageResumable({
       regionId,
       kind: 'sqlite',
-      expectedSha256: pkg.osmDatabase.sqliteSha256,
+      expectedSha256: pkg.osmDatabase!.sqliteSha256,
       signal: params.signal,
       onProgress: (st) => {
         sqliteDone = st.downloadedBytes;
@@ -550,16 +834,29 @@ export async function downloadAndActivateRegionalPackage(params: {
       await idbDeleteChunks(sqliteDl.state.key, sqliteDl.state.chunkCount).catch(() => undefined);
     }
 
-    // 4. Register `.pmtiles` archive for offline MapLibre rendering
+    // 4. Register & verify `.pmtiles` archive bounds and zoom range for offline MapLibre rendering
     emitProgress('verifying', 'verify', 98);
     const pmActivated = await activatePersistedServerPmtiles(regionId);
     if (!pmActivated) {
       throw new Error(`Failed to activate local PMTiles archive for ${regionId}`);
     }
+    const regPm = getRegisteredLocalPmtiles(`server-pkg-${regionId}`);
+    if (!regPm) {
+      throw new Error(`Activated PMTiles archive missing from registry for ${regionId}`);
+    }
+    const pmCheck = await verifyRegisteredPmtiles(regPm, {
+      expectedBounds: pkg.bbox,
+      expectedZoomRange: pkg.visualMap!.zoomRangeExtracted,
+    });
+    if (!pmCheck.ok) {
+      throw new Error(
+        `PMTiles verification failed for ${regionId}: ${pmCheck.failureReasons.join(' ')}`
+      );
+    }
 
     const isComplete =
-      pkg.packageClass === 'full-regional-package' &&
-      pkg.visualMap.coveragePercent >= 99 &&
+      preCheck.ok &&
+      pmCheck.ok &&
       dbSummary.roadWaysCount > 0 &&
       (dbSummary.addressesCount > 0 || dbSummary.poisCount > 0);
 
@@ -568,23 +865,23 @@ export async function downloadAndActivateRegionalPackage(params: {
       name: params.displayName || pkg.regionName,
       bbox: pkg.bbox,
       center: [(pkg.bbox[0] + pkg.bbox[2]) / 2, (pkg.bbox[1] + pkg.bbox[3]) / 2],
-      version: params.version || pkg.visualMap.sourcePlanetVersion || '2026',
+      version: params.version || pkg.visualMap!.sourcePlanetVersion || '2026',
       installedAt: Date.now(),
       lastUpdatedAt: Date.now(),
-      snapshotVersion: pkg.visualMap.sourcePlanetVersion,
-      installedDataDate: pkg.visualMap.sourceOsmDate ?? undefined,
-      missingTileCount: Math.max(0, pkg.visualMap.requiredPolygonTiles - pkg.visualMap.extractedTiles),
+      snapshotVersion: pkg.visualMap!.sourcePlanetVersion,
+      installedDataDate: pkg.visualMap!.sourceOsmDate ?? undefined,
+      missingTileCount: Math.max(0, pkg.visualMap!.requiredPolygonTiles - pkg.visualMap!.extractedTiles),
       isPartialBundle: !isComplete,
       sizeBytes: combinedTotal,
-      tileCount: pkg.visualMap.extractedTiles,
+      tileCount: pkg.visualMap!.extractedTiles,
       poiCount: dbSummary.poisCount + dbSummary.placesCount,
       housenumberCount: dbSummary.addressesCount,
       roadNodeCount: dbSummary.roadWaysCount,
       roadEdgeCount: dbSummary.roadSegmentsCount,
-      sha256: pkg.osmDatabase.sqliteSha256 || pkg.visualMap.sha256,
+      sha256: pkg.osmDatabase!.sqliteSha256 || pkg.visualMap!.sha256,
       verified: isComplete,
       sourceType: 'osm-bundle',
-      pmtilesZoomRange: pkg.visualMap.zoomRangeExtracted,
+      pmtilesZoomRange: pkg.visualMap!.zoomRangeExtracted,
       activeFileName: `${regionId}.pmtiles + ${regionId}.sqlite`,
       isActiveSource: true,
       persistedInIdb: true,

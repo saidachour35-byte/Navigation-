@@ -374,12 +374,12 @@ export async function downloadOfflineRegionBundle(params: {
   };
 
   const plan = planBaseRegionCoverage(bbox, center, zoomRange, regionTier, isPriorityState);
-  if (!plan.isFullCoverage) {
-  throw new OsmRequestError(
-    'network',
-    `Cannot install ${name}: the generated map plan covers only ${Math.round(plan.coverageRatio * 100)}% of the requested region. Full coverage is required.`
-  );
-}
+  if (isCountryBundle && !plan.isFullCoverage) {
+    throw new OsmRequestError(
+      'network',
+      `Full regional package required for ${name}: browser tile plan covers only ${plan.totalFullCoverageTiles > 0 ? Math.round(plan.coverageRatio * 100) : 0}% (${plan.allPlannedTiles.length}/${plan.totalFullCoverageTiles} tiles). Use the server extraction pipeline (/api/offline/extract) for complete PMTiles + SQLite coverage.`
+    );
+  }
   const existingCursor = await getDownloadCursor(regionId);
 
   const completedTiles = new Set<string>(existingCursor?.completedTileKeys ?? []);
@@ -899,7 +899,11 @@ export async function downloadOfflineRegionBundle(params: {
     const expectedNonEmpty = Math.max(1, plannedTiles.length - emptyTiles.size);
     const minAcceptableTiles =
       expectedNonEmpty > 10 ? Math.floor(expectedNonEmpty * 0.9) : expectedNonEmpty;
-    const isPartialBundle = regionId === 'de-nw' && (actualTileCount < 2500 || savedPlaces.length < 800);
+    const missingList = Array.from(failedTileKeys);
+    const isPartialBundle =
+      !plan.isFullCoverage ||
+      missingList.length > 0 ||
+      (regionId === 'de-nw' && (actualTileCount < 2500 || savedPlaces.length < 800));
     if (actualTileCount < minAcceptableTiles) {
       throw new OsmRequestError(
         'network',
@@ -917,7 +921,6 @@ export async function downloadOfflineRegionBundle(params: {
     });
     const sha256 = await computeSha256(manifest);
     const nowTs = Date.now();
-    const missingList = Array.from(failedTileKeys);
 
     const record: DownloadedRegionRecord = {
       id: regionId,
@@ -934,7 +937,7 @@ export async function downloadOfflineRegionBundle(params: {
       isPriorityState,
       isPartialBundle,
       partialReason: isPartialBundle
-        ? `Teilweises Paket: ${actualTileCount} Kacheln (${formatBytes(totalBytes)}). Vollständige Hausnummern & Straßen erfordern PMTiles-Datei.`
+        ? `Partial preview: ${actualTileCount}/${plan.totalFullCoverageTiles || expectedNonEmpty} tiles (${formatBytes(totalBytes)}). Full coverage requires PMTiles + SQLite.`
         : undefined,
       sizeBytes: totalBytes,
       tileCount: actualTileCount,
@@ -944,12 +947,12 @@ export async function downloadOfflineRegionBundle(params: {
       roadNodeCount: savedGraph?.nodes.length ?? 0,
       roadEdgeCount: savedEdgeCount,
       sha256,
-      verified: true,
+      verified: !isPartialBundle && plan.isFullCoverage,
       aerialSourceName: aerialSource.offlineAllowed ? aerialSource.label : undefined,
       sourceType: params.sourceType ?? 'custom-area',
       isActiveSource: true,
       extractionMode: 'browser-tile-preview',
-      coverageComplete: plan.isFullCoverage,
+      coverageComplete: plan.isFullCoverage && missingList.length === 0,
     };
 
     await saveRegionRecord(record);

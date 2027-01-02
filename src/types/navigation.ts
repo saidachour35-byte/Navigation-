@@ -356,7 +356,7 @@ export interface DownloadedRegionRecord {
 export interface RegionProgress {
   regionId: string;
   status: DownloadStatus;
-  phase: 'tiles' | 'aerial' | 'dem' | 'roads' | 'places' | 'verify' | 'idle';
+  phase: 'extract' | 'tiles' | 'aerial' | 'dem' | 'roads' | 'places' | 'verify' | 'idle';
   progress: number; // 0..100
   downloadedBytes: number;
   totalEstimateBytes: number;
@@ -372,6 +372,7 @@ export interface RegionProgress {
   isUpdate?: boolean;
   isRepair?: boolean;
   activeEndpoint?: string;
+  statusMessage?: string;
   retryCount?: number;
   error?: string;
 }

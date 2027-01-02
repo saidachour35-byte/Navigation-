@@ -99,10 +99,17 @@ import {
 } from './engines/storage/tileProtocol';
 import {
   activatePersistedServerPmtiles,
+  clearActiveExtractJobId,
   deleteResumableDownload,
   downloadAndActivateRegionalPackage,
   findReadyServerPackage,
+  getActiveServerExtractionJobForRegion,
   getAllResumableDownloadStates,
+  getSavedActiveExtractJobId,
+  getServerExtractionJob,
+  listSavedActiveExtractJobs,
+  pollServerExtractionJob,
+  startServerExtractionJob,
 } from './engines/storage/serverPackageClient';
 import { deleteLocalSqliteDatabase } from './engines/storage/localSqliteClient';
 import { computeRoutes } from './engines/routing/routingEngine';
@@ -389,6 +396,49 @@ export default function App() {
               tileTotal: 0,
               activeEndpoint: 'server-package',
               ...(pair.sq?.error || pair.pm?.error ? { error: pair.sq?.error || pair.pm?.error } : {}),
+            };
+          }
+          return next;
+        });
+      }
+
+      // Hydrate any persisted server-side extraction jobs so users can resume polling
+      const savedJobs = listSavedActiveExtractJobs();
+      if (savedJobs.length > 0) {
+        const jobStatuses = await Promise.all(
+          savedJobs.map(async ({ regionId, jobId }) => {
+            if (installedIds.has(regionId)) {
+              clearActiveExtractJobId(regionId);
+              return null;
+            }
+            const job = await getServerExtractionJob(jobId).catch(() => null);
+            if (!job) {
+              clearActiveExtractJobId(regionId);
+              return null;
+            }
+            return { regionId, job };
+          })
+        );
+        setProgressMap((prev) => {
+          const next = { ...prev };
+          for (const item of jobStatuses) {
+            if (!item) continue;
+            const { regionId, job } = item;
+            if (next[regionId]?.status === 'downloading' || next[regionId]?.status === 'verifying') {
+              continue;
+            }
+            next[regionId] = {
+              regionId,
+              status: job.status === 'failed' ? 'error' : 'paused',
+              phase: 'extract',
+              progress: Math.max(0, Math.min(99, job.progress || 0)),
+              downloadedBytes: 0,
+              totalEstimateBytes: 0,
+              tileDone: 0,
+              tileTotal: 0,
+              activeEndpoint: 'server-extract',
+              statusMessage: job.message,
+              ...(job.status === 'failed' ? { error: job.error || job.message } : {}),
             };
           }
           return next;
@@ -1491,45 +1541,97 @@ export default function App() {
     }) => {
       const id = regionDef.id;
       const name = regionDef.name[settings.language] || regionDef.name.en;
+      const zoomRange: [number, number] =
+        regionDef.pmtilesTileZoomRange ?? (regionDef.tier === 'country' ? [5, 14] : [6, 14]);
       const meta = {
         name,
         bbox: regionDef.bbox,
         center: regionDef.center,
         version: regionDef.version,
-        zoomRange: regionDef.pmtilesTileZoomRange ?? (regionDef.tier === 'country' ? [5, 14] : [6, 14]),
+        zoomRange,
         sourceType: 'osm-bundle' as const,
-        regionTier: regionDef.tier === 'city' ? 'state' : (regionDef.tier ?? 'state'),
+        regionTier: regionDef.tier === 'city' ? ('state' as const) : (regionDef.tier ?? ('state' as const)),
       };
       downloadMetaRef.current.set(id, meta);
 
-      const serverPkg = await findReadyServerPackage(id).catch(() => null);
-      if (serverPkg) {
-        const controller = new AbortController();
-        serverDownloadAbortRef.current.set(id, controller);
-        try {
-          await downloadAndActivateRegionalPackage({
-            pkg: serverPkg,
-            displayName: name,
-            version: regionDef.version,
-            signal: controller.signal,
-            onProgress: (p) => {
-              setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
-            },
-          });
-          downloadMetaRef.current.delete(id);
-          await refreshRegions();
-          return;
-        } catch {
-          // Fall back to direct bundle download
-        } finally {
-          serverDownloadAbortRef.current.delete(id);
-        }
-      }
+      const prevCtrl = serverDownloadAbortRef.current.get(id);
+      if (prevCtrl) prevCtrl.abort();
+      const controller = new AbortController();
+      serverDownloadAbortRef.current.set(id, controller);
 
       try {
-        await downloadOfflineRegionBundle({
-          regionId: id,
-          ...meta,
+        // 1. Check if a COMPLETE, verified server package (PMTiles + SQLite) already exists
+        let serverPkg = await findReadyServerPackage(id, regionDef.bbox).catch(() => null);
+
+        // 2. If not ready, start (or reattach to) server-side extraction via POST /api/offline/extract
+        if (!serverPkg) {
+          setProgressMap((prev) => ({
+            ...prev,
+            [id]: {
+              regionId: id,
+              status: 'downloading',
+              phase: 'extract',
+              progress: 1,
+              downloadedBytes: 0,
+              totalEstimateBytes: 0,
+              tileDone: 0,
+              tileTotal: 0,
+              activeEndpoint: 'server-extract',
+              statusMessage: `Starting full server extraction for ${name}...`,
+            },
+          }));
+
+          let job =
+            (await getActiveServerExtractionJobForRegion(id)) ??
+            (await startServerExtractionJob(id, {
+              layers: ['visual', 'osm'],
+              visualMinZoom: zoomRange[0],
+              visualMaxZoom: zoomRange[1],
+            }));
+
+          if (job.status === 'queued' || job.status === 'running') {
+            job = await pollServerExtractionJob({
+              jobId: job.jobId,
+              regionId: id,
+              signal: controller.signal,
+              onUpdate: (u) => {
+                setProgressMap((prev) => ({
+                  ...prev,
+                  [id]: {
+                    regionId: id,
+                    status: 'downloading',
+                    phase: 'extract',
+                    progress: Math.max(1, Math.min(99, Math.round(u.progress || 0))),
+                    downloadedBytes: 0,
+                    totalEstimateBytes: 0,
+                    tileDone: 0,
+                    tileTotal: 0,
+                    activeEndpoint: 'server-extract',
+                    statusMessage: u.message,
+                  },
+                }));
+              },
+            });
+          } else if (job.status === 'failed') {
+            clearActiveExtractJobId(id);
+            throw new Error(job.error || job.message || `Extraction failed for ${name}`);
+          }
+
+          // Re-verify the completed package strictly (never accept partial previews as complete!)
+          serverPkg = await findReadyServerPackage(id, regionDef.bbox);
+          if (!serverPkg) {
+            throw new Error(
+              `Server extraction for ${name} finished without a complete PMTiles + SQLite package (partial preview rejected).`
+            );
+          }
+        }
+
+        // 3. Download BOTH PMTiles & SQLite via resumable HTTP Range chunks, verify SHA-256 & bounds, and install
+        await downloadAndActivateRegionalPackage({
+          pkg: serverPkg,
+          displayName: name,
+          version: regionDef.version,
+          signal: controller.signal,
           onProgress: (p) => {
             setProgressMap((prev) => ({ ...prev, [p.regionId]: p }));
           },
@@ -1537,7 +1639,40 @@ export default function App() {
         downloadMetaRef.current.delete(id);
         await refreshRegions();
       } catch (err) {
-        if (err instanceof Error && err.message === 'paused') return;
+        if (
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.message === 'paused')
+        ) {
+          setProgressMap((prev) => {
+            const cur = prev[id];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [id]: { ...cur, status: 'paused' },
+            };
+          });
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        setProgressMap((prev) => ({
+          ...prev,
+          [id]: {
+            regionId: id,
+            status: 'error',
+            phase: prev[id]?.phase ?? 'extract',
+            progress: prev[id]?.progress ?? 0,
+            downloadedBytes: prev[id]?.downloadedBytes ?? 0,
+            totalEstimateBytes: prev[id]?.totalEstimateBytes ?? 0,
+            tileDone: prev[id]?.tileDone ?? 0,
+            tileTotal: prev[id]?.tileTotal ?? 0,
+            activeEndpoint: prev[id]?.activeEndpoint ?? 'server-extract',
+            error: msg,
+          },
+        }));
+      } finally {
+        if (serverDownloadAbortRef.current.get(id) === controller) {
+          serverDownloadAbortRef.current.delete(id);
+        }
       }
     },
     [refreshRegions, settings.language]
@@ -1654,10 +1789,28 @@ export default function App() {
           downloadMetaRef.current.set(regionId, meta);
         }
       }
-      // First check if a resumable server-extracted package (PMTiles + SQLite) exists for this region
-      const serverPkg = await findReadyServerPackage(regionId);
+      const cat = getCatalogRegionById(regionId);
+      const savedJobId = getSavedActiveExtractJobId(regionId);
+
+      // 1. Resume any active server-side extraction job (or saved job) first
+      if (cat && (savedJobId || (await getActiveServerExtractionJobForRegion(regionId)))) {
+        const activeJob =
+          (await getActiveServerExtractionJobForRegion(regionId)) ??
+          (savedJobId ? await getServerExtractionJob(savedJobId).catch(() => null) : null);
+        if (activeJob && (activeJob.status === 'queued' || activeJob.status === 'running')) {
+          await handleStartDownloadRegion(cat);
+          return;
+        }
+        if (savedJobId) {
+          clearActiveExtractJobId(regionId);
+        }
+      }
+
+      // 2. Resume downloadable complete server-extracted package (PMTiles + SQLite)
+      const serverPkg = await findReadyServerPackage(regionId, cat?.bbox);
       if (serverPkg) {
-        const cat = getCatalogRegionById(regionId);
+        const prevCtrl = serverDownloadAbortRef.current.get(regionId);
+        if (prevCtrl) prevCtrl.abort();
         const controller = new AbortController();
         serverDownloadAbortRef.current.set(regionId, controller);
         try {
@@ -1675,12 +1828,21 @@ export default function App() {
         } catch (err) {
           if (err instanceof Error && err.message === 'paused') return;
         } finally {
-          serverDownloadAbortRef.current.delete(regionId);
+          if (serverDownloadAbortRef.current.get(regionId) === controller) {
+            serverDownloadAbortRef.current.delete(regionId);
+          }
         }
         return;
       }
 
-      if (!meta) return;
+      // 3. For catalog regions without a ready full package, start server extraction — NEVER partial tile fallback
+      if (cat) {
+        await handleStartDownloadRegion(cat);
+        return;
+      }
+
+      // 4. Only custom visible-area previews may resume via downloadOfflineRegionBundle
+      if (!meta || meta.sourceType !== 'custom-area') return;
       try {
         await downloadOfflineRegionBundle({
           regionId,
@@ -1695,7 +1857,7 @@ export default function App() {
         if (err instanceof Error && err.message === 'paused') return;
       }
     },
-    [handleUpdateRegion, refreshRegions, settings.language]
+    [handleStartDownloadRegion, handleUpdateRegion, refreshRegions, settings.language]
   );
 
   const handlePauseDownload = useCallback((regionId: string) => {
@@ -1714,6 +1876,7 @@ export default function App() {
         ctrl.abort();
         serverDownloadAbortRef.current.delete(regionId);
       }
+      clearActiveExtractJobId(regionId);
       clearPartialDownloadCache(regionId);
       downloadMetaRef.current.delete(regionId);
       await Promise.all([

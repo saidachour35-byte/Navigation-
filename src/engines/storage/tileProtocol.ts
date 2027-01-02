@@ -645,9 +645,17 @@ async function probeAndLogPmtilesHeaderAndFirstTile(
   });
 }
 
-export async function verifyRegisteredPmtiles(registered: RegisteredLocalPmtiles): Promise<{
+export async function verifyRegisteredPmtiles(
+  registered: RegisteredLocalPmtiles,
+  options?: {
+    expectedBounds?: [number, number, number, number];
+    expectedZoomRange?: [number, number];
+  }
+): Promise<{
   ok: boolean;
   boundsValid: boolean;
+  boundsCovered: boolean;
+  zoomCovered: boolean;
   addressedTiles: number;
   minZoom: number;
   maxZoom: number;
@@ -658,6 +666,8 @@ export async function verifyRegisteredPmtiles(registered: RegisteredLocalPmtiles
   const failureReasons: string[] = [];
   let addressedTiles = 0;
   let boundsValid = isValidBounds(registered.bounds);
+  let boundsCovered = true;
+  let zoomCovered = true;
   let sampleTileOk = false;
   let sampleZoom: number | undefined;
   let minZoom = registered.minZoom;
@@ -673,15 +683,48 @@ export async function verifyRegisteredPmtiles(registered: RegisteredLocalPmtiles
         : Number.isFinite(header.numTileEntries) && header.numTileEntries > 0
           ? header.numTileEntries
           : 0;
-    boundsValid = isValidBounds([header.minLon, header.minLat, header.maxLon, header.maxLat]);
+    const hBounds: [number, number, number, number] = [
+      header.minLon,
+      header.minLat,
+      header.maxLon,
+      header.maxLat,
+    ];
+    boundsValid = isValidBounds(hBounds);
     if (!boundsValid) {
       failureReasons.push('PMTiles geographic bounds are invalid.');
     }
     if (!Number.isFinite(minZoom) || !Number.isFinite(maxZoom) || minZoom > maxZoom) {
       failureReasons.push(`PMTiles zoom range invalid (${minZoom}..${maxZoom}).`);
+      zoomCovered = false;
     }
     if (addressedTiles <= 0) {
       failureReasons.push('PMTiles directory contains zero addressed tiles.');
+    }
+
+    if (options?.expectedBounds && boundsValid) {
+      const [ew, es, ee, en] = options.expectedBounds;
+      const tol = 0.15;
+      if (
+        hBounds[0] > ew + tol ||
+        hBounds[1] > es + tol ||
+        hBounds[2] < ee - tol ||
+        hBounds[3] < en - tol
+      ) {
+        boundsCovered = false;
+        failureReasons.push(
+          `PMTiles bounds [${hBounds.map((v) => v.toFixed(2)).join(', ')}] do not cover expected region [${options.expectedBounds.map((v) => v.toFixed(2)).join(', ')}].`
+        );
+      }
+    }
+
+    if (options?.expectedZoomRange) {
+      const [expMin, expMax] = options.expectedZoomRange;
+      if (minZoom > expMin || maxZoom < expMax) {
+        zoomCovered = false;
+        failureReasons.push(
+          `PMTiles zoom range z${minZoom}-z${maxZoom} does not cover requested z${expMin}-z${expMax}.`
+        );
+      }
     }
 
     const probeZooms = Array.from(
@@ -715,8 +758,16 @@ export async function verifyRegisteredPmtiles(registered: RegisteredLocalPmtiles
   }
 
   return {
-    ok: failureReasons.length === 0 && boundsValid && addressedTiles > 0 && sampleTileOk,
+    ok:
+      failureReasons.length === 0 &&
+      boundsValid &&
+      boundsCovered &&
+      zoomCovered &&
+      addressedTiles > 0 &&
+      sampleTileOk,
     boundsValid,
+    boundsCovered,
+    zoomCovered,
     addressedTiles,
     minZoom,
     maxZoom,

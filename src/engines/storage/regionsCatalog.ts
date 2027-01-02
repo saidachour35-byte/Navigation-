@@ -4,11 +4,11 @@ import { RegionDefinition } from '../../types/navigation';
  * Hierarchical offline map catalog: Countries -> Administrative Regions (States / Provinces).
  * No cities are listed as primary download entries.
  *
- * Honesty note: Full country and state archives list real approximate geographic area (km²),
- * verified Geofabrik `.osm.pbf` paths for the native Android APK build pipeline, and clearly
- * estimated full offline bundle sizes (vector map tiles + routing graph + geocoding index).
- * Inside the browser preview, direct chunked downloads are supported on small visible areas
- * (`Download Visible Map Area`) to avoid browser storage limits and Overpass 504 timeouts.
+ * Honesty note: Full country and state archives list real approximate geographic area (km²)
+ * and verified Geofabrik `.osm.pbf` URLs where standalone extracts exist. Administrative
+ * subregions without standalone Geofabrik files explicitly inherit their parent country via
+ * `parentId` and are clipped strictly to their subregion boundary on the server.
+ * Inside the browser preview, small visible-area previews use `Download Visible Map Area`.
  */
 export const REGIONS_CATALOG: RegionDefinition[] = [
   // =========================================================
@@ -666,7 +666,6 @@ export const REGIONS_CATALOG: RegionDefinition[] = [
     center: [5.95, 48.72],
     defaultZoom: 7,
     areaKm2: 57441,
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/france/alsace-latest.osm.pbf',
     browserDownloadable: true,
     version: '2026.12',
     pmtilesTileZoomRange: [6, 14],
@@ -682,7 +681,6 @@ export const REGIONS_CATALOG: RegionDefinition[] = [
     center: [4.83, 45.45],
     defaultZoom: 7,
     areaKm2: 69711,
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/france/rhone-alpes-latest.osm.pbf',
     browserDownloadable: true,
     version: '2026.12',
     pmtilesTileZoomRange: [6, 14],
@@ -714,7 +712,6 @@ export const REGIONS_CATALOG: RegionDefinition[] = [
     center: [2.78, 50.08],
     defaultZoom: 7,
     areaKm2: 31806,
-    geofabrikPbfUrl: 'https://download.geofabrik.de/europe/france/nord-pas-de-calais-latest.osm.pbf',
     browserDownloadable: true,
     version: '2026.12',
     pmtilesTileZoomRange: [6, 14],
@@ -1224,47 +1221,38 @@ export const REGIONS_CATALOG: RegionDefinition[] = [
 function enrichRegionMetadata(r: RegionDefinition): RegionDefinition {
   if (r.aerialSourceName) return r;
   const isPriority = r.countryCode === 'DE' || r.countryCode === 'NL';
-  const demMB = Math.max(8, Math.round(r.areaKm2 * 0.0022));
   let aerialSourceName = 'EOX Sentinel-2 Cloudless';
   let aerialLicense = 'CC BY 4.0';
   let aerialOfflineAllowed = false;
-  let aerialMB = Math.max(25, Math.round(r.areaKm2 * 0.012));
 
   if (r.countryCode === 'NL') {
     aerialSourceName = 'PDOK Luchtfoto HR (8–25 cm)';
     aerialLicense = 'CC0 1.0';
     aerialOfflineAllowed = true;
-    aerialMB = Math.max(60, Math.round(r.areaKm2 * 0.048));
   } else if (r.id === 'de-nw') {
     aerialSourceName = 'Geobasis NRW DOP10 (10 cm)';
     aerialLicense = 'dl-de/zero-2-0';
     aerialOfflineAllowed = true;
-    aerialMB = 1480;
   } else if (r.id === 'de-by') {
     aerialSourceName = 'LDBV Bayern DOP20 (20 cm)';
     aerialLicense = 'dl-de/by-2-0';
     aerialOfflineAllowed = true;
-    aerialMB = 2120;
   } else if (r.id === 'de-ni') {
     aerialSourceName = 'LGLN Niedersachsen DOP20 (20 cm)';
     aerialLicense = 'dl-de/by-2-0';
     aerialOfflineAllowed = true;
-    aerialMB = 1640;
   } else if (r.id === 'de-he') {
     aerialSourceName = 'HVBG Hessen DOP20 (20 cm)';
     aerialLicense = 'dl-de/by-2-0';
     aerialOfflineAllowed = true;
-    aerialMB = 890;
   } else if (r.id === 'de-bb' || r.id === 'de-be') {
     aerialSourceName = 'LGB Berlin/Brandenburg DOP20c';
     aerialLicense = 'dl-de/by-2-0';
     aerialOfflineAllowed = true;
-    aerialMB = r.id === 'de-be' ? 140 : 980;
   } else if (r.countryCode === 'DE') {
     aerialSourceName = 'BKG TopPlusOpen + State DOP';
     aerialLicense = 'dl-de/by-2-0';
     aerialOfflineAllowed = true;
-    aerialMB = r.id === 'de-full' ? 9800 : Math.max(45, Math.round(r.areaKm2 * 0.032));
   }
 
   return {

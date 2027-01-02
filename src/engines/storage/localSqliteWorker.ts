@@ -1082,8 +1082,12 @@ function loadSubgraph(
          w.junction
        FROM road_segments s
        JOIN road_ways w ON w.osm_way_id = s.osm_way_id
-       WHERE s.from_lat BETWEEN ? AND ?
-         AND s.from_lon BETWEEN ? AND ?`;
+       
+        WHERE MAX(s.from_lat, s.to_lat) >= ?
+          AND MIN(s.from_lat, s.to_lat) <= ?
+          AND MAX(s.from_lon, s.to_lon) >= ?
+          AND MIN(s.from_lon, s.to_lon) <= ?`;
+
   const bind: SqlValue[] = [minLat, maxLat, minLon, maxLon];
   const rows = execRows(db, sql, bind);
 

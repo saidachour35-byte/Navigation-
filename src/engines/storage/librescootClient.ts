@@ -14,6 +14,21 @@ import {
   registerLocalMbtilesRegion,
   unregisterLocalMbtilesRegion,
 } from './tileProtocol';
+import {
+  fetchSliceWithProxyFallback,
+  isAbortError,
+  isSafeDirectLibrescootUrl,
+  shouldFallbackToDirectLibrescootStatus,
+  validateRangeSliceResponse,
+} from './librescootRangeHelper';
+
+export {
+  fetchSliceWithProxyFallback,
+  isAbortError,
+  isSafeDirectLibrescootUrl,
+  shouldFallbackToDirectLibrescootStatus,
+  validateRangeSliceResponse,
+};
 
 const IDB_NAME = 'achour_librescoot_resumable_v1';
 const IDB_VERSION = 1;
@@ -165,10 +180,12 @@ export interface LibrescootDownloadOptions {
   signal: AbortSignal;
   isUpdate?: boolean;
   onProgress: (progress: RegionProgress) => void;
+  fetchFn?: typeof fetch;
 }
 
 /**
- * Resumable HTTP Range downloader for official Librescoot `.mbtiles` files via `/api/librescoot/proxy/:regionId`.
+ * Resumable HTTP Range downloader for official Librescoot `.mbtiles` files via `/api/librescoot/proxy/:regionId`,
+ * automatically falling back to the allowlisted HTTPS direct GitHub Release URL on 404/429/5xx or network failure.
  * Strictly verifies SHA-256 against the official GitHub Release digest and runs SQLite + tile integrity
  * verification inside OPFS SAHPool BEFORE marking the region as installed/verified.
  */
@@ -187,24 +204,8 @@ export async function downloadAndInstallLibrescootRegion(
 
   const pkgKey = `ls:${region.id}`;
   const proxyUrl = `/api/librescoot/proxy/${encodeURIComponent(region.id)}`;
-  const isSafeDirectUrl = (raw?: string | null): boolean => {
-    if (!raw) return false;
-    try {
-      const u = new URL(raw);
-      if (u.protocol !== 'https:') return false;
-      const h = u.hostname.toLowerCase();
-      return (
-        h === 'github.com' ||
-        h === 'objects.githubusercontent.com' ||
-        h === 'release-assets.githubusercontent.com' ||
-        h === 'downloads.librescoot.org'
-      );
-    } catch {
-      return false;
-    }
-  };
-  let activeDownloadUrl = proxyUrl;
   let usingDirectFallback = false;
+  const fetchImpl = opts.fetchFn ?? fetch;
   const opfsDir = await getOpfsDir();
 
   let meta = await getMeta(pkgKey);
@@ -226,14 +227,19 @@ export async function downloadAndInstallLibrescootRegion(
   let opfsWritable: FileSystemWritableFileStream | null = null;
   if (storage === 'opfs' && opfsDir) {
     const fileHandle = await opfsDir.getFileHandle(assetName, { create: true });
+    let existingSize = 0;
     if (offset > 0) {
       const existingFile = await fileHandle.getFile();
-      if (existingFile.size < offset) {
-        offset = existingFile.size;
+      existingSize = existingFile.size;
+      if (existingSize < offset) {
+        offset = existingSize;
       }
     }
     opfsWritable = await fileHandle.createWritable({ keepExistingData: offset > 0 });
     if (offset > 0) {
+      if (existingSize > offset) {
+        await opfsWritable.truncate(offset);
+      }
       await opfsWritable.seek(offset);
     }
   } else {
@@ -274,89 +280,34 @@ export async function downloadAndInstallLibrescootRegion(
         throw new DOMException('Aborted', 'AbortError');
       }
       const rangeEnd = Math.min(totalExpected - 1, offset + CHUNK_BYTES - 1);
-      let res: Response;
-      try {
-        res = await fetch(activeDownloadUrl, {
-          headers: {
-            Range: `bytes=${offset}-${rangeEnd}`,
-          },
-          signal,
-        });
-      } catch (fetchErr) {
-        if (
-          !usingDirectFallback &&
-          isSafeDirectUrl(region.downloadUrl) &&
-          !(fetchErr instanceof DOMException && fetchErr.name === 'AbortError')
-        ) {
-          activeDownloadUrl = region.downloadUrl!;
-          usingDirectFallback = true;
-          res = await fetch(activeDownloadUrl, {
-            headers: {
-              Range: `bytes=${offset}-${rangeEnd}`,
-            },
-            signal,
-          });
-        } else {
-          throw fetchErr;
-        }
-      }
-
-      if (res.status === 404 && !usingDirectFallback && isSafeDirectUrl(region.downloadUrl)) {
-        activeDownloadUrl = region.downloadUrl!;
-        usingDirectFallback = true;
-        res = await fetch(activeDownloadUrl, {
-          headers: {
-            Range: `bytes=${offset}-${rangeEnd}`,
-          },
-          signal,
-        });
-      }
+      const sliceAttempt = await fetchSliceWithProxyFallback({
+        proxyUrl,
+        directUrl: region.downloadUrl,
+        offset,
+        rangeEnd,
+        usingDirectFallback,
+        signal,
+        fetchFn: fetchImpl,
+      });
+      const res = sliceAttempt.res;
+      usingDirectFallback = sliceAttempt.usingDirectFallback;
 
       const hdrSha = res.headers.get('x-librescoot-sha256');
       if (hdrSha && /^[a-f0-9]{64}$/i.test(hdrSha.trim())) {
         serverSha256 = hdrSha.trim().toLowerCase();
       }
 
-      if (res.status !== 206 && res.status !== 200) {
-        throw new Error(`HTTP ${res.status} downloading ${assetName} at byte offset ${offset}`);
-      }
+      const { status, buf } = await validateRangeSliceResponse({
+        res,
+        assetName,
+        offset,
+        rangeEnd,
+        totalExpected,
+        signal,
+      });
 
-      let expectedChunkBytes = rangeEnd - offset + 1;
-      if (res.status === 206) {
-        const cr = res.headers.get('content-range') || '';
-        const crMatch = cr.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
-        if (!crMatch) {
-          throw new Error(`HTTP 206 missing or invalid Content-Range header ("${cr}") at offset ${offset}.`);
-        }
-        const start = Number(crMatch[1]);
-        const end = Number(crMatch[2]);
-        const reportedTotal = crMatch[3] === '*' ? null : Number(crMatch[3]);
-        if (start !== offset) {
-          throw new Error(`HTTP 206 offset mismatch: requested byte ${offset}, server returned start=${start} (${cr}).`);
-        }
-        if (end < start) {
-          throw new Error(`HTTP 206 invalid byte range: ${cr}.`);
-        }
-        if (reportedTotal !== null && reportedTotal !== totalExpected) {
-          throw new Error(
-            `Remote file size changed during download: expected ${totalExpected} bytes, server reported ${reportedTotal} bytes.`
-          );
-        }
-        expectedChunkBytes = end - start + 1;
-      }
-
-      const buf = new Uint8Array(await res.arrayBuffer());
-      if (buf.byteLength === 0) {
-        throw new Error(`Server returned an empty byte slice at offset ${offset}.`);
-      }
-      if (res.status === 206 && buf.byteLength !== expectedChunkBytes) {
-        throw new Error(
-          `Truncated HTTP 206 chunk at offset ${offset}: expected ${expectedChunkBytes} bytes, received ${buf.byteLength} bytes.`
-        );
-      }
-
-      // If server returned full 200 instead of 206, restart clean from 0
-      if (res.status === 200 && offset > 0) {
+      // Only reset resume position AFTER full HTTP 200 body has been validated against totalExpected
+      if (status === 200 && offset > 0) {
         offset = 0;
         chunkCount = 0;
         if (opfsWritable) {
@@ -380,6 +331,10 @@ export async function downloadAndInstallLibrescootRegion(
       await saveMeta(meta);
 
       const pct = Math.min(82, Math.round((offset / totalExpected) * 82));
+      const endpointLabel =
+        usingDirectFallback && isSafeDirectLibrescootUrl(region.downloadUrl)
+          ? new URL(region.downloadUrl!).hostname
+          : 'downloads.librescoot.org';
       onProgress({
         regionId: region.id,
         status: 'downloading',
@@ -390,17 +345,12 @@ export async function downloadAndInstallLibrescootRegion(
         tileDone: 0,
         tileTotal: 0,
         isUpdate,
-        activeEndpoint: 'downloads.librescoot.org',
+        activeEndpoint: endpointLabel,
         statusMessage: `${(offset / (1024 * 1024)).toFixed(1)} / ${(totalExpected / (1024 * 1024)).toFixed(1)} MB`,
       });
 
-      // Full body returned in one response
-      if (res.status === 200) {
-        if (offset !== totalExpected) {
-          throw new Error(
-            `Full HTTP 200 body size mismatch for ${assetName}: expected ${totalExpected} bytes, received ${offset} bytes.`
-          );
-        }
+      // Full body returned in one response (already validated buf.byteLength === totalExpected)
+      if (status === 200) {
         break;
       }
     }
